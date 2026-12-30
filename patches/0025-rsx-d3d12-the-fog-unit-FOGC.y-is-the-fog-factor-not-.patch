@@ -1,0 +1,219 @@
+From c7b4dcb078d63368df39a7d8501f052b31516a0d Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:28:52 +0100
+Subject: [PATCH 25/25] rsx d3d12: the fog unit: FOGC.y is the fog factor, not
+ the coordinate
+
+SET_FOG_MODE (0x08CC) and SET_FOG_PARAMS (0x08D0) were dropped, and the
+vertex program's fog coordinate went to all four components of the fragment
+program's FOGC input. On the RSX only .x is the coordinate; .y is the factor
+the fog unit computes from it. A program that blends by saturate(FOGC.y)
+therefore saw 1, "no fog", at every distance past one unit.
+
+MotorStorm sets EXP with (1.5, -density / (2 ln 256)) every frame: its mist
+race drew far cliffs near black against a pale sky instead of fading them
+into it. Titles that never set the mode, and the other backends, keep the
+old behaviour.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_commands.c             |  5 +++
+ libs/video/rsx_commands.h             |  4 +++
+ libs/video/rsx_d3d12_backend.c        |  6 ++--
+ libs/video/rsx_fp_decompiler.c        | 50 +++++++++++++++++++++++++++
+ libs/video/rsx_fp_decompiler.h        | 13 +++++++
+ libs/video/tests/test_fp_decompiler.c | 24 +++++++++++++
+ 6 files changed, 100 insertions(+), 2 deletions(-)
+
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index caba5319..eaef7ca1 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -952,6 +952,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+     if (method == NV4097_SET_POLYGON_OFFSET_BIAS) { state->poly_offset_units = data; return 0; }
+     if (method == NV4097_SET_BLEND_ENABLE_MRT) { state->blend_mrt = data; return 0; }
+     if (method == NV4097_SET_SHADER_WINDOW) { state->shader_window = data; return 0; }
++    if (method == NV4097_SET_FOG_MODE) { state->fog_mode = data; return 0; }
++    if (method == NV4097_SET_FOG_PARAMS || method == NV4097_SET_FOG_PARAMS + 4u) {
++        state->fog_params[(method - NV4097_SET_FOG_PARAMS) >> 2] = data;
++        return 0;
++    }
+     if (method == NV4097_SET_SHADER_PACKER) { state->shader_packer = data; return 0; }
+ 
+     if (method == NV4097_SET_SHADER_CONTROL) {
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index d2c6353e..b05c349f 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -141,6 +141,8 @@ extern "C" {
+ #define NV4097_SET_VERTEX_TEXTURE_BORDER_COLOR  0x0000091C
+ 
+ /* Shader programs */
++#define NV4097_SET_FOG_MODE                     0x000008CC
++#define NV4097_SET_FOG_PARAMS                   0x000008D0  /* 2 floats */
+ #define NV4097_SET_SHADER_PROGRAM               0x000008E4
+ #define NV4097_SET_SHADER_CONTROL               0x00001D60
+ #define NV4097_SET_SHADER_WINDOW                0x00001D88
+@@ -375,6 +377,8 @@ typedef struct rsx_state {
+     u32 shader_control;       /* SET_SHADER_CONTROL (0x40 = 32-bit colour exports) */
+     u32 shader_window;        /* 0x1D88: height | origin << 12 (1 = bottom) | pixel centers << 16 (1 = integer) */
+     u32 shader_packer;        /* 0x1FEC: nonzero = linear to sRGB on output */
++    u32 fog_mode;             /* 0x08CC: 0 = the title never set it */
++    u32 fog_params[2];        /* 0x08D0: float bits */
+     u32 fragment_program_addr;
+     u32 vertex_attrib_output_mask;
+     u32 vertex_attrib_input_mask;      /* 0x1FF0 */
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 242473ef..5bb55004 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -81,8 +81,8 @@
+  * with the LAST pass's constants. */
+ #define VP_CB_STRIDE      8448
+ /* b1 per-draw FP slot, the layout the buffered decompiler declares: the
+- * program's inline constants, then fp_alpha. 256-byte CBV alignment. */
+-#define VP_FP_MAX_CONSTS  255
++ * program's inline constants, then fp_alpha and fp_fog. 256-byte CBV alignment. */
++#define VP_FP_MAX_CONSTS  254   /* + fp_alpha + fp_fog = one stride */
+ #define VP_FPCB_STRIDE    4096
+ #define VP_FP_MAX_BYTES   16384     /* longest program read; MotorStorm has some over 4 KB */
+ #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
+@@ -2663,6 +2663,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+     if (n > 0 && (ctrl & FP_CTRL_SRGB) && rsx_fp_apply_srgb_output(hlsl, sizeof hlsl) < 0) n = -1;
+     if (n > 0 && var->alpha_func &&
+         rsx_fp_apply_alpha_test_buffered(hlsl, sizeof hlsl, var->alpha_func) < 0) n = -1;
++    if (n > 0 && rsx_fp_apply_fog_unit(hlsl, sizeof hlsl) < 0) n = -1;
+     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X, size %u, %u constants, cube %X, alpha %X, ctrl %X)\n",
+         fp_addr, rsx_fp_program_size(ucode, usize), nconst, cube_mask, var->alpha_func, ctrl); return NULL; }
+     if (unnorm_mask) {
+@@ -3761,6 +3762,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+         alpha[1] = ((st->shader_window >> 12) & 0xFu) ? (float)(st->shader_window & 0xFFFu) : 0.0f;
+         alpha[2] = ((st->shader_window >> 16) & 0xFu) ? -0.5f : 0.0f;
+         alpha[3] = 0.0f;
++        rsx_fp_fog_constants(st->fog_mode, st->fog_params, alpha + 4);   /* fp_fog */
+     }
+     char* dst = (char*)s_d3d.vp_cb_mapped
+         + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 3c164f88..17f76f9c 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1714,6 +1714,56 @@ int rsx_fp_apply_depth_bounds(char* hlsl, u32 capacity, u32 unit)
+     return 1;
+ }
+ 
++int rsx_fp_apply_fog_unit(char* hlsl, u32 capacity)
++{
++    if (!hlsl || capacity == 0) return -1;
++    if (!strstr(hlsl, "input.fog")) return 0;
++    const size_t len = strlen(hlsl);
++    if (len >= capacity || strstr(hlsl, "fp_fog")) return -1;
++    static const char cb[] = "    float4 fp_alpha;\n";
++    static const char cb_add[] = "    float4 fp_fog;\n";
++    /* mode: 1 linear, 2 exp, 3 exp2; + 4 takes |coordinate|. The scales are
++     * 2 ln 256 and 2 sqrt(ln 256): the parameters hold density over those. */
++    static const char code[] =
++        "    if (fp_fog.x != 0.0) {\n"
++        "      const float _rsx_fm = fp_fog.x >= 4.0 ? fp_fog.x - 4.0 : fp_fog.x;\n"
++        "      const float _rsx_fc = fp_fog.x >= 4.0 ? abs(input.fog.x) : input.fog.x;\n"
++        "      const float _rsx_fd = fp_fog.z * _rsx_fc + fp_fog.y;\n"
++        "      const float _rsx_fe = 4.709 * (_rsx_fd - 1.5);\n"
++        "      input.fog = float4(input.fog.x, saturate(_rsx_fm < 1.5 ? _rsx_fd - 1.0 :\n"
++        "          _rsx_fm < 2.5 ? exp(11.084 * (_rsx_fd - 1.5)) : exp(-_rsx_fe * _rsx_fe)), 0.0, 0.0); }\n";
++    char* at_cb = strstr(hlsl, cb);
++    char* at_main = strstr(hlsl, " main(PSInput input)");
++    if (!at_cb || !at_main || at_cb > at_main) return -1;
++    char* body = strstr(at_main, "{\n");
++    if (!body) return -1;
++    body += 2;
++    const size_t na = sizeof cb_add - 1, nc = sizeof code - 1;
++    if (len + na + nc + 1 > capacity) return -1;
++    const size_t a = (size_t)(at_cb - hlsl) + (sizeof cb - 1);   /* after fp_alpha's line */
++    const size_t b = (size_t)(body - hlsl);                      /* after main's brace    */
++    memmove(hlsl + b + na + nc, hlsl + b, len - b + 1);
++    memmove(hlsl + a + na, hlsl + a, b - a);
++    memcpy(hlsl + a, cb_add, na);
++    memcpy(hlsl + b + na, code, nc);
++    return 1;
++}
++
++void rsx_fp_fog_constants(u32 mode, const u32 params[2], float out[4])
++{
++    switch (mode) {
++    case 0x2601u: out[0] = 1.0f; break;   /* LINEAR */
++    case 0x0800u: out[0] = 2.0f; break;   /* EXP */
++    case 0x0801u: out[0] = 3.0f; break;   /* EXP2 */
++    case 0x0804u: out[0] = 5.0f; break;   /* LINEAR_ABS */
++    case 0x0802u: out[0] = 6.0f; break;   /* EXP_ABS */
++    case 0x0803u: out[0] = 7.0f; break;   /* EXP2_ABS */
++    default:      out[0] = 0.0f; break;
++    }
++    memcpy(&out[1], params, 8);
++    out[3] = 0.0f;
++}
++
+ int rsx_fp_apply_alpha_test_buffered(
+     char* hlsl, u32 out_size, u32 func)
+ {
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index b6bf0704..c76b721b 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -187,6 +187,19 @@ int rsx_fp_apply_alpha_test_buffered(
+  * second application or insufficient capacity. */
+ int rsx_fp_apply_depth_bounds(char* hlsl, u32 capacity, u32 unit);
+ 
++/* The RSX fog unit (NV4097_SET_FOG_MODE 0x08CC, SET_FOG_PARAMS 0x08D0). A
++ * fragment program that reads FOGC gets the coordinate the vertex program wrote
++ * in .x and the fog FACTOR the unit computed from it in .y (1 = no fog); .zw
++ * are 0. Adds `float4 fp_fog;` (mode, param 0, param 1, unused; from
++ * rsx_fp_fog_constants) to PSConstants straight after fp_alpha, so the caller
++ * passes one more float4 there. Returns 1, 0 when the program does not read
++ * FOGC, or -1 without mutation. */
++int rsx_fp_apply_fog_unit(char* hlsl, u32 capacity);
++
++/* fp_fog for the two registers. A title that never set the mode (0) keeps the
++ * coordinate in every component. */
++void rsx_fp_fog_constants(u32 mode, const u32 params[2], float out[4]);
++
+ /* Plan one 256-byte-aligned allocation in a fence-retired PS constant ring.
+  * Returns 1 when it fits, 0 when the caller must submit/wait/reset first, and
+  * -1 when one allocation can never fit. */
+diff --git a/libs/video/tests/test_fp_decompiler.c b/libs/video/tests/test_fp_decompiler.c
+index b18b4f15..477127ff 100644
+--- a/libs/video/tests/test_fp_decompiler.c
++++ b/libs/video/tests/test_fp_decompiler.c
+@@ -727,6 +727,30 @@ int main(void)
+         check("txd_gamma_wrap", hlsl, "_rsx_gamma_input(");
+     }
+ 
++    /* The fog unit: FOGC.y is the factor the RSX computes, not the coordinate. */
++    {
++        static const char src[] =
++            "cbuffer PSConstants : register(b1) {\n    float4 fp_constants[1];\n    float4 fp_alpha;\n};\n"
++            "float4 main(PSInput input) : SV_TARGET {\n    return input.fog;\n}\n";
++        snprintf(hlsl, sizeof hlsl, "%s", src);
++        check_true("fog_applied", rsx_fp_apply_fog_unit(hlsl, sizeof hlsl) == 1);
++        check("fog_constant_slot", hlsl, "    float4 fp_alpha;\n    float4 fp_fog;\n};\n");
++        check("fog_before_body", hlsl, "SV_TARGET {\n    if (fp_fog.x != 0.0) {\n");
++        check("fog_keeps_body", hlsl, "0.0, 0.0); }\n    return input.fog;\n}\n");
++        check_true("fog_twice_refused", rsx_fp_apply_fog_unit(hlsl, sizeof hlsl) == -1);
++        snprintf(hlsl, sizeof hlsl, "%s", src);
++        check_true("fog_no_room", rsx_fp_apply_fog_unit(hlsl, (u32)strlen(src) + 8) == -1 && !strcmp(hlsl, src));
++        snprintf(hlsl, sizeof hlsl, "no coordinate read");
++        check_true("fog_unused", rsx_fp_apply_fog_unit(hlsl, sizeof hlsl) == 0);
++        /* MotorStorm's storm race: EXP, 1.5, -0.001 / (2 ln 256). */
++        const u32 params[2] = { 0x3FC00000u, 0xB8BD18A2u };
++        float f[4];
++        rsx_fp_fog_constants(0x0800u, params, f);
++        check_true("fog_exp_constants", f[0] == 2.0f && f[1] == 1.5f && f[2] < -9.0e-5f && f[2] > -9.03e-5f);
++        rsx_fp_fog_constants(0u, params, f);
++        check_true("fog_never_set", f[0] == 0.0f);
++    }
++
+     printf("\n===========================================\n");
+     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
+     return g_fail ? 1 : 0;
+-- 
+2.56.1.windows.1
+
