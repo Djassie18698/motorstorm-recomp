@@ -1,7 +1,7 @@
 From e62b5fee5fef3ca4df9f7112828e3fb5aab59820 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 10:07:36 +0100
-Subject: [PATCH 02/19] cellAvconfExt: firmware layout for the audio-out
+Subject: [PATCH 02/20] cellAvconfExt: firmware layout for the audio-out
  structures
 
 Taken from motorstorm-mv-recomp (MIT, robbe1912), vendor/ps3recomp.

@@ -1,0 +1,43 @@
+From f93a2f3039ac0be0aaa96bca2d88784b17467b0f Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:13:21 +0100
+Subject: [PATCH 20/20] rsx d3d12: quadruple the index buffer; a full one broke
+ strips
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 0ce3b2ae..6faa3e4d 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -65,7 +65,10 @@
+ #define MAX_VERTICES (1u << 20)  /* per-frame vertex buffer. A draw that does not fit is
+                                   * dropped: a MotorStorm race fills 393216 with its
+                                   * shadow pass alone and then lost the whole scene. */
+-#define VP_MAX_INDICES  (1u << 21)  /* per-frame index buffer of indexed VP draws, x2 parity */
++/* Per-frame index buffer of indexed VP draws, x2 parity (64 MB). MotorStorm's 15
++ * vehicle start line writes 2.4M; when it was 2M the rest of the frame went to the
++ * list path, which cannot carry a strip across batches, and drew spikes. */
++#define VP_MAX_INDICES  (1u << 23)
+ #define MAX_DRAWS         4096  /* per-frame draw records. Sized from the
+                                  * measured worst case (~1841, FRAME_BUDGET);
+                                  * the per-draw constant buffer is
+@@ -7345,7 +7348,11 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+     extern u32 cellGcmResolveLocated(int local, u32 offset);
+     if (!state || !vm_base || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped) return 0;
+     if (!state->vertex_attribs[0].enabled || !count) return 0;
+-    if ((u64)s_d3d.vp_ib_offset + (u64)count * 3 + RSX_INDEX_ASSEMBLY_MAX > VP_MAX_INDICES) return 0;
++    if ((u64)s_d3d.vp_ib_offset + (u64)count * 3 + RSX_INDEX_ASSEMBLY_MAX > VP_MAX_INDICES) {
++        static int told = 0;
++        if (!told) { told = 1; fprintf(stderr, "[D3D12] index buffer full (%u): strips may break%c", VP_MAX_INDICES, 10); }
++        return 0;
++    }
+     if (!s_ix_stamp) {
+         s_ix_stamp = (u32*)calloc(1u << 20, sizeof(u32));
+         s_ix_slot  = (u32*)malloc((1u << 20) * sizeof(u32));
+-- 
+2.56.1.windows.1
+
