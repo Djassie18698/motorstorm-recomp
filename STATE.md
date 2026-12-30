@@ -14,6 +14,7 @@ Not done or not checked:
   the unlocked second ticket work. Tickets 7, 10, 14, 18 and 21 were driven too, and with them all eight tracks: no device error, no
   crash. Some of those runs reached the results. The other tickets are untried, and so is driving a big rig.
 - Smoke and dust are volume (3D) textures, drawn right since patch 0024.
+- Fog and mist are drawn since patch 0025: FOGC.y is the fog factor, not the coordinate.
 - Some storm and night races (tickets 18 and 21) are very dark. Whether the original looks like that is not known.
 - 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
   0x400400 and 0x40044C.

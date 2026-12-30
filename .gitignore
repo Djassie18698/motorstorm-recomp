@@ -7,6 +7,7 @@
 !/README.md
 !/PLAN.md
 !/STATE.md
+!/CLAUDE.md
 !/docs/
 !/tools/
 !/port/
@@ -23,3 +24,6 @@ __pycache__/
 *.prx
 *.BIN
 *.bin
+*.exe
+*.obj
+*.pdb

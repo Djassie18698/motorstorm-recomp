@@ -1,0 +1,5 @@
+# busiest threads of the newest MotorStorm over 5 s, in cores
+Add-Type 'using System;using System.Runtime.InteropServices;public class T{[DllImport("kernel32")]public static extern IntPtr OpenThread(int a,bool b,int c);[DllImport("kernel32",CharSet=CharSet.Unicode)]public static extern int GetThreadDescription(IntPtr h,out IntPtr s);public static string N(int id){var h=OpenThread(0x800,false,id);IntPtr s;if(h==IntPtr.Zero||GetThreadDescription(h,out s)<0)return "?";return Marshal.PtrToStringUni(s);}}'
+$p=Get-Process MotorStorm | sort StartTime | select -Last 1; $h=@{}; $p.Threads|%{$h[$_.Id]=$_.TotalProcessorTime.TotalSeconds}; $c=$p.CPU; $l=(Get-Process llama-server -EA 0|measure CPU -Sum).Sum
+Start-Sleep 5; $p.Refresh(); "game $([math]::Round(($p.CPU-$c)/5,1)) cores, llama $([math]::Round(((Get-Process llama-server -EA 0|measure CPU -Sum).Sum-$l)/5,1)) cores"
+$p.Threads|?{$h.ContainsKey($_.Id)}|%{[pscustomobject]@{Cores=[math]::Round(($_.TotalProcessorTime.TotalSeconds-$h[$_.Id])/5,2);Name=[T]::N($_.Id)}}|sort Cores -desc|select -First 24|%{"$($_.Cores) $($_.Name)"}
