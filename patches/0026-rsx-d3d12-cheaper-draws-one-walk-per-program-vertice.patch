@@ -1,0 +1,447 @@
+From 26fe4e1f925c87af684e9901a80547288a37db16 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:33:57 +0100
+Subject: [PATCH 26/27] rsx d3d12: cheaper draws: one walk per program,
+ vertices with SSE, no rewritten null views
+
+Per draw the backend read the fragment program twice and hashed it and the
+vertex program byte by byte, searched 256 target records for every texture,
+decoded vertices one component at a time through two 256 byte copies, and
+wrote a null view for every unused unit.
+
+- rsx_fp_scan: size and hash of a fragment program in one walk, 8 bytes a step;
+  vp_hash_ucode likewise.
+- The targets' offsets lie in a list of their own.
+- rsx_fetch16 decodes all components at once (SSE4.1, which the runtime already
+  requires) into the plan's own vertex. rsx_fetch_attrib keeps the plain
+  decode, so VTX_PLAN_CHECK=1 compares the two.
+- A null view that is already in its slot is not written again.
+
+test_rsx_vertex_fetch compares both pairs: every 16-bit value, all types and
+sizes, 400,000 random programs.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                           | 11 ++++
+ libs/video/rsx_d3d12_backend.c           | 45 +++++++++-----
+ libs/video/rsx_fp_decompiler.c           | 32 ++++++++++
+ libs/video/rsx_fp_decompiler.h           |  5 ++
+ libs/video/rsx_vertex_fetch.c            | 76 +++++++++++++++++++++++-
+ libs/video/rsx_vertex_fetch.h            |  2 +-
+ libs/video/tests/test_rsx_vertex_fetch.c | 67 +++++++++++++++++++++
+ 7 files changed, 219 insertions(+), 19 deletions(-)
+ create mode 100644 libs/video/tests/test_rsx_vertex_fetch.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f7b0e346..53219722 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -632,6 +632,17 @@ if(PS3RECOMP_BUILD_TESTS)
+     target_include_directories(test_vertex_current_color PRIVATE include libs/video)
+     add_test(NAME vertex_current_color COMMAND test_vertex_current_color)
+ 
++    # What the D3D12 backend runs at every draw against the plain versions.
++    add_executable(test_rsx_vertex_fetch
++        libs/video/tests/test_rsx_vertex_fetch.c
++        libs/video/rsx_vertex_fetch.c
++        libs/video/rsx_fp_decompiler.c)
++    target_include_directories(test_rsx_vertex_fetch PRIVATE include libs/video)
++    if(PS3RECOMP_HAS_MSSE41)
++        target_compile_options(test_rsx_vertex_fetch PRIVATE -msse4.1)
++    endif()
++    add_test(NAME rsx_vertex_fetch COMMAND test_rsx_vertex_fetch)
++
+     # cellAudio's mixer pacing decision (libs/audio/audio_pace.h) against a
+     # simulated clock and device queue: pure, so no runtime and no host audio.
+     # The pacing is POSIX-only (WASAPI is untouched) and so is the test's clock.
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 5bb55004..31ee3115 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2087,9 +2087,12 @@ static void compile_vp(void)
+  * carries the VP that was loaded when it was submitted. */
+ static u32 vp_hash_ucode(const u8* p, u32 n)
+ {
+-    u32 h = 2166136261u;
+-    for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+-    return h ? h : 1u;
++    u64 h = 0x9E3779B97F4A7C15ull, w = 0;   /* 8 bytes a step: this runs at every draw */
++    u32 i = 0;
++    for (; i + 8 <= n; i += 8) { memcpy(&w, p + i, 8); h = (h ^ w) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
++    if (i < n) { w = 0; memcpy(&w, p + i, n - i); h = (h ^ w) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
++    const u32 r = (u32)(h ^ (h >> 29));
++    return r ? r : 1u;
+ }
+ 
+ static int vp_get_vs(const rsx_state* st)
+@@ -2523,9 +2526,9 @@ static int fp_prog(u32 fp_addr)
+     extern uint8_t* vm_base;
+     const u32 ea = dr_fp_ea(fp_addr);
+     if (!ea) return -1;
+-    const u32 size = rsx_fp_program_size(vm_base + ea, VP_FP_MAX_BYTES);
++    u32 hash;
++    const u32 size = rsx_fp_scan(vm_base + ea, VP_FP_MAX_BYTES, &hash);
+     if (!size) return -1;
+-    const u32 hash = rsx_fp_code_hash(vm_base + ea, size);
+     s_perf_pso_hashbytes += (int)size;
+     for (u32 n = 0, i = hash & (FP_PROGS - 1); n < FP_PROGS; n++, i = (i + 1) & (FP_PROGS - 1)) {
+         FPProg* p = &s_fp_prog[i];
+@@ -3974,11 +3977,17 @@ static DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
+     }
+ }
+ 
++/* The offsets of off_rt[] on their own, 0 = no resource. Every texture of every
++ * draw is looked up here and most are no target, so the whole list is read. */
++static u32 s_rt_key[MAX_OFF_RTS];
+ static int off_rt_find(u32 off)
+ {
+     if (!off) return -1;
+-    for (int i = 0; i < MAX_OFF_RTS; i++)
+-        if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off) return i;
++    for (int i = 0; i < MAX_OFF_RTS; i += 8) {
++        u32 hit = 0;
++        for (int k = 0; k < 8; k++) hit |= (u32)(s_rt_key[i + k] == off) << k;
++        if (hit) { int k = 0; while (!(hit & (1u << k))) k++; return i + k; }
++    }
+     return -1;
+ }
+ 
+@@ -4040,7 +4049,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+         OffRT* r = &s_d3d.off_rt[slot];
+         if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; r->dma = dma; return slot; }
+         /* Dims or format changed. The frame being built may still use it. */
+-        retire(r->res); r->res = NULL;
++        retire(r->res); r->res = NULL; s_rt_key[slot] = 0;
+         retire(r->up);  r->up = NULL;
+     } else {
+         for (int i = 0; i < MAX_OFF_RTS; i++)
+@@ -4049,7 +4058,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+             for (int i = 0; i < MAX_OFF_RTS; i++)
+                 if (!s_d3d.off_rt[i].used) { slot = i; break; }
+             if (slot < 0) return -1;
+-            retire(s_d3d.off_rt[slot].res); s_d3d.off_rt[slot].res = NULL;
++            retire(s_d3d.off_rt[slot].res); s_d3d.off_rt[slot].res = NULL; s_rt_key[slot] = 0;
+             retire(s_d3d.off_rt[slot].up);  s_d3d.off_rt[slot].up = NULL;
+         }
+     }
+@@ -4069,6 +4078,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+             &IID_ID3D12Resource, (void**)&r->res)))
+         return -1;
+     r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt; r->dma = dma;
++    s_rt_key[slot] = off;
+     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
+     r->used = 1;
+     rdoc_name((ID3D12Object*)r->res, "rt 0x%08X %ux%u rsxfmt %02X", off, w, h, rsx_fmt);
+@@ -4196,6 +4206,12 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
+ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+                          UINT mapping, int cube, int volume)
+ {
++    /* Most units of a draw are unused, and a slot that already holds the null
++     * view of that kind needs no other one: it refers to no resource. */
++    static u8 null_kind[SRV_HEAP_SIZE];
++    const u8 kind = res ? 0 : (u8)(cube ? 2 : volume ? 3 : 1);
++    if (kind && null_kind[heap_slot] == kind) return;
++    null_kind[heap_slot] = kind;
+     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
+     sv.Format = fmt;
+     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+@@ -5429,6 +5445,7 @@ static void render_frame(void)
+          * resolves to an offscreen RT (sampled directly), an uploaded guest
+          * texture, or a null SRV. */
+         double _sv0 = perf_on() ? perf_now() : 0.0;
++        const u32 _cubes = dr_cube_mask(dr);
+         for (int _u = 0; _u < DRAW_SRV_STRIDE; _u++) {
+             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
+             dr->tex_rt[_u] = -1;
+@@ -5516,7 +5533,7 @@ static void render_frame(void)
+                      (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9A ||
+                      _bf == 0x94 || _bf == 0x95 || _bf == 0x9C || _bf == 0x9F)) {
+                     double _tt = perf_on() ? perf_now() : 0.0;
+-                    int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
++                    int _cube = dr->tex[_u].cube && (_cubes & (1u << _u));
+                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
+                                                 dr->tex[_u].h, dr->tex[_u].fmt,
+                                                 _cube, _vol, dr->tex[_u].mips, dr->tex[_u].pitch);
+@@ -5548,7 +5565,7 @@ static void render_frame(void)
+                         _u, dr->tex[_u].raw, dr->tex[_u].off, dr->tex[_u].w,
+                         dr->tex[_u].h, dr->tex[_u].fmt, 10); } }
+             srv_write_ex(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+-                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, (dr_cube_mask(dr) >> _u) & 1u, _vol != 0);
++                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, (_cubes >> _u) & 1u, _vol != 0);
+         }
+         if (perf_on()) s_perf_srv += perf_now() - _sv0;
+         double _ps0 = perf_on() ? perf_now() : 0.0;
+@@ -7007,13 +7024,11 @@ static rsx_fetch16_plan s_vplan;
+ static void read_vp_vertex_planned(const rsx_state* state, u32 vi, VPSlot* out16)
+ {
+     if (s_vs_on > 0) s_vs.conv++;
+-    float v[16][4];
+-    rsx_fetch16(&s_vplan, vi, v);
+-    memcpy(out16, v, sizeof v);             /* one sweep: out16 can be write-combined memory */
++    rsx_fetch16(&s_vplan, vi, (float (*)[4])out16);
+     static int chk = -1; if (chk < 0) chk = getenv("VTX_PLAN_CHECK") ? 1 : 0;
+     if (chk) { static unsigned long long n, bad; VPSlot w[16];
+         for (int i = 0; i < 16; i++) rsx_fetch_attrib(state, i, vi, w[i].v);
+-        if (memcmp(w, v, sizeof v)) bad++;
++        if (memcmp(w, s_vplan.v, sizeof w)) bad++;
+         if ((++n & 0x3FFFFF) == 0) fprintf(stderr, "[vtx-plan-check] %llu vertices, %llu mismatches\n", n, bad); }
+ }
+ 
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 17f76f9c..87604d61 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1886,6 +1886,38 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
+     return h;
+ }
+ 
++u32 rsx_fp_scan(const u8* ucode, u32 max_bytes, u32* hash)
++{
++    *hash = 0;
++    if (!ucode) return 0;
++    u64 h = 0x9E3779B97F4A7C15ull;
++    u32 off = 0;
++    while (off + 16 <= max_bytes) {
++        u32 w[4]; u64 a, b;
++        memcpy(w, ucode + off, 16);
++        memcpy(&a, w, 8); memcpy(&b, w + 2, 8);
++        h = (h ^ a) * 0xFF51AFD7ED558CCDull; h ^= h >> 32;
++        h = (h ^ b) * 0xC4CEB9FE1A85EC53ull; h ^= h >> 29;
++        off += 16;
++        /* The words as they lie in memory: rsx_fp_read_word swaps the bytes of
++         * each half, so its bits 0-1 are bits 8-9 here and its bit 31 is 23. */
++        const int k = ((w[1] >> 8) & 3u) == FP_REG_TYPE_CONST || ((w[2] >> 8) & 3u) == FP_REG_TYPE_CONST ||
++                      ((w[3] >> 8) & 3u) == FP_REG_TYPE_CONST;
++        if (k) {
++            /* The two walks differ on a branch whose operand bits read as a
++             * constant: leave such a program to them. */
++            if (w[2] & (1u << 23)) {
++                const u32 size = rsx_fp_program_size(ucode, max_bytes);
++                *hash = rsx_fp_code_hash(ucode, size);
++                return size;
++            }
++            if (off + 16 <= max_bytes) off += 16;   /* the constant is not hashed */
++        }
++        if (w[0] & (FP_END << 8)) { *hash = (u32)(h ^ (h >> 32)); return off; }
++    }
++    return 0;
++}
++
+ /* Scale texel-space coordinates to the 0..1 range HLSL sampling expects.
+  *
+  * An RSX texture whose format carries RSX_TEX_FMT_UNNORM (0x40) is addressed in
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index c76b721b..63bc54dc 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -280,4 +280,9 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes);
+ /* Kept from this tree (see the .c) -- used by rsx_d3d12_backend.c. */
+ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_out);
+ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes);
++
++/* rsx_fp_program_size and a hash with the same meaning as rsx_fp_code_hash
++ * (another value) in one walk, for backends that look a program up at every
++ * draw. Returns the size, 0 when no end was found. */
++u32 rsx_fp_scan(const u8* ucode, u32 max_bytes, u32* hash);
+ #endif /* PS3RECOMP_RSX_FP_DECOMPILER_H */
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+index f50989b8..49418ce4 100644
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -7,6 +7,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(__SSE4_1__)
++#include <smmintrin.h>
++#endif
+ 
+ float rsx_rd_bef(const u8* p)
+ {
+@@ -32,7 +35,7 @@ void rsx_fetch16_begin(rsx_fetch16_plan* p, const rsx_state* st)
+ {
+     static int nofreq = -1;
+     if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
+-    memcpy(p->constant, st->vertex_data4f, sizeof p->constant);
++    memcpy(p->v, st->vertex_data4f, sizeof p->v);
+     p->n = 0;
+     for (int i = 0; i < 16; i++) {
+         const rsx_vertex_attrib* a = &st->vertex_attribs[i];
+@@ -49,9 +52,66 @@ void rsx_fetch16_begin(rsx_fetch16_plan* p, const rsx_state* st)
+     }
+ }
+ 
++#if defined(__SSE4_1__)
++/* n bytes at p, the rest zero. Never reads past them: the next page may not be there. */
++static inline __m128i load_n(const u8* p, u32 n)
++{
++    u32 w = 0; u16 h = 0;
++    switch (n) {
++    case 16: return _mm_loadu_si128((const __m128i*)p);
++    case 12: memcpy(&w, p + 8, 4); return _mm_insert_epi32(_mm_loadl_epi64((const __m128i*)p), (int)w, 2);
++    case 8:  return _mm_loadl_epi64((const __m128i*)p);
++    case 6:  memcpy(&w, p, 4); memcpy(&h, p + 4, 2); return _mm_insert_epi16(_mm_cvtsi32_si128((int)w), h, 2);
++    case 4:  memcpy(&w, p, 4); return _mm_cvtsi32_si128((int)w);
++    default: memcpy(&w, p, n); return _mm_cvtsi32_si128((int)w);   /* 1 to 3 */
++    }
++}
++
++/* fetch_decode for the common types, all components at once and bit for bit the
++ * same (VTX_PLAN_CHECK=1 compares). Returns 0 for a type it leaves alone. */
++static inline int fetch_decode_sse(const u8* p, u32 type, u32 n, float out[4])
++{
++    const __m128i be16 = _mm_setr_epi8(1,0,-1,-1, 3,2,-1,-1, 5,4,-1,-1, 7,6,-1,-1);
++    __m128 v;
++    switch (type) {
++    case 2:
++        v = _mm_castsi128_ps(_mm_shuffle_epi8(load_n(p, n * 4),
++                _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12)));
++        break;
++    case 3: {
++        const __m128i h  = _mm_shuffle_epi8(load_n(p, n * 2), be16);
++        const __m128i em = _mm_and_si128(h, _mm_set1_epi32(0x7FFF));
++        const __m128i m  = _mm_slli_epi32(em, 13);
++        __m128i f = _mm_add_epi32(m, _mm_set1_epi32(112 << 23));
++        f = _mm_blendv_epi8(f, _mm_or_si128(m, _mm_set1_epi32(0x7F800000)),
++                            _mm_cmpgt_epi32(em, _mm_set1_epi32(0x7BFF)));
++        f = _mm_and_si128(f, _mm_cmpgt_epi32(em, _mm_set1_epi32(0x3FF)));   /* denormals are zero */
++        v = _mm_castsi128_ps(_mm_or_si128(f, _mm_slli_epi32(_mm_srli_epi32(h, 15), 31)));
++        break; }
++    case 4:
++        v = _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(load_n(p, n))), _mm_set1_ps(255.0f));
++        break;
++    case 7:
++        v = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(load_n(p, n)));
++        break;
++    case 1: case 5:
++        v = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_slli_epi32(_mm_shuffle_epi8(load_n(p, n * 2), be16), 16), 16));
++        if (type == 1) v = _mm_div_ps(v, _mm_set1_ps(32767.0f));
++        break;
++    default:
++        return 0;
++    }
++    /* Missing y and z are already 0; missing w is 1 (see fetch_decode). */
++    if (n < 4) v = _mm_blend_ps(v, _mm_set1_ps(1.0f), 8);
++    _mm_storeu_ps(out, v);
++    return 1;
++}
++#endif
++
+ void rsx_fetch16(rsx_fetch16_plan* p, u32 vi, float out[16][4])
+ {
+-    memcpy(out, p->constant, sizeof p->constant);
++    /* An enabled array always writes all four components, so the constants of
++     * the others stay in p->v from one vertex to the next. */
+     for (int k = 0; k < p->n; k++) {
+         const u32 ei = p->a[k].mode == 0 ? vi : p->a[k].mode == 1 ? vi % p->a[k].freq : vi / p->a[k].freq;
+         const u32 off = p->a[k].offset + ei * p->a[k].stride;
+@@ -60,9 +120,19 @@ void rsx_fetch16(rsx_fetch16_plan* p, u32 vi, float out[16][4])
+             p->a[k].page = off >> 20;
+             p->a[k].base = vm_base + cellGcmResolveLocated(p->a[k].local, off & ~0xFFFFFu);
+         }
++#if defined(__SSE4_1__)
++        if (fetch_decode_sse(p->a[k].base + (off & 0xFFFFFu), p->a[k].type, p->a[k].size, p->v[p->a[k].idx])) continue;
++#endif
+         fetch_decode(p->a[k].base + (off & 0xFFFFFu), p->a[k].type, p->a[k].size, p->a[k].idx,
+-                     p->a[k].size, p->a[k].stride, out[p->a[k].idx]);
++                     p->a[k].size, p->a[k].stride, p->v[p->a[k].idx]);
+     }
++    /* One sweep, `out` can be write-combined memory; in the size the
++     * components were stored in, so each load is served from its store. */
++#if defined(__SSE4_1__)
++    for (int i = 0; i < 16; i++) _mm_storeu_ps(out[i], _mm_loadu_ps(p->v[i]));
++#else
++    memcpy(out, p->v, sizeof p->v);
++#endif
+ }
+ 
+ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
+diff --git a/libs/video/rsx_vertex_fetch.h b/libs/video/rsx_vertex_fetch.h
+index 60090e38..7561f236 100644
+--- a/libs/video/rsx_vertex_fetch.h
++++ b/libs/video/rsx_vertex_fetch.h
+@@ -73,7 +73,7 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4]);
+  * registers, the resolved 1 MB page) is worked out once. A plan is stale as
+  * soon as the RSX state or the IO map changes: begin one per draw. */
+ typedef struct {
+-    float constant[16][4];
++    float v[16][4];                         /* the vertex: constant registers, enabled arrays over them */
+     int n;
+     struct {
+         const u8* base; u32 page;           /* resolved page, ~0 = none yet   */
+diff --git a/libs/video/tests/test_rsx_vertex_fetch.c b/libs/video/tests/test_rsx_vertex_fetch.c
+new file mode 100644
+index 00000000..767140fc
+--- /dev/null
++++ b/libs/video/tests/test_rsx_vertex_fetch.c
+@@ -0,0 +1,67 @@
++/* The planned vertex fetch (rsx_fetch16) against the plain one (rsx_fetch_attrib), and rsx_fp_scan against
++ * rsx_fp_program_size and rsx_fp_code_hash. The first of each pair is what a backend runs at every draw. */
++#include "../rsx_vertex_fetch.h"
++#include "../rsx_fp_decompiler.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static u8 mem[1 << 20];
++u8* vm_base = mem;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; return offset; }
++
++static u32 seed = 1;
++static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
++
++static int vertices(void)
++{
++    static rsx_state st; static rsx_fetch16_plan plan;
++    int bad = 0;
++    for (u32 i = 0; i < sizeof mem; i++) mem[i] = (u8)rnd();
++    for (u32 i = 0; i < 65536; i++) { mem[i * 2] = (u8)(i >> 8); mem[i * 2 + 1] = (u8)i; }   /* every 16-bit value */
++    for (u32 type = 0; type < 8; type++)
++        for (u32 size = 1; size <= 4; size++)
++            for (u32 lead = 0; lead < 4; lead++) {
++                memset(&st, 0, sizeof st);
++                for (int i = 0; i < 16; i++) for (int k = 0; k < 4; k++) st.vertex_data4f[i][k] = (float)(i * 4 + k);
++                st.vertex_attribs[5].enabled = 1; st.vertex_attribs[5].type = type; st.vertex_attribs[5].size = size;
++                st.vertex_attribs[5].stride = 2; st.vertex_attribs[5].offset = lead;
++                rsx_fetch16_begin(&plan, &st);
++                for (u32 vi = 0; vi < 200000; vi++) {
++                    float a[16][4], b[16][4];
++                    rsx_fetch16(&plan, vi, a);
++                    for (int i = 0; i < 16; i++) rsx_fetch_attrib(&st, i, vi, b[i]);
++                    if (memcmp(a, b, sizeof a) && bad++ < 5) printf("type %u size %u vertex %u differs\n", type, size, vi);
++                }
++            }
++    return bad;
++}
++
++static int programs(void)
++{
++    int bad = 0, same = 0, differ = 0;
++    for (int n = 0; n < 400000; n++) {
++        u8 p[2][512]; u32 size[2], hash[2], want[2];
++        for (u32 i = 0; i < 512; i += 4) { u32 w = rnd(); if (rnd() % 12) w &= ~(1u << 8); if (rnd() % 4) w &= ~(1u << 23); memcpy(p[0] + i, &w, 4); }
++        memcpy(p[1], p[0], 512);
++        p[1][rnd() % 128] ^= (u8)(1u << (rnd() % 8));   /* in an instruction, or in a constant */
++        for (int k = 0; k < 2; k++) {
++            const u32 full = rsx_fp_program_size(p[k], 512);
++            size[k] = rsx_fp_scan(p[k], 512, &hash[k]);
++            want[k] = full ? rsx_fp_code_hash(p[k], full) : 0;
++            if (size[k] != full && bad++ < 5) printf("program %d: size %u, not %u\n", n, size[k], full);
++        }
++        if (!size[0] || size[0] != size[1]) continue;
++        if (want[0] == want[1]) same++; else differ++;
++        if ((want[0] == want[1]) != (hash[0] == hash[1]) && bad++ < 5) printf("program %d: the hashes disagree\n", n);
++    }
++    printf("%d pairs alike, %d different\n", same, differ);
++    return bad || !same || !differ;
++}
++
++int main(void)
++{
++    const int v = vertices(), p = programs();
++    printf("vertices %s, programs %s\n", v ? "FAIL" : "ok", p ? "FAIL" : "ok");
++    return v || p;
++}
+-- 
+2.56.1.windows.1
+

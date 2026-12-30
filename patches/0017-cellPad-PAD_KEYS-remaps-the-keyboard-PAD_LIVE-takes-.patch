@@ -1,7 +1,7 @@
 From b70bff827e4dc12ae67adc9c44e81470638b5f16 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 16:36:52 +0100
-Subject: [PATCH 17/25] cellPad: PAD_KEYS remaps the keyboard, PAD_LIVE takes
+Subject: [PATCH 17/27] cellPad: PAD_KEYS remaps the keyboard, PAD_LIVE takes
  input from a program outside
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

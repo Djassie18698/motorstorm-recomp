@@ -1,0 +1,181 @@
+From c00ffd4cae2f1e4acce21c266cac9242641c19c8 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:40:25 +0100
+Subject: [PATCH 27/27] rsx d3d12: texture views are made once and copied
+
+Every texture of every draw had its view created anew. It now lives in a heap
+of its own, made again only with the resource, its format or its remap, and is
+copied into the draw's window unless that slot already holds it. A texture
+bound earlier in the frame is found before its layout is worked out. Packed
+(CMP) vertex attributes take the SSE path too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 77 ++++++++++++++++++++++++++++------
+ libs/video/rsx_vertex_fetch.c  |  6 +++
+ 2 files changed, 71 insertions(+), 12 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 31ee3115..4579ee23 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -240,8 +240,10 @@ typedef struct {
+     u32 last_frame;     /* frame_count when last referenced: the slot least
+                          * recently used is the one given to a new texture */
+     u32 mips;           /* levels in SET_TEXTURE_FORMAT, 1 or more */
++    u32 mips_arg;       /* the same as the caller gave it */
+     u32 src_bytes;      /* guest bytes the checksum covers (all levels of a face) */
+     int next;           /* hash chain (s_tex_head) by key, index + 1, 0 = end */
++    u32 view, view_fmt, view_map;   /* its view (srv_write_tex), 0 = none made for this resource */
+ } VPTexSlot;
+ static int s_tex_head[4096];   /* by TEX_HASH(key), slot index + 1 */
+ #define TEX_HASH(off) (((off) * 2654435761u) >> 20)
+@@ -3108,6 +3110,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+     extern uint8_t* vm_base;
+ 
+     if (!off || !w || !h || !vm_base || !s_d3d.srv_heap) return -1;
++    /* Bound before in this frame, the usual case: nothing to work out. */
++    const u32 mips_arg = mips;
++    for (int i = s_tex_head[TEX_HASH(off)] - 1; i >= 0; i = s_d3d.vp_tex[i].next - 1) {
++        const VPTexSlot* c = &s_d3d.vp_tex[i];
++        if (c->used && c->res && c->key == off && c->w == w && c->h == h && c->fmt == fmt && c->cube == cube &&
++            c->depth == depth && c->pitch == pitch_arg && c->mips_arg == mips_arg) return i;
++    }
+     /* Format classes (base = fmt & 0x9F). The LBP loading screen uses:
+      * 0x85 A8R8G8B8 (swizzled UI art), 0x8B G8B8 (the 1024x2048 linear FONT
+      * atlas -- without it no text renders at all), 0x86/87/88 DXT1/23/45
+@@ -3153,6 +3162,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
+             && c->cube == cube && c->depth == depth && c->pitch == pitch_arg && c->mips == mips) {
+             c->last_frame = s_d3d.frame_count;
++            c->mips_arg = mips_arg;
+             if (c->used) return i;                /* already bound this frame */
+             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
+               if (nocache < 0) { const char* e = getenv("TEX_NOCACHE");
+@@ -3276,7 +3286,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+     if (slot < 0) slot = freeslot;
+     if (slot < 0) return -1;
+     VPTexSlot* t = &s_d3d.vp_tex[slot];
+-    t->last_frame = s_d3d.frame_count;
++    t->last_frame = s_d3d.frame_count; t->mips_arg = mips_arg;
+     if (t->res) {   /* leave the chain of the old key */
+         int* at = &s_tex_head[TEX_HASH(t->key)];
+         while (*at && *at != slot + 1) at = &s_d3d.vp_tex[*at - 1].next;
+@@ -3294,7 +3304,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+      * crashes. */
+     if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube ||
+                    t->depth != depth || t->mips != mips)) {
+-        retire(t->res); t->res = NULL;
++        retire(t->res); t->res = NULL; t->view = 0;
+         retire(t->up);  t->up = NULL;
+     }
+     if (!t->res) {
+@@ -4203,15 +4213,15 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
+ 
+ /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
+  * heap slot. Used to fill per-draw t0-t3 descriptor windows. */
+-static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+-                         UINT mapping, int cube, int volume)
++/* What each heap slot holds, so that the same view is not written again: 1 to 3
++ * a null view (most units of a draw are unused), from SRV_ID_TEX on a guest
++ * texture's view (srv_write_tex), 0 anything else. */
++#define SRV_ID_TEX 16u
++static u32 s_srv_id[SRV_HEAP_SIZE];
++
++static void srv_create(ID3D12DescriptorHeap* heap, u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
++                       UINT mapping, int cube, int volume)
+ {
+-    /* Most units of a draw are unused, and a slot that already holds the null
+-     * view of that kind needs no other one: it refers to no resource. */
+-    static u8 null_kind[SRV_HEAP_SIZE];
+-    const u8 kind = res ? 0 : (u8)(cube ? 2 : volume ? 3 : 1);
+-    if (kind && null_kind[heap_slot] == kind) return;
+-    null_kind[heap_slot] = kind;
+     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
+     sv.Format = fmt;
+     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+@@ -4229,11 +4239,54 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+         sv.Texture3D.ResourceMinLODClamp = 0.0f;
+     }
+     D3D12_CPU_DESCRIPTOR_HANDLE h;
+-    s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
++    heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &h);
+     h.ptr += (u64)heap_slot * s_d3d.srv_inc;
+     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
+ }
+ 
++static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
++                         UINT mapping, int cube, int volume)
++{
++    const u32 id = res ? 0 : cube ? 2 : volume ? 3 : 1;
++    if (id && s_srv_id[heap_slot] == id) return;
++    s_srv_id[heap_slot] = id;
++    srv_create(s_d3d.srv_heap, heap_slot, res, fmt, mapping, cube, volume);
++}
++
++/* The view of a texture slot. It is made once in a heap of its own and copied
++ * into the draws' windows: a copy costs a fraction of making one, and a race
++ * frame of MotorStorm binds 20,000. Every view made gets a new number, so a
++ * window slot never passes for another resource at the same address. */
++static void srv_write_tex(u32 heap_slot, int ts, DXGI_FORMAT fmt, UINT mapping, int cube, int volume)
++{
++    static ID3D12DescriptorHeap* heap; static int failed;
++    static D3D12_CPU_DESCRIPTOR_HANDLE from, to;
++    static u32 last_id = SRV_ID_TEX;
++    if (!heap && !failed) {
++        D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
++        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++        hd.NumDescriptors = VP_TEX_SLOTS;
++        if (FAILED(s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd, &IID_ID3D12DescriptorHeap,
++                                                              (void**)&heap))) { heap = NULL; failed = 1; }
++        else {
++            heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &from);
++            s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &to);
++        }
++    }
++    VPTexSlot* t = &s_d3d.vp_tex[ts];
++    if (failed) { srv_write_ex(heap_slot, t->res, fmt, mapping, cube, volume); return; }
++    if (!t->view || t->view_fmt != (u32)fmt || t->view_map != mapping) {   /* cube and depth belong to the resource */
++        srv_create(heap, (u32)ts, t->res, fmt, mapping, cube, volume);
++        if (++last_id < SRV_ID_TEX) { last_id = SRV_ID_TEX; memset(s_srv_id, 0, sizeof s_srv_id); }
++        t->view = last_id; t->view_fmt = (u32)fmt; t->view_map = mapping;
++    }
++    if (s_srv_id[heap_slot] == t->view) return;
++    s_srv_id[heap_slot] = t->view;
++    D3D12_CPU_DESCRIPTOR_HANDLE d = to, s = from;
++    d.ptr += (u64)heap_slot * s_d3d.srv_inc; s.ptr += (u64)ts * s_d3d.srv_inc;
++    s_d3d.device->lpVtbl->CopyDescriptorsSimple(s_d3d.device, 1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++}
++
+ static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping)
+ {
+     srv_write_ex(heap_slot, res, fmt, mapping, 0, 0);
+@@ -5547,7 +5600,7 @@ static void render_frame(void)
+                         /* The upload's own format: an X16 font atlas bound
+                          * as R8 over an R16 resource sampled nothing. */
+                         DXGI_FORMAT sf = vp_tex_dxgi(dr->tex[_u].fmt);
+-                        srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
++                        srv_write_tex(wslot, ts, sf,
+                                   (_bf == 0x81) ? 0x1000
+                                                 : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
+                                   _cube, _vol != 0);
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+index 49418ce4..4ebadbe0 100644
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -98,6 +98,12 @@ static inline int fetch_decode_sse(const u8* p, u32 type, u32 n, float out[4])
+         v = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_slli_epi32(_mm_shuffle_epi8(load_n(p, n * 2), be16), 16), 16));
+         if (type == 1) v = _mm_div_ps(v, _mm_set1_ps(32767.0f));
+         break;
++    case 6: {   /* x and y signed 11 bits, z signed 10, w 1, whatever the size says */
++        const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
++        v = _mm_div_ps(_mm_cvtepi32_ps(_mm_setr_epi32((s32)(w << 21) >> 21, (s32)(w << 10) >> 21, (s32)w >> 22, 1)),
++                       _mm_setr_ps(1023.0f, 1023.0f, 511.0f, 1.0f));
++        n = 4;
++        break; }
+     default:
+         return 0;
+     }
+-- 
+2.56.1.windows.1
+

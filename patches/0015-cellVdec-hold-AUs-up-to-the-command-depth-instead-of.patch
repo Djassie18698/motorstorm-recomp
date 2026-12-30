@@ -1,7 +1,7 @@
 From 1829e2158ed09b71013158ac8ddb147b4bcda2c3 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 15:11:15 +0100
-Subject: [PATCH 15/25] cellVdec: hold AUs up to the command depth instead of
+Subject: [PATCH 15/27] cellVdec: hold AUs up to the command depth instead of
  BUSY while pictures wait
 
 A title that stops a film waits for AUDONE, where it looks at its stop flag; on BUSY it retried for ever.

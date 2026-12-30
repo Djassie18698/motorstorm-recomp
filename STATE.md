@@ -9,13 +9,20 @@ auto exposure, HUD, crash camera. No Direct3D error in the last runs.
 
 Not done or not checked:
 - Films play, through Windows' own MPEG-2 decoder (libs/codec/vdec_mf.c).
-- Sound: in a race 0 to 4% of the sound blocks are still empty (it was about 50%), and a limiter keeps the 8-channel mix from clipping in stereo (patch 0022). Nobody has judged it by ear.
+- Sound: in a race some sound blocks are still empty (it was about 50%). The share changes a lot from run to run: 1 to 3% in one,
+  5 to 16% in others, 19 to 40% in the worst. A limiter keeps the 8-channel mix from clipping in stereo (patch 0022). Nobody has judged it by ear.
 - Races 1 and 2 (tickets 1 and 2) were driven to the finish by tools/autodrive.py; results, Retry, Continue, the save after a win and
   the unlocked second ticket work. Tickets 7, 10, 14, 18 and 21 were driven too, and with them all eight tracks: no device error, no
   crash. Some of those runs reached the results. The other tickets are untried, and so is driving a big rig.
 - Smoke and dust are volume (3D) textures, drawn right since patch 0024.
 - Fog and mist are drawn since patch 0025: FOGC.y is the fog factor, not the coordinate.
-- Some storm and night races (tickets 18 and 21) are very dark. Whether the original looks like that is not known.
+- Tickets 18 and 21 are very dark, most likely by design: 18 race 3 and 21 race 0 are night races (the disc has 3dsky_coyote_night and
+  3dsky_dustdevil_night), 18 race 0 is a storm whose own settings are dim (sun 0.3 instead of 1.5, auto exposure 0). Not compared with
+  a real PS3. Its missing fog was a fault and is fixed.
+- Ticket 14 race 0 once showed a grey picture with a black vehicle. It did not come back in later runs; cause unknown.
+- Open since patches 0026 and 0027: ticket 14 race 3 gave one nearly black picture with a teal band at 0:17.71 (build/runs/spd14/shot_162.png).
+  A second run with a picture every second from 0:00 to 0:25 was right (build/runs/spd14b). A camera inside the green truck, or a fault: not known.
+  To compare: build/agents/speed/before.exe is the program without 0026 and 0027, step1.exe has only 0026.
 - 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
   0x400400 and 0x40044C.
 - Dynamic resolution is switched off by reporting no GPU time (PS3RECOMP_GCM_REPORT_BUSY_SCALE=0, set in
@@ -44,6 +51,9 @@ Not done or not checked:
   has not been measured. A finished install moved to a PC without AVX2 has to be built again: delete game/ready.txt.
 - The drawing thread was the limit for the picture. Constants of a draw now go to CPU-cached memory and are shared by draws that do
   not change them, and what is the same for all vertices of a draw is worked out once.
+- Per draw (patches 0026 and 0027): shader programs are read once and hashed 8 bytes a step, vertices are decoded with SSE, and
+  texture views are made once and copied. Crowded start line of the first race, 8 readings each, mean: 20.4 fps before, 22.7 fps after.
+  The drawing thread now waits for the game about a fifth of the time; most of the rest is `rsx_fetch16` and `upload_vp_ix`.
 - Measuring: one race at a time, on an otherwise idle PC, from about 105 s after the start (the race) on.
   `sh tools/race.sh NAME 130 --set PERF=1 --set AUDIO_RATE=1` prints frames per second and the share of empty blocks ("silent").
   Loading screens count as silent. A sampling profiler on the sound thread makes gaps of its own: never read both from one run.
@@ -73,7 +83,7 @@ fails, on the Direct3D libraries, which setup.py adds).
 - H and R registers are one storage: the motion vector is left in H0.xy and unpacked from R0.x.
 - Depth: 0xB0 textures compare; a pass with depth off must not take a depth surface (90 reflection faces a frame did).
 - The PPU reads the 64x64 exposure surface back (RSX_LAND_TARGETS=02A30480).
-- Tests: 42 of 42 toolkit CTests, 123 of 123 shader checks. The Python tests were not rerun after the last changes.
+- Tests: 43 of 43 toolkit CTests, 123 of 123 shader checks. The shader checks were not rerun after patches 0026 and 0027, the Python tests not after earlier changes.
 
 ## Test driver
 

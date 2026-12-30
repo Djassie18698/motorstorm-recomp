@@ -45,7 +45,7 @@ with clang-cl, CMake, Ninja, ffmpeg and a Python environment in `.venv` are need
     sh tools/dev/tk.sh NAME TICKET RACE SECS another ticket (needs a save with all tickets in build/sv/all)
     NOPROF=1 sh tools/dev/bench.sh NAME      frame rate and missing sound in a race
     sh tools/dev/bench.sh NAME               the same with a profile of the sound and drawing threads (this slows the sound)
-    tools\dev\ttv.bat                        the toolkit's 42 tests
+    tools\dev\ttv.bat                        the toolkit's 43 tests
 
 Several scripts in `tools/dev` have this PC's paths in them (`I:\Recomps\MotorStorm`, the toolchains): change those on another PC.
 Build the profiler once: `tools\env.bat tools\dev\prof.bat`. The race starts about 105 s after the game does. Useful settings: PERF=1,
@@ -57,12 +57,13 @@ pictures, then `gh release create`.
 
 ## Next, in this order
 
-1. **Very dark races** (tickets 18 and 21): fault or how the original looks? Fog was missing and is drawn now (patch 0025), but
-   ticket 18 was still very dark after it. Work in progress is in the toolkit branch `motorstorm-dark` and `build/agents/dark/`.
-2. **A steady 30 fps.** 16 to 20 on the crowded start line now, about 30 after it. The drawing thread is the limit: vertex
-   conversion (`rsx_fetch16`, `fetch_decode`), hashing of the shader programs at every draw (`rsx_fp_code_hash`, `vp_hash_ucode`), `off_rt_find`.
-   Ideas not tried: keep converted meshes that do not change, convert on several threads, remember a program's hash.
-3. **More headroom for the sound**: 0 to 4% of the blocks still come too late on a fast PC. The three plugins the game loads at run
+0. **Before a release: the dark picture** in ticket 14 race 3 (STATE.md, "Open since patches 0026 and 0027"). Seen once, not explained.
+1. **Decide on toolkit commit eba74648** (branch `motorstorm-dark`, not merged): each vehicle's rendered reflection cube is read as a
+   cube. Ran without errors in tickets 14, 18 and 21, but no difference was seen. The dark races themselves are settled, see STATE.md.
+2. **A steady 30 fps.** About 22.7 on the crowded start line now, about 30 after it. Hashing and texture views are done (patches 0026, 0027);
+   what is left on the drawing thread is vertex conversion (`rsx_fetch16`, `upload_vp_ix`), and it now also waits for the game's own threads.
+   Ideas not tried: keep converted meshes that do not change, convert on several threads. None of this is in a release yet (v0.4.0 is older).
+3. **More headroom for the sound**: from 1 to 40% of the blocks come too late, depending on the run. Find out why runs differ so much. The three plugins the game loads at run
    time go through the interpreter; `spu_func_00009D5C` is the largest translated part.
 4. **60 fps as an option.** The original runs at 30. Find out first which logic counts frames: the retail time-step values are in STATE.md.
 5. Test inside RecompLauncher, a PC without AVX2, big rigs, and the tickets not driven yet.

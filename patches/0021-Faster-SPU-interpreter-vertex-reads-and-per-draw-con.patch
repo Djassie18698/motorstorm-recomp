@@ -1,7 +1,7 @@
 From d03b4ea776e352ab422f471b78aa5dbcdf370365 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 21:32:35 +0100
-Subject: [PATCH 21/25] Faster SPU interpreter, vertex reads and per-draw
+Subject: [PATCH 21/27] Faster SPU interpreter, vertex reads and per-draw
  constants
 
 Decoded-instruction cache, inlined step, no lookup call where nothing is lifted;
