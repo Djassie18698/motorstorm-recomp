@@ -41,6 +41,7 @@
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 
 #include <atomic>
+#include <cstdlib>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

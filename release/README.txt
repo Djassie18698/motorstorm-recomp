@@ -1,0 +1,33 @@
+MotorStorm for Windows, v@VERSION@ (early test version)
+
+The first MotorStorm (PlayStation 3, 2006) as a Windows program. Nothing of the game is in this download: your own copy of the
+disc is turned into the PC version on your own PC. It needs the USA release, serial BCUS-98137, version 1.00. Other versions do not
+work yet.
+
+YOU NEED
+  1. Your disc copy: a decrypted .iso, or the folder with PS3_GAME in it.
+  2. EBOOT.elf, the decrypted program from that disc. RPCS3 (rpcs3.net) makes it: Utilities, Decrypt PS3 Binaries, then choose
+     EBOOT.BIN from PS3_GAME\USRDIR. EBOOT.elf appears beside it.
+  Windows 10 or 11 (64-bit), a graphics card with Direct3D 12, and about 18 GB of free space.
+
+SET UP
+  With RecompLauncher: pick both, press Set Up, then Play.
+  Without it: unpack this folder somewhere you can write, select both, and drop them on MotorStorm.exe together.
+  Building uses the whole processor for @MINUTES@. After that, MotorStorm.exe starts the game.
+
+WHAT WORKS AND WHAT DOES NOT
+  Works: menus, saving, the first race with 15 vehicles.
+  Does not work yet: the films (black screens; press the cross button to skip them), and no race has been driven to the finish yet. Only the first
+  race was tried. Expect faults and crashes. Speed was about 40 frames a second on the PC it was made on.
+  No settings, no key list and no full screen switch yet. An Xbox controller is the way to play.
+  Keyboard: arrows steer, 2 gas, 1 brake, Z cross, X circle, A square, S triangle, Q and W L1 and R1, Enter Start, Tab Select.
+
+Saves and logs are in the folder "data". When you report a fault, add data\logs\motorstorm.log.
+
+SOURCE AND LICENSES
+  https://github.com/Djassie18698/motorstorm-recomp
+  Built with ps3recomp by sp00nznet and others (MIT), changed as in the folder "patches" of that page. The folder licenses names the
+  other parts: the ATRAC3plus decoder (LGPL 2.1, its source is in tools\ps3recomp\third_party), llvm-mingw and Python.
+  Find more PC versions of console games at https://recomp.fyi/
+
+  A fan project, not made or approved by Sony Interactive Entertainment or Evolution Studios.

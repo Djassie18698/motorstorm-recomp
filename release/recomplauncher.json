@@ -1,0 +1,57 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "MotorStorm",
+  "repo": "Djassie18698/motorstorm-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc copy (decrypted .iso, or the folder with PS3_GAME) of the USA PlayStation 3 release, serial BCUS-98137.",
+      "help": "Other versions of the game do not work yet. A folder on the same drive takes no extra space; an .iso or another drive takes about 15 GB.",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ]
+    },
+    {
+      "id": "program",
+      "label": "EBOOT.elf, the decrypted program from your disc copy",
+      "help": "Make it with RPCS3: Utilities, Decrypt PS3 Binaries, and choose EBOOT.BIN from PS3_GAME\\USRDIR. It writes EBOOT.elf beside it.",
+      "role": "other",
+      "formats": [
+        { "type": "file", "extensions": ["elf"] }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": ["MotorStorm.exe"],
+    "args": ["--prepare", "--game={input:game}", "--program={input:program}"],
+    "label": "Building the game from your copy",
+    "done": ["{install}/game/ready.txt", "{install}/game/bin/MotorStorm-game.exe"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["MotorStorm.exe"],
+    "opens": "game"
+  },
+  "saves": ["{data}/saves"],
+  "folders": {
+    "game": [{ "path": "{install}/game" }],
+    "saves": [{ "path": "{data}/saves" }],
+    "logs": [{ "path": "{data}/logs" }]
+  },
+  "actions": [
+    { "id": "saves", "label": "Open Saves Folder", "open": "saves" },
+    { "id": "logs", "label": "Open Logs Folder", "open": "logs" }
+  ],
+  "exit_codes": {
+    "20": "The game is not set up yet, or its files are gone. Press Set Up Again on the game's page."
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "d3d12": "11_0" }
+    }
+  }
+}

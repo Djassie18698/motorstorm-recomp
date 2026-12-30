@@ -1,9 +1,24 @@
 # MotorStorm for PC (static recompilation)
 
-A native Windows version of the first MotorStorm (PS3, 2006), in development. It boots,
-the menus work and races run; films do not play yet and there is no release to download. STATE.md has the details.
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-No game files, firmware or translated game code are included. You need your own copy of the game.
+A native Windows version of the first MotorStorm (PS3, 2006), in development. This is an **early test version**: the menus work and
+the first race runs, with faults. [STATE.md](STATE.md) has the details.
+
+## How to play
+
+1. Get the zip from [Releases](https://github.com/Djassie18698/motorstorm-recomp/releases) and unpack it, or use RecompLauncher.
+2. Have your own disc copy of the USA release, BCUS-98137 version 1.00: a decrypted `.iso`, or the folder with `PS3_GAME`.
+3. Make `EBOOT.elf` from it with [RPCS3](https://rpcs3.net): Utilities, Decrypt PS3 Binaries, and choose `EBOOT.BIN`.
+4. Drop both on `MotorStorm.exe` together. It builds the game on your PC, in minutes. After that, `MotorStorm.exe` starts the game.
+
+No game files, firmware, keys or translated game code are in this repository or in the download. Your PC makes the game's code from
+your own copy.
+
+## Building the download
+
+`port/` is the program around the translated code, `patches/` go on ps3recomp e85647a3 (`git am`), `release/` has the start-up
+program, the setup script and `make_release.py`, which packs the zip.
 
 Listed on [recomp.fyi](https://recomp.fyi/game/motorstorm-ps3), the board of game recomp projects.
 Built with [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT, see `port/LICENSE-ps3recomp`); our changes to it are in `patches/`.

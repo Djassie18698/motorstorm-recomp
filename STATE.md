@@ -7,14 +7,16 @@ Works: menus, save data, bike screen, loading screen, race with 15 vehicles, sun
 auto exposure, HUD, crash camera. No Direct3D error in the last runs.
 
 Not done or not checked:
-- Films: the MPEG-2 films do not play (no decoder built in), so film backgrounds are black.
+- Films: Windows' own MPEG-2 decoder is built in (libs/codec/vdec_mf.c, same pictures as ffmpeg), but the game stops
+  taking pictures after a few and shows grey, so the release switches it off (PS3RECOMP_MF=0) and films are black.
+  The player's ring of 4 pictures (object + 0x60) stays full: its reader, on the drawing side, does not move on.
 - Sound: the three MultiStream plugins run interpreted. Output has not been judged by ear.
 - Only the first race was tried, never to the finish. Steering was not tried.
 - 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
   0x400400 and 0x40044C.
 - Dynamic resolution is switched off by reporting no GPU time (PS3RECOMP_GCM_REPORT_BUSY_SCALE=0, set in
   port/main.cpp). With it on, a shrunken picture is not scaled back up.
-- No launcher, controller settings or About page.
+- No launcher window, controller settings or About page.
 
 ## Build and run
 
@@ -26,6 +28,13 @@ Not done or not checked:
   `DRIVE="118:0x0200:80"` in front holds the throttle.
 - Debugging: RSX_CAP=frame:count:stride with RSX_CAP_DIR writes every render target and a list of the draws,
   FP_DUMP and VP_DUMP write the shaders, PERF=1 prints timing, RSX_SHADOW_LIT=1 switches shadows off.
+
+## The download
+
+`python release/make_release.py VERSION` packs it: MotorStorm.exe (release/launcher.c), release/setup.py, the translator, the
+runtime library built with llvm-mingw, and a cut-down llvm-mingw and Python. The setup makes the game from the player's own copy.
+The runtime library comes from build/mingw: CMake with clang from llvm-mingw and -D_WIN32_WINNT=0x0A00 (only its link step
+fails, on the Direct3D libraries, which setup.py adds).
 
 ## What the picture needed
 

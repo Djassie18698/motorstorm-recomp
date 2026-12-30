@@ -10,6 +10,7 @@
 !/docs/
 !/tools/
 !/port/
+!/release/
 !/patches/
 __pycache__/
 *.iso

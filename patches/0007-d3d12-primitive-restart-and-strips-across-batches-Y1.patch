@@ -1,7 +1,7 @@
 From 8bdfb3f916489fe8c9e42c13654d6167543c2717 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 11:25:29 +0100
-Subject: [PATCH 07/13] d3d12: primitive restart and strips across batches,
+Subject: [PATCH 07/14] d3d12: primitive restart and strips across batches,
  Y16_X16F targets, room for a race
 
 - rsx_index_assembly.h: one assembler for every indexed primitive. It stops at

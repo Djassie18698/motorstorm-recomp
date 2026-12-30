@@ -11,9 +11,9 @@ from pathlib import Path
 P = Path(__file__).resolve().parent.parent
 SDK = Path(os.environ.get("RECOMP_TOOLS", r"I:\Claude Projects\_SDKs\Recomp tools"))
 T = SDK / "ps3recomp/tools"
-ELF = P / "game/disc/PS3_GAME/USRDIR/EBOOT.elf"
+ELF = Path(os.environ.get("MS_ELF", P / "game/disc/PS3_GAME/USRDIR/EBOOT.elf"))
 SHA = "8e0abf4f611752f74f0f726f77f25e7bfef043c964451b96cffe5cf2089f3886"
-G = P / "generated"
+G = Path(os.environ.get("MS_OUT", P / "generated"))
 CODE_END = "0xCA776C"
 SETJMP, LONGJMP = "0xBA7E58", "0xBA7F7C"      # the game's own pair; its Lua uses them for errors
 # SPURS policy module of the job system: (file offset, size, link address, entry).
@@ -26,7 +26,7 @@ def run(name, *cmd):
     with open(G / f"{name}.log", "w", encoding="utf-8") as f:
         r = subprocess.run([sys.executable, *map(str, cmd)], stdout=f, stderr=subprocess.STDOUT)
     if r.returncode:
-        raise SystemExit(f"{name} failed, see generated/{name}.log\n" + (G / f"{name}.log").read_text(errors="replace")[-2500:])
+        raise SystemExit(f"{name} failed, see {G / name}.log\n" + (G / f"{name}.log").read_text(errors="replace")[-2500:])
     print(f"{name}: ok, {time.time() - t:.0f} s", flush=True)
 
 
@@ -36,7 +36,7 @@ def ppu():
     run("loader", T / "ppu_loader.py", ELF, "-o", G / "meta")
     run("find", T / "find_functions.py", ELF, "--seed-json", G / "meta/EBOOT.functions.json", "--output", G / "meta/found.json")
     run("ppu", T / "ppu_lifter.py", ELF, "--functions", G / "meta/found.json", "--hle-stubs", G / "meta/EBOOT.imports.json",
-        "--code-end", CODE_END, "--source-name", "ppu_recomp.cpp", "--chunks", 64, "--jobs", 12,
+        "--code-end", CODE_END, "--source-name", "ppu_recomp.cpp", "--chunks", 64, "--jobs", os.environ.get("MS_JOBS", 12),
         "--setjmp", SETJMP, "--longjmp", LONGJMP, "-o", G / "ppu")
 
 
