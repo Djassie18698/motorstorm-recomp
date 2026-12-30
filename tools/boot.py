@@ -25,6 +25,7 @@ ENV = {
     "PS3RECOMP_SPU_TASK_POOL": "1",
     "PS3RECOMP_SPU_LIVE_HOLDERS": "1",
     "PS3_WINDOW_QUIET": "1",  # off the desktop, no focus: test runs do not get in the way
+    "PS3_MUTE": "1",  # test runs make no sound; the game itself still mixes it
     "GCM_SEMA_ACQUIRE": "1",  # wait on RSX semaphores as the hardware does: SPU jobs fill the commands behind them
     "GCM_SEMA_ACQUIRE_MS": "10000",
     "PS3_EXIT_CHAIN": "1",
