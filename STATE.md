@@ -20,11 +20,12 @@ Not done or not checked:
   3dsky_dustdevil_night), 18 race 0 is a storm whose own settings are dim (sun 0.3 instead of 1.5, auto exposure 0). Not compared with
   a real PS3. Its missing fog was a fault and is fixed.
 - Ticket 14 race 0 once showed a grey picture with a black vehicle. It did not come back in later runs; cause unknown.
-- Open since patches 0026 and 0027: ticket 14 race 3 gave one nearly black picture with a teal band at 0:17.71 (build/runs/spd14/shot_162.png).
-  A second run with a picture every second from 0:00 to 0:25 was right (build/runs/spd14b). A camera inside the green truck, or a fault: not known.
-  To compare: build/agents/speed/before.exe is the program without 0026 and 0027, step1.exe has only 0026.
-- 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
-  0x400400 and 0x40044C.
+- Ticket 14 race 3 once gave one nearly black picture with a teal band (build/runs/spd14/shot_162.png, brightness 24). Not reproduced:
+  six more races, three with and three without patches 0026 and 0027, 56 pictures each from 0:00 to 0:25, were never darker than 51 and
+  52. Cause not found (a camera inside the green truck, or a rare fault); nothing points at the two patches. Script: build/tools/dark.sh.
+- The game's clock (0x605A14; fields 0x10 rate 60, 0x14 scale, 0x18 n, 0x1C compensation): every picture is n/60 s. 0x605BAC sets n: the
+  menus 1 (0x4ECA90), the race 2 (0x4EE720). scripts/globalparams.lua has FrameRateMode("30Hz Lock"); the program compares that with
+  "Compensation" only (0x3DE544). SWITCHES in tools/lift.py makes both switchable: MS_FPS60=1, MS_COMPENSATE=1.
 - Dynamic resolution is switched off by reporting no GPU time (PS3RECOMP_GCM_REPORT_BUSY_SCALE=0, set in
   port/main.cpp). With it on, a shrunken picture is not scaled back up.
 - Tests never make sound: tools/boot.py sets PS3_MUTE=1. The mixer still runs, so the sound figures stay valid.

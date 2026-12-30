@@ -57,13 +57,11 @@ pictures, then `gh release create`.
 
 ## Next, in this order
 
-0. **Before a release: the dark picture** in ticket 14 race 3 (STATE.md, "Open since patches 0026 and 0027"). Seen once, not explained.
-1. **Decide on toolkit commit eba74648** (branch `motorstorm-dark`, not merged): each vehicle's rendered reflection cube is read as a
-   cube. Ran without errors in tickets 14, 18 and 21, but no difference was seen. The dark races themselves are settled, see STATE.md.
-2. **A steady 30 fps.** About 22.7 on the crowded start line now, about 30 after it. Hashing and texture views are done (patches 0026, 0027);
-   what is left on the drawing thread is vertex conversion (`rsx_fetch16`, `upload_vp_ix`), and it now also waits for the game's own threads.
-   Ideas not tried: keep converted meshes that do not change, convert on several threads. None of this is in a release yet (v0.4.0 is older).
-3. **More headroom for the sound**: from 1 to 40% of the blocks come too late, depending on the run. Find out why runs differ so much. The three plugins the game loads at run
-   time go through the interpreter; `spu_func_00009D5C` is the largest translated part.
-4. **60 fps as an option.** The original runs at 30. Find out first which logic counts frames: the retail time-step values are in STATE.md.
+1. **Toolkit commit eba74648** (branch `motorstorm-dark`, not merged): each vehicle's rendered reflection cube is read as a cube. Ran
+   without errors in tickets 14, 18 and 21, but no difference was seen.
+2. **60 fps as an option.** MS_FPS60=1 takes the 30 fps lock off (STATE.md, the game's clock). The opening of the race then runs at 28 to
+   37 fps, so it needs about twice the speed: find what a picture waits for, on the drawing thread and in the game's own threads.
+3. Sound: the mixer's effects are translated now (tools/discfiles.py takes them from the disc's archive), gaps in the race went from
+   20-34% to 0.6-5%. Nobody has listened to it.
+4. A PC without AVX2, and what a player's own setup builds with patches 0026 to 0029.
 5. Test inside RecompLauncher, a PC without AVX2, big rigs, and the tickets not driven yet.

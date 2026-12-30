@@ -5,7 +5,7 @@
 
 Writes generated/. That is the game's own code in another form: never publish it.
 """
-import argparse, concurrent.futures as cf, hashlib, os, subprocess, sys, time
+import argparse, concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, time
 from pathlib import Path
 
 P = Path(__file__).resolve().parent.parent
@@ -24,7 +24,20 @@ PATCHES = {
     # compiles its shaders and can take longer on a PC: wait 1024 s. sldi r28,r3,2 -> sldi r28,r3,10
     0xBFBC60: (0xBEBC60, 0x787C1764, 0x787C5564),
 }
+# Words that are swapped while the game runs, by a switch in port/main.cpp: address: (old, new, switch). The game's clock steps
+# n/60 s per picture. The race sets n = 2 and the menus n = 1; ms_fps60 gives the race n = 1 as well. A clock can also follow
+# the real time a picture took instead of counting on n (the game's own FrameRateMode "Compensation"): ms_compensate.
+SWITCHES = {
+    0x4EE718: (0x38800002, 0x38800001, "ms_fps60"),       # li r4,2 -> li r4,1  start of a race
+    0x013034: (0x39000002, 0x39000001, "ms_fps60"),       # li r8,2 -> li r8,1  start of the game
+    0x013030: (0x38C00000, 0x38C00001, "ms_compensate"),  # li r6,0 -> li r6,1  for each of the three clocks
+    0x400400: (0x38C00000, 0x38C00001, "ms_compensate"),
+    0x40044C: (0x38C00000, 0x38C00001, "ms_compensate"),
+}
 IMAGES = (("spu_multistream_E4C180", 0xE4C180, 57200), ("spu_havok_E75380", 0xE75380, 124150))
+
+MIXER = "spu_multistream_E4C180"               # Sony's sound mixer; it loads its effects as separate programs
+PLUGIN_ID = 300                                # first image id of those
 
 
 def run(name, *cmd):
@@ -47,9 +60,11 @@ def ppu():
     elf.write_bytes(data)
     run("loader", T / "ppu_loader.py", elf, "-o", G / "meta")
     run("find", T / "find_functions.py", elf, "--seed-json", G / "meta/EBOOT.functions.json", "--output", G / "meta/found.json")
+    (G / "meta/switches.json").write_text(json.dumps({"patches": [
+        {"addr": hex(a), "orig": hex(o), "new": hex(n), "guard": g} for a, (o, n, g) in SWITCHES.items()]}))
     run("ppu", T / "ppu_lifter.py", elf, "--functions", G / "meta/found.json", "--hle-stubs", G / "meta/EBOOT.imports.json",
         "--code-end", CODE_END, "--source-name", "ppu_recomp.cpp", "--chunks", 64, "--jobs", os.environ.get("MS_JOBS", 12),
-        "--setjmp", SETJMP, "--longjmp", LONGJMP, "-o", G / "ppu")
+        "--setjmp", SETJMP, "--longjmp", LONGJMP, "--insn-patches", G / "meta/switches.json", "-o", G / "ppu")
 
 
 def spu():
@@ -68,6 +83,67 @@ def spu():
         "--title", "MotorStorm", "--constructor", "--relift")
     run("jobs", T / "lift_jobmods.py", "--engine-elf", ELF, "--out", out, "--register", out / "jobmods_register.c",
         "--symbol-prefix", "ms1")
+    plugins(img, out)
+
+
+def plugin_starts(e):
+    """Every place in a plugin's code where a function can start that nothing calls directly: behind a jump, after the padding."""
+    sho, (n, names) = struct.unpack_from(">I", e, 32)[0], struct.unpack_from(">HH", e, 48)
+    sh = [struct.unpack_from(">10I", e, sho + 40 * i) for i in range(n)]
+    text = next(s for s in sh if e[sh[names][4] + s[0]:].split(b"\0")[0] == b".text")
+    out, after = [], False
+    for i in range(0, text[5], 4):
+        w = struct.unpack_from(">I", e, text[4] + i)[0]
+        if after and w and w >> 21 not in (0x001, 0x201):
+            out.append(text[3] + i)
+            after = False
+        after |= w >> 21 == 0x1A8 or w >> 23 in (0x64, 0x60)
+    return out
+
+
+def plugins(img, out):
+    """The mixer's effects (echo, filter, compressor, ...) are files in the disc's archive."""
+    from build_spu_workloads import debase_includes
+    from discfiles import Archive
+    disc = ELF.parent
+    if not (disc / "cache_ps3.dat").exists():
+        print("plugins: no cache_ps3.dat beside the program, the sound effects stay interpreted (slower)", flush=True)
+        return
+    arc, seen, todo = Archive(disc, ELF), {}, []
+    for name in sorted(n for n in arc.files if n.endswith(".pic")):
+        e = arc.read(name)
+        assert e[:4] == b"\x7fELF", name
+        off, va, _, size = struct.unpack_from(">4I", e, 56)
+        code = e[off:off + size]
+        if code in seen.values():
+            continue
+        key = "mplug_" + re.sub(r"\W", "_", Path(name).stem.replace("mstream_dsp_", "")) + "_" + hashlib.sha256(code).hexdigest()[:8]
+        seen[key] = code
+        (img / "plugins").mkdir(exist_ok=True)
+        (img / "plugins" / f"{key}.elf").write_bytes(e)
+        todo.append((key, va, plugin_starts(e)))
+    def lift(t):
+        key, va, starts = t
+        elf = img / "plugins" / f"{key}.elf"
+        (out / key).mkdir(exist_ok=True)
+        run(key, T / "spu_lifter.py", elf, "--auto-functions", elf, "--reloc", "--extra-funcs", ",".join(map(hex, starts)),
+            "--symbol-prefix", key + "_", "-o", out / key)
+        for f in ("spu_recomp.c", "spu_recomp.h"):
+            debase_includes(str(out / key / f))
+    with cf.ThreadPoolExecutor(int(os.environ.get("MS_JOBS", 12))) as ex:
+        list(ex.map(lift, todo))
+    host = int(re.search(rf"spu_begin_image\((\d+)\); {MIXER}_", (out / "spu_workloads.c").read_text(encoding="utf-8"))[1])
+    c = ["/* Generated by tools/lift.py: the sound mixer's effects, recognized by content when it loads them. */",
+         '#include "spu_overlay_residency.h"', "extern void spu_begin_image(int);"]
+    for key, va, _ in todo:
+        c += [f"extern void {key}_spu_recomp_register(void);", f"static const unsigned char {key}[{len(seen[key])}] = {{",
+              *(",".join(map(str, seen[key][i:i + 32])) + "," for i in range(0, len(seen[key]), 32)), "};"]
+    c += ["__attribute__((constructor)) static void register_plugins(void)", "{"]
+    for i, (key, va, _) in enumerate(todo, PLUGIN_ID):
+        c += [f"    spu_begin_image({i}); {key}_spu_recomp_register();",
+              f"    spu_overlay_register_plugin({key}, sizeof {key}, 0x{va:X}, {i}, {host});"]
+    (out / "plugins_register.c").write_text("\n".join(c + ["    spu_begin_image(0);", "}", ""]), encoding="utf-8", newline="\n")
+    print(f"plugins: {len(todo)} sound effects", flush=True)
 
 
 if __name__ == "__main__":

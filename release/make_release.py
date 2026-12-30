@@ -44,7 +44,7 @@ files(R, OUT, "recomplauncher.json")
 (OUT / "README.txt").write_text((R / "README.txt").read_text(encoding="utf-8").replace("@VERSION@", V).replace(
     "@MINUTES@", "about 5 minutes on a 16-thread PC, longer on a smaller one"), encoding="utf-8", newline="\r\n")
 files(R, T, "setup.py")
-files(P / "tools", T, "lift.py")
+files(P / "tools", T, "lift.py", "discfiles.py")
 files(P / "port", T / "port", "*.cpp", "*.h")
 files(P / "build/mingw", T / "port", "ppu_hle_nids.cpp")
 
@@ -83,7 +83,7 @@ for f in (TC / "share").rglob("COPYING*"):
 
 # the build id changes when anything that makes the game does
 h = hashlib.sha256()
-for f in sorted(p for d in ("port", "ps3recomp", "lib") for p in (T / d).rglob("*") if p.is_file()) + [T / "lift.py", T / "setup.py"]:
+for f in sorted(p for d in ("port", "ps3recomp", "lib") for p in (T / d).rglob("*") if p.is_file()) + [T / "lift.py", T / "discfiles.py", T / "setup.py"]:
     h.update(f.relative_to(T).as_posix().encode() + f.read_bytes())
 (T / "build-id.txt").write_text(h.hexdigest()[:16])
 

@@ -212,18 +212,28 @@ static DWORD WINAPI frame_clock(LPVOID)
             rsx_ok ? "OK -- window open" : "FAILED");
 
     unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    /* 59.94 Hz, as the console's 720p output, in units of the performance counter times
+     * 60000. Rounded to 16 ms it was 62.5 Hz, and the whole game ran 4% too fast. */
+    LARGE_INTEGER qpf, qpc;
+    QueryPerformanceFrequency(&qpf);
+    const long long period = qpf.QuadPart * 1001;
+    const auto clock_now = [&] { QueryPerformanceCounter(&qpc); return qpc.QuadPart; };
+    const long long clock_start = clock_now();
+    long long next_tick = 0;
 
     for (;;) {
         /* Wait on the FIFO kick event, not a flat Sleep(4): the runtime
          * signals it when the guest needs the walker now (a dry fence queue,
          * a ring recycle, and, opted in, an SPU write of put). Nothing kicks:
          * the same 4 ms. GCM_FIFO_KICK=0 restores the plain sleep. */
-        cellGcm_fifo_kick_wait(4);
-        ULONGLONG now = GetTickCount64();
+        long long now = (clock_now() - clock_start) * 60000;
+        const long long left = next_tick - now;              /* the tick on time, not up to 4 ms late */
+        const unsigned ms = left <= 0 ? 0 : (unsigned)(left / (qpf.QuadPart * 60)) + 1;
+        if (ms) cellGcm_fifo_kick_wait(ms < 4 ? ms : 4);
+        now = (clock_now() - clock_start) * 60000;
 
         int fired = 0;
-        while ((long long)(now - next_tick) >= 0 && fired < 240) {
+        while (now - next_tick >= 0 && fired < 240) {
             cellGcmTickVBlank();
             cellGcmTickFlip();
             /* Present a pending flip BEFORE draining any further. The flip
@@ -239,7 +249,7 @@ static DWORD WINAPI frame_clock(LPVOID)
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
             if (rsx_ok) cellGcm_rsx_process_fifo();
-            next_tick += 16;             /* ~60 Hz */
+            next_tick += period;
             fired++;
         }
         if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */
@@ -305,9 +315,16 @@ static void derive_vfs_root(const char* eboot)
 /* ---------------------------------------------------------------------------
  * Settings this game needs
  * -----------------------------------------------------------------------*/
+/* Switches in the lifted code (SWITCHES in tools/lift.py). MS_FPS60=1: the race runs
+ * at 60 pictures a second instead of 30. MS_COMPENSATE=1: the game's clock follows the
+ * time a picture really took, so a slow picture does not slow the race down. */
+extern "C" { int ms_fps60, ms_compensate; }
+
 /* Defaults for runtime switches; a value already in the environment wins. */
 static void title_defaults(void)
 {
+    if (const char* v = getenv("MS_FPS60")) ms_fps60 = atoi(v);
+    if (const char* v = getenv("MS_COMPENSATE")) ms_compensate = atoi(v);
     static const struct { const char* name; const char* value; } d[] = {
         /* The PPU reads the 64x64 brightness surface back for auto exposure. */
         { "RSX_LAND_TARGETS", "02A30480" },

@@ -1,0 +1,424 @@
+From ecbce024e8b4e0e6dddd62589d18b334639ce58c Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:06:09 +0100
+Subject: [PATCH 28/29] rsx d3d12: indexed draws convert their vertices on
+ helper threads
+
+The FIFO walker lists the distinct vertices of a draw, two helpers run
+rsx_fetch16 over them (RSX_VTX_THREADS=<n>, 0 = as before). The walker waits
+for them before the guest can learn that get passed the draws and before
+anything on the FIFO writes guest memory.
+
+test_rsx_vertex_jobs: 6 million random vertices, guest memory rewritten after
+every finish.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                          |  11 +++
+ libs/video/cellGcmSys.c                 |  15 ++++
+ libs/video/rsx_d3d12_backend.c          |  27 +++++-
+ libs/video/rsx_vertex_jobs.c            | 112 ++++++++++++++++++++++++
+ libs/video/rsx_vertex_jobs.h            |  29 ++++++
+ libs/video/tests/test_rsx_vertex_jobs.c |  56 ++++++++++++
+ 6 files changed, 249 insertions(+), 1 deletion(-)
+ create mode 100644 libs/video/rsx_vertex_jobs.c
+ create mode 100644 libs/video/rsx_vertex_jobs.h
+ create mode 100644 libs/video/tests/test_rsx_vertex_jobs.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 53219722..11d7dc15 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -643,6 +643,17 @@ if(PS3RECOMP_BUILD_TESTS)
+     endif()
+     add_test(NAME rsx_vertex_fetch COMMAND test_rsx_vertex_fetch)
+ 
++    # The same conversion on helper threads.
++    add_executable(test_rsx_vertex_jobs
++        libs/video/tests/test_rsx_vertex_jobs.c
++        libs/video/rsx_vertex_jobs.c
++        libs/video/rsx_vertex_fetch.c)
++    target_include_directories(test_rsx_vertex_jobs PRIVATE include libs/video)
++    if(PS3RECOMP_HAS_MSSE41)
++        target_compile_options(test_rsx_vertex_jobs PRIVATE -msse4.1)
++    endif()
++    add_test(NAME rsx_vertex_jobs COMMAND test_rsx_vertex_jobs)
++
+     # cellAudio's mixer pacing decision (libs/audio/audio_pace.h) against a
+     # simulated clock and device queue: pure, so no runtime and no host audio.
+     # The pacing is POSIX-only (WASAPI is untouched) and so is the test's clock.
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 352c42a1..f75905ee 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -370,6 +370,13 @@ static void gcm_tile_publish(u32 index)
+     else          rsx_tiling_set(index, 0, 0, 0, 0, 0);
+ }
+ 
++/* A backend that reads vertices on helper threads sets this: it returns once
++ * the draws walked so far read no guest memory any more. The walker calls it
++ * before the guest can learn that `get` passed them, and before a command
++ * writes guest memory. */
++void (*g_gcm_reads_finish)(void);
++static void gcm_reads_finish(void) { if (g_gcm_reads_finish) g_gcm_reads_finish(); }
++
+ static void gcm_tiles_publish(void)
+ {
+     for (u32 i = 0; i < CELL_GCM_MAX_TILE_COUNT; i++) gcm_tile_publish(i);
+@@ -1600,6 +1607,7 @@ static void nv3089_blit(void)
+ 
+ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+ {
++    gcm_reads_finish();
+     /* GCM2D_TRACE=1: histogram of (subchannel, method) actually seen. The
+      * subchannel a title binds each 2D object to is libgcm-version-specific and
+      * SET_OBJECT binds are not tracked, so state landing on an unexpected
+@@ -2356,6 +2364,8 @@ static int gcm_word_diag(void)
+ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
+ {
+     extern u32 g_rsx_last_reference;
++    /* Reference, notify, report, back-end and texture-read semaphores. */
++    if (m == 0x50u || m == 0x104u || m == 0x1800u || m == 0x1D70u || m == 0x1D74u) gcm_reads_finish();
+     /* NV4097 back-end write / texture-read semaphore release: the label lands
+      * inside rsx_process_method, so publish `get` past the command first, as
+      * for NV406E RELEASE. */
+@@ -2686,6 +2696,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+              * on would mix the next frame's head into the batch (wave: every
+              * frame split across 4 presents, layout flashing/zooming). */
+             extern s32 cellGcmSetFlipCommand(u32 bufferId);
++            gcm_reads_finish();
+             s_fifo_getoff += 4;
+             gcm_fifo_flip_resets_state(&s_state);
+             /* Count the flip WORDS the title actually writes into the FIFO,
+@@ -2785,6 +2796,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                   s_park_pass = 1;
+                   break;
+               }
++              gcm_reads_finish();
+               if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
+               s_fifo_getoff = tgt;
+               /* get is the RSX's fetch pointer: a title polling it sees the
+@@ -2847,6 +2859,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                 break;
+             }
+             if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
++                gcm_reads_finish();
+                 int sem_blocked = 0;
+                 for (u32 i = 0; i < count; i++) {
+                     u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
+@@ -2952,6 +2965,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                   if (sd && subch == 7 && (PS3_LOG_FIRST(s7, 16)))
+                       fprintf(stderr, "[subch7] method=0x%04X data=0x%08X\n",
+                               m, vm_read32(dea)); }
++                if (subch == 7) gcm_reads_finish();     /* user commands, flips */
+                 if (subch == 7 && m == 0x0B00u) {
+                     extern void rsx_raise_user_cmd(u32 arg);
+                     rsx_raise_user_cmd(vm_read32(dea));
+@@ -3169,6 +3183,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                              gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
+       } else { stuck = 0; last = s_fifo_getoff; } }
+ 
++    gcm_reads_finish();
+     /* Publish progress: get chases put; ref advances at most ONE queued fence
+      * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
+      * value stays observable to equality-waiters. The wrap recycle path polls
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 4579ee23..ac65dc0c 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -26,6 +26,7 @@
+ #include "rsx_primitives.h"
+ #include "rsx_index_assembly.h"
+ #include "rsx_vertex_fetch.h"
++#include "rsx_vertex_jobs.h"
+ #include "rsx_texture_layout.h"
+ #include "cellGcmSys.h"   /* cellGcmGetDisplayBufferByFlipIndex: the flipped buffer, for the drop counters */
+ #include "rsx_present_thread.h"
+@@ -5108,6 +5109,7 @@ static void render_frame(void)
+      * polygons). These workloads are a few draws/frame, so full serialisation
+      * costs little. */
+     wait_for_gpu();
++    rsx_vertex_jobs_finish();
+     release_retired();
+     land_store();
+     rdoc_frame_begin(s_d3d.draw_count);
+@@ -6813,6 +6815,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+         s_last_clear_presented_flip = s_last_clear_boundary_flip;
+     }
+     s_dbg_clears_since_present++;
++    rsx_vertex_jobs_finish();
+     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++) s_d3d.draws[_i].indexed = 0;
+     s_ix_run_valid = 0;
+     s_d3d.draw_count   = 0;
+@@ -7074,6 +7077,17 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
+  * vertices of one draw. VTX_PLAN_CHECK=1 compares every vertex with the
+  * per-attribute walk above. */
+ static rsx_fetch16_plan s_vplan;
++/* Convert on the helper threads? Not while a debug switch looks at vertices. */
++static int vtx_jobs_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        extern void (*g_gcm_reads_finish)(void);
++        on = !getenv("VTX_PLAN_CHECK") && rsx_vertex_jobs_threads() > 0;
++        if (on) g_gcm_reads_finish = rsx_vertex_jobs_finish;
++    }
++    return on && s_vs_on <= 0;
++}
+ static void read_vp_vertex_planned(const rsx_state* state, u32 vi, VPSlot* out16)
+ {
+     if (s_vs_on > 0) s_vs.conv++;
+@@ -7536,6 +7550,8 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
+     rsx_fetch16_begin(&s_vplan, state);
+     u32 n = s_ix_nverts, e = 0;
++    const int jobs = vtx_jobs_on();
++    u32* jl = jobs ? rsx_vertex_jobs_list() : NULL; u32 jn = 0;   /* the open job: vertices n-jn .. n-1 */
+     for (u32 k = 0; k < count; k++) {
+         const u32 kk = first + k;
+         const u32 ix = sixteen ? (((u32)ip[kk * 2] << 8) | ip[kk * 2 + 1])
+@@ -7550,16 +7566,25 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+              * run; nothing of it is published, the list path takes the draw. */
+             s_ix_run_valid = 0;
+             if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
++            rsx_vertex_jobs_finish();       /* the list path writes the same place */
+             return 0;
+         }
+         if (s_ix_stamp[ix] != s_ix_gen) {
+             s_ix_stamp[ix] = s_ix_gen;
+             s_ix_slot[ix] = n;
+-            read_vp_vertex_planned(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
++            if (jobs) {
++                jl[jn++] = ix;
++                if (jn == RSX_VERTEX_JOB_MAX) {
++                    rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)(s_ix_vbase + n + 1 - jn) * 16]);
++                    jl = rsx_vertex_jobs_list(); jn = 0;
++                }
++            } else
++                read_vp_vertex_planned(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
+             n++;
+         }
+         e += rsx_index_assembly_push(&s_ix_asm, primitive, s_ix_slot[ix], ib + e);
+     }
++    if (jn) rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)(s_ix_vbase + n - jn) * 16]);
+     s_d3d.vp_vb_offset += (n - s_ix_nverts) * VP_VERT_STRIDE;
+     s_ix_nverts = n;
+     s_d3d.vp_ib_offset += e;
+diff --git a/libs/video/rsx_vertex_jobs.c b/libs/video/rsx_vertex_jobs.c
+new file mode 100644
+index 00000000..f7e28b4f
+--- /dev/null
++++ b/libs/video/rsx_vertex_jobs.c
+@@ -0,0 +1,112 @@
++/* Vertex conversion on helper threads: see rsx_vertex_jobs.h. */
++#include "rsx_vertex_jobs.h"
++#include <stdlib.h>
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdatomic.h>
++#include <stdio.h>
++
++#define JOBS 2048u          /* power of two */
++typedef struct {
++    rsx_fetch16_plan plan;
++    float (*out)[16][4];
++    u32 n;
++    u32 list[RSX_VERTEX_JOB_MAX];
++} vjob;
++static vjob* s_job;
++/* Jobs are numbered from 0 on and never renumbered: added, taken, done. */
++static _Alignas(64) atomic_ullong s_added;
++static _Alignas(64) atomic_ullong s_taken;
++static _Alignas(64) atomic_ullong s_done;
++static _Alignas(64) atomic_int    s_asleep;
++static unsigned long long s_open;   /* first job since the last finish; owner only */
++static int s_threads = -1;
++static SRWLOCK s_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE s_wake = CONDITION_VARIABLE_INIT;
++
++static int run_one(void)
++{
++    unsigned long long t = atomic_load(&s_taken);
++    do { if (t >= atomic_load(&s_added)) return 0; }
++    while (!atomic_compare_exchange_weak(&s_taken, &t, t + 1));
++    /* The slot stays this job's until it is counted done. */
++    vjob* j = &s_job[t & (JOBS - 1)];
++    for (u32 i = 0; i < j->n; i++) rsx_fetch16(&j->plan, j->list[i], j->out[i]);
++    /* The locked add also empties this core's write-combining buffers. */
++    atomic_fetch_add(&s_done, 1);
++    return 1;
++}
++
++static DWORD WINAPI helper(LPVOID arg)
++{
++    (void)arg;
++    for (;;) {
++        int idle = 0;
++        while (idle < 400) {                /* some 20 us, then sleep */
++            if (run_one()) idle = 0; else { idle++; YieldProcessor(); }
++        }
++        AcquireSRWLockExclusive(&s_lock);
++        atomic_fetch_add(&s_asleep, 1);
++        while (atomic_load(&s_taken) >= atomic_load(&s_added))
++            SleepConditionVariableSRW(&s_wake, &s_lock, INFINITE, 0);
++        atomic_fetch_sub(&s_asleep, 1);
++        ReleaseSRWLockExclusive(&s_lock);
++    }
++}
++
++int rsx_vertex_jobs_threads(void)
++{
++    if (s_threads >= 0) return s_threads;
++    SYSTEM_INFO si; GetSystemInfo(&si);
++    const char* e = getenv("RSX_VTX_THREADS");
++    int n = e ? atoi(e) : si.dwNumberOfProcessors >= 12 ? 2 : si.dwNumberOfProcessors >= 8 ? 1 : 0;
++    if (n > 8) n = 8;
++    s_threads = 0;
++    if (n > 0 && !s_job) s_job = (vjob*)malloc(sizeof(vjob) * JOBS);
++    for (int i = 0; i < n && s_job; i++) {
++        HANDLE h = CreateThread(NULL, 0, helper, NULL, 0, NULL);
++        if (!h) break;
++        SetThreadDescription(h, L"rsx vertices");
++        CloseHandle(h); s_threads++;
++    }
++    fprintf(stderr, "[RSX] vertex helpers: %d\n", s_threads);
++    return s_threads;
++}
++
++u32* rsx_vertex_jobs_list(void)
++{
++    const unsigned long long a = atomic_load_explicit(&s_added, memory_order_relaxed);
++    if (a - s_open >= JOBS) rsx_vertex_jobs_finish();
++    return s_job[a & (JOBS - 1)].list;
++}
++
++void rsx_vertex_jobs_add(const rsx_fetch16_plan* plan, u32 n, float (*out)[16][4])
++{
++    if (!n) return;
++    const unsigned long long a = atomic_load_explicit(&s_added, memory_order_relaxed);
++    vjob* j = &s_job[a & (JOBS - 1)];
++    j->plan = *plan; j->n = n; j->out = out;
++    atomic_store(&s_added, a + 1);          /* seq_cst: before the look at s_asleep */
++    if (atomic_load(&s_asleep)) {
++        AcquireSRWLockExclusive(&s_lock); ReleaseSRWLockExclusive(&s_lock);
++        WakeConditionVariable(&s_wake);
++    }
++}
++
++void rsx_vertex_jobs_finish(void)
++{
++    const unsigned long long a = atomic_load_explicit(&s_added, memory_order_relaxed);
++    if (a == s_open) return;
++    while (run_one()) {}
++    for (u32 spin = 0; atomic_load(&s_done) != a; spin++)
++        if (spin > 4000) SwitchToThread(); else YieldProcessor();
++    s_open = a;
++}
++#else
++int  rsx_vertex_jobs_threads(void) { return 0; }
++u32* rsx_vertex_jobs_list(void) { return NULL; }
++void rsx_vertex_jobs_add(const rsx_fetch16_plan* p, u32 n, float (*o)[16][4]) { (void)p; (void)n; (void)o; }
++void rsx_vertex_jobs_finish(void) {}
++#endif
+diff --git a/libs/video/rsx_vertex_jobs.h b/libs/video/rsx_vertex_jobs.h
+new file mode 100644
+index 00000000..23b83e1f
+--- /dev/null
++++ b/libs/video/rsx_vertex_jobs.h
+@@ -0,0 +1,29 @@
++/* Vertex conversion on helper threads.
++ *
++ * The thread that walks the FIFO lists the vertices a draw needs; the helpers
++ * run rsx_fetch16 over them. One thread adds jobs and finishes them.
++ *
++ * rsx_vertex_jobs_finish() returns when every added vertex is written and no
++ * guest memory is read any more. The owner calls it before the guest can learn
++ * that the RSX got past a draw (get, semaphores, references, reports, flips),
++ * before anything on the FIFO writes guest memory, and before the GPU reads
++ * the buffer. With nothing added it costs one comparison. */
++#ifndef PS3RECOMP_RSX_VERTEX_JOBS_H
++#define PS3RECOMP_RSX_VERTEX_JOBS_H
++#include "rsx_vertex_fetch.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define RSX_VERTEX_JOB_MAX 256      /* vertices of one job */
++
++/* Helpers in use; starts them on the first call. RSX_VTX_THREADS=<n>, 0 = none. */
++int  rsx_vertex_jobs_threads(void);
++/* Room for up to RSX_VERTEX_JOB_MAX vertex numbers, valid until the add. */
++u32* rsx_vertex_jobs_list(void);
++/* Vertices list[0..n) of the plan, to out[0..n) (16 vec4 each). */
++void rsx_vertex_jobs_add(const rsx_fetch16_plan* plan, u32 n, float (*out)[16][4]);
++void rsx_vertex_jobs_finish(void);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/libs/video/tests/test_rsx_vertex_jobs.c b/libs/video/tests/test_rsx_vertex_jobs.c
+new file mode 100644
+index 00000000..5b420a55
+--- /dev/null
++++ b/libs/video/tests/test_rsx_vertex_jobs.c
+@@ -0,0 +1,56 @@
++/* rsx_vertex_jobs: what the helper threads write is what rsx_fetch16 writes,
++ * after every finish, also when the guest memory changes right after it. */
++#include "rsx_vertex_jobs.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++uint8_t* vm_base;
++u32 cellGcmResolveLocated(int local, u32 offset) { return (local ? 0x400000u : 0u) + offset; }
++
++static u32 seed = 1;
++static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
++
++#define OUT 60000u
++int main(void)
++{
++    vm_base = malloc(0xA00000);
++    for (u32 i = 0; i < 0xA00000; i++) vm_base[i] = (u8)rnd();
++    float (*got)[16][4] = malloc(sizeof(*got) * OUT), (*want)[16][4] = malloc(sizeof(*want) * OUT);
++    if (!getenv("RSX_VTX_THREADS")) putenv("RSX_VTX_THREADS=3");
++    const int nt = rsx_vertex_jobs_threads();
++    if (!nt) { printf("no helper threads here, skipped\n"); return 0; }
++    unsigned long long verts = 0; int bad = 0;
++    for (int round = 0; round < 1500 && !bad; round++) {
++        u32 at = 0;
++        /* some rounds overfill the ring of 2048 jobs with tiny ones */
++        const u32 draws = round % 100 == 99 ? 5000 : 1 + rnd() % 60;
++        for (u32 d = 0; d < draws; d++) {
++            static rsx_state st; memset(&st, 0, sizeof st);
++            for (int a = 0; a < 16; a++) {
++                for (int c = 0; c < 4; c++) st.vertex_data4f[a][c] = (float)(rnd() & 0xFFFF);
++                rsx_vertex_attrib* v = &st.vertex_attribs[a];
++                v->enabled = rnd() & 1; v->type = 1 + rnd() % 7; v->size = 1 + rnd() % 4;
++                v->stride = 4 + rnd() % 60; v->offset = (rnd() & 0x80000000u) | (rnd() % 0x100000u);
++                v->frequency = rnd() % 4;
++            }
++            st.frequency_divider_op = rnd() & 0xFFFF;
++            rsx_fetch16_plan p; rsx_fetch16_begin(&p, &st);
++            u32 n = draws == 5000 ? 1 + rnd() % 4 : rnd() % (RSX_VERTEX_JOB_MAX + 1);
++            if (at + n > OUT) break;
++            u32* l = rsx_vertex_jobs_list();
++            rsx_fetch16_plan q = p;
++            for (u32 i = 0; i < n; i++) { l[i] = rnd() % 40000u; rsx_fetch16(&q, l[i], want[at + i]); }
++            rsx_vertex_jobs_add(&p, n, &got[at]);
++            at += n;
++            if (rnd() % 200 == 0) rsx_vertex_jobs_finish();
++        }
++        rsx_vertex_jobs_finish();
++        for (int i = 0; i < 4000; i++) vm_base[rnd() % 0xA00000] = (u8)rnd();   /* the guest reuses its memory */
++        if (memcmp(got, want, sizeof(*got) * at)) { bad = 1; printf("round %d differs\n", round); }
++        memset(got, 0xCC, sizeof(*got) * at);
++        verts += at;
++    }
++    printf("%d helpers, %llu vertices, %s\n", nt, verts, bad ? "FAILED" : "all the same");
++    return bad;
++}
+-- 
+2.56.1.windows.1
+

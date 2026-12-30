@@ -10,7 +10,7 @@ from ctypes import wintypes as w
 from pathlib import Path
 
 P = Path(__file__).resolve().parent.parent
-EXE = P / "build/port/MotorStorm.exe"
+EXE = Path(os.environ.get("MS_EXE", P / "build/port/MotorStorm.exe"))   # MS_EXE: another version of the program, also called MotorStorm.exe
 ELF = P / "game/disc/PS3_GAME/USRDIR/EBOOT.elf"
 ENV = {
     "PS3_TITLE": "MotorStorm",
