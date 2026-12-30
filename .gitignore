@@ -1,0 +1,21 @@
+# Everything is ignored except our own files, so no game file, firmware,
+# key or code made from the game can get in by accident.
+/*
+!/.gitignore
+!/.recomp.json
+!/README.md
+!/PLAN.md
+!/STATE.md
+!/docs/
+!/tools/
+__pycache__/
+*.iso
+*.pkg
+*.rap
+*.dkey
+*.elf
+*.self
+*.sprx
+*.prx
+*.BIN
+*.bin
