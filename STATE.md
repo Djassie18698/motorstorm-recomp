@@ -9,7 +9,8 @@ auto exposure, HUD, crash camera. No Direct3D error in the last runs.
 Not done or not checked:
 - Films play, through Windows' own MPEG-2 decoder (libs/codec/vdec_mf.c).
 - Sound: the three MultiStream plugins run interpreted. Output has not been judged by ear.
-- Only the first race was tried, never to the finish. Steering was not tried.
+- Races 1 and 2 (tickets 1 and 2) were driven to the finish by tools/autodrive.py; results, Retry, Continue, the save after a win and
+  the unlocked second ticket work. Tickets 3 to 21 are untried.
 - 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
   0x400400 and 0x40044C.
 - Dynamic resolution is switched off by reporting no GPU time (PS3RECOMP_GCM_REPORT_BUSY_SCALE=0, set in
@@ -47,3 +48,11 @@ fails, on the Direct3D libraries, which setup.py adds).
 - Depth: 0xB0 textures compare; a pass with depth off must not take a depth surface (90 reflection faces a frame did).
 - The PPU reads the 64x64 exposure surface back (RSX_LAND_TARGETS=02A30480).
 - Tests: 42 of 42 toolkit CTests, 123 of 123 shader checks. The Python tests were not rerun after the last changes.
+
+## Test driver
+
+`sh tools/autodrive.sh NAME SECS` drives the first race by following the other vehicles. LAPS=1 starts on the last lap,
+KEYS="14:4000,16:4000" presses buttons after the finish (seconds:mask). Guest addresses it uses, from the race object M:
+- records of 0xC0 bytes per vehicle at M+0x5170: +4 place, +8 and +0xC laps, +0x80 position; M+0x60A0 is the player's number.
+- laps in the race: *(0x10138098)+0xC4. Laps count crossings, and the grid is behind the line: the race ends when laps > total.
+- 0x159460 handles a crossing; the menu after the race is state 0x688 of the screen object, and hides after 150 idle updates (0x4659A8).

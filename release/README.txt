@@ -17,8 +17,9 @@ SET UP
   After an update the game is built again by itself the first time you start it. Your disc copy and saves stay.
 
 WHAT WORKS AND WHAT DOES NOT
-  Works: menus, films, saving, the first race with 15 vehicles.
-  Not tried yet: races after the first one, and driving a race to the finish. Expect faults and crashes there. Speed is about 40
+  Works: menus, films, saving, the first two races (the second is on Coyote Rage) from start to finish, the results, and going on
+  to the next ticket after a win. The menu after a race hides itself after five seconds: the first press only brings it back.
+  Not tried yet: the tickets after the second one. Expect faults there. Speed is about 40
   frames a second on the PC it was made on.
 
 CONTROLS AND SETTINGS
