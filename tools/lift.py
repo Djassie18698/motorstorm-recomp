@@ -18,6 +18,12 @@ CODE_END = "0xCA776C"
 SETJMP, LONGJMP = "0xBA7E58", "0xBA7F7C"      # the game's own pair; its Lua uses them for errors
 # SPURS policy module of the job system: (file offset, size, link address, entry).
 POLICY = ("spu_policy_F35180", 0xF35180, 0x2B80, 0xA00, 0xA00)
+# Words of the program changed before it is translated: address: (file offset, old, new).
+PATCHES = {
+    # The game's wait for the graphics chip gives up after 4 s, resets it and goes on out of step. The first frame of a race
+    # compiles its shaders and can take longer on a PC: wait 1024 s. sldi r28,r3,2 -> sldi r28,r3,10
+    0xBFBC60: (0xBEBC60, 0x787C1764, 0x787C5564),
+}
 IMAGES = (("spu_multistream_E4C180", 0xE4C180, 57200), ("spu_havok_E75380", 0xE75380, 124150))
 
 
@@ -33,9 +39,15 @@ def run(name, *cmd):
 def ppu():
     (G / "meta").mkdir(parents=True, exist_ok=True)
     (G / "ppu").mkdir(exist_ok=True)
-    run("loader", T / "ppu_loader.py", ELF, "-o", G / "meta")
-    run("find", T / "find_functions.py", ELF, "--seed-json", G / "meta/EBOOT.functions.json", "--output", G / "meta/found.json")
-    run("ppu", T / "ppu_lifter.py", ELF, "--functions", G / "meta/found.json", "--hle-stubs", G / "meta/EBOOT.imports.json",
+    data = bytearray(ELF.read_bytes())
+    for at, old, new in PATCHES.values():
+        assert data[at:at + 4] == old.to_bytes(4, "big"), hex(at)
+        data[at:at + 4] = new.to_bytes(4, "big")
+    elf = G / "meta/EBOOT.elf"
+    elf.write_bytes(data)
+    run("loader", T / "ppu_loader.py", elf, "-o", G / "meta")
+    run("find", T / "find_functions.py", elf, "--seed-json", G / "meta/EBOOT.functions.json", "--output", G / "meta/found.json")
+    run("ppu", T / "ppu_lifter.py", elf, "--functions", G / "meta/found.json", "--hle-stubs", G / "meta/EBOOT.imports.json",
         "--code-end", CODE_END, "--source-name", "ppu_recomp.cpp", "--chunks", 64, "--jobs", os.environ.get("MS_JOBS", 12),
         "--setjmp", SETJMP, "--longjmp", LONGJMP, "-o", G / "ppu")
 

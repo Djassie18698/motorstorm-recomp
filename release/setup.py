@@ -178,6 +178,10 @@ def take_program(src):
 
 # --- the build -----------------------------------------------------------------------------------
 
+for v in ("PYTHONHOME", "PYTHONPATH"):                    # another Python's settings must not reach ours
+    os.environ.pop(v, None)
+
+
 def run(cmd, what, **kw):
     r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
     if r.returncode:

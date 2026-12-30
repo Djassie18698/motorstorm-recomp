@@ -7,9 +7,7 @@ Works: menus, save data, bike screen, loading screen, race with 15 vehicles, sun
 auto exposure, HUD, crash camera. No Direct3D error in the last runs.
 
 Not done or not checked:
-- Films: Windows' own MPEG-2 decoder is built in (libs/codec/vdec_mf.c, same pictures as ffmpeg), but the game stops
-  taking pictures after a few and shows grey, so the release switches it off (PS3RECOMP_MF=0) and films are black.
-  The player's ring of 4 pictures (object + 0x60) stays full: its reader, on the drawing side, does not move on.
+- Films play, through Windows' own MPEG-2 decoder (libs/codec/vdec_mf.c).
 - Sound: the three MultiStream plugins run interpreted. Output has not been judged by ear.
 - Only the first race was tried, never to the finish. Steering was not tried.
 - 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
@@ -28,6 +26,12 @@ Not done or not checked:
   `DRIVE="118:0x0200:80"` in front holds the throttle.
 - Debugging: RSX_CAP=frame:count:stride with RSX_CAP_DIR writes every render target and a list of the draws,
   FP_DUMP and VP_DUMP write the shaders, PERF=1 prints timing, RSX_SHADOW_LIT=1 switches shadows off.
+
+## Race starts with a black picture, about one in eight (fixed in 0.2.0)
+
+Two causes together. The toolkit skips the graphics queue's semaphore waits unless GCM_SEMA_ACQUIRE=1, so the queue ran past
+commands that SPU jobs had not written yet. And the game gives the graphics chip 4 s for a frame, then resets it: the first race
+frame compiles its shaders and takes longer. tools/lift.py changes that limit (PATCHES) before it translates.
 
 ## The download
 

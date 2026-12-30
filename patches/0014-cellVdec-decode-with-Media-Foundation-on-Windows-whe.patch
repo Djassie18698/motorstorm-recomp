@@ -1,7 +1,7 @@
 From 9f145aa6e31191789f9cd48efb08fe145c3a34c2 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 14:09:32 +0100
-Subject: [PATCH 14/14] cellVdec: decode with Media Foundation on Windows when
+Subject: [PATCH 14/16] cellVdec: decode with Media Foundation on Windows when
  FFmpeg is not built in
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

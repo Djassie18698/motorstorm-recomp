@@ -1,0 +1,74 @@
+From 607fed99b50e0c52266210594f0f031faaa6dd40 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:11:15 +0100
+Subject: [PATCH 16/16] d3d12: a display-sized texture with guest data in it is
+ not the frame copy; dump the FIFO on a bad CALL too
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/cellGcmSys.c        |  2 +-
+ libs/video/rsx_d3d12_backend.c | 28 +++++++++++++++++++++++++++-
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 4929d89c..352c42a1 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2797,7 +2797,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+         }
+         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
+             { u32 tgt = w & 0x1FFFFFFCu;
+-              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
++              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+               s_fifo_calloff = s_fifo_getoff + 4;
+               s_fifo_getoff  = tgt; }
+             continue;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 373f299e..be3e8761 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -3822,6 +3822,32 @@ static int off_rt_find(u32 off)
+     return -1;
+ }
+ 
++/* A display-sized texture the guest fills itself -- a film picture, copied in
++ * by the CPU -- is sampled as it is, not replaced by the rendered frame. A
++ * display buffer is never one, and neither is memory that has only ever read
++ * as zero (a surface our backend rendered elsewhere). An offset once seen with
++ * data stays guest data: a film's black pictures are all zero too. */
++static int screen_tex_is_guest_data(const D3D12DrawRecord* dr, int u)
++{
++    extern uint8_t* vm_base;
++    static u32 seen[16];
++    static int ns = 0;
++    const u32 off = dr->tex[u].off, raw = dr->tex[u].raw;
++    if (!off || !vm_base || off_rt_find(raw) >= 0) return 0;
++    for (u32 i = 0; i < 8; i++) {
++        const CellGcmDisplayInfo* d = cellGcmGetDisplayBufferByFlipIndex(i);
++        if (d && d->width && d->offset == raw) return 0;
++    }
++    for (int i = 0; i < ns; i++) if (seen[i] == off) return 1;
++    const u32 sz = dr->tex[u].w * dr->tex[u].h * 4u;
++    for (u32 i = 0; i < sz; i += 997)
++        if (vm_base[off + i]) {
++            seen[ns < 16 ? ns++ : (int)(off >> 12) & 15] = off;
++            return 1;
++        }
++    return 0;
++}
++
+ /* Guest address of a colour target. An offset can be valid in both memories, so
+  * the surface's context DMA decides; without one, fall back to the IO table. */
+ static u32 surface_ea(u32 dma, u32 off)
+@@ -5267,7 +5293,7 @@ static void render_frame(void)
+                 dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height) {
+                 static int en = -1;
+                 if (en < 0) { const char* e = getenv("SCREEN_AS_TEX"); en = e ? atoi(e) : 1; }
+-                if (en) {
++                if (en && !screen_tex_is_guest_data(dr, _u)) {
+                     { static int _n = 0; if (PS3_LOG_FIRST(_n, 3))
+                         fprintf(stderr, "[SCREENTEX] bound frame copy at unit %d for"
+                                         " fp=0x%X (%ux%u)%c", _u, dr->fp_addr,
+-- 
+2.56.1.windows.1
+

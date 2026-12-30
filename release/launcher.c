@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <stdio.h>
 #include <wchar.h>
 
 #define N 4096
@@ -90,7 +91,8 @@ static DWORD play(void)
         { L"PS3RECOMP_SPU_TASK_POOL", L"1" },
         { L"PS3RECOMP_SPU_LIVE_HOLDERS", L"1" },
         { L"SPU_DMA_REPEAT_SECS", L"86400" },
-        { L"PS3RECOMP_MF", L"0" },               /* films do not play yet: keep them black and the menus fast */
+        { L"GCM_SEMA_ACQUIRE", L"1" },           /* the graphics queue waits for its commands, as on the console */
+        { L"GCM_SEMA_ACQUIRE_MS", L"10000" },
     };
     for (size_t i = 0; i < sizeof set / sizeof *set; i++) def(set[i][0], set[i][1]);
 
@@ -99,6 +101,36 @@ static DWORD play(void)
     HANDLE log = CreateFileW(p, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, NULL);
     _snwprintf(cmd, N * 2, L"\"%ls\\game\\bin\\MotorStorm-game.exe\" \"%ls\\game\\disc\\PS3_GAME\\USRDIR\\EBOOT.elf\"", dir, dir);
     return run(cmd, dir, log == INVALID_HANDLE_VALUE ? NULL : log);
+}
+
+/* Set up in a console window of our own, so the player sees the progress. */
+static DWORD setup_console(int n, wchar_t** a, const wchar_t* title)
+{
+    AllocConsole();
+    SetConsoleTitleW(title);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE o = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
+    SetStdHandle(STD_OUTPUT_HANDLE, o);
+    SetStdHandle(STD_ERROR_HANDLE, o);
+    return setup(n, a);
+}
+
+/* The player's copy is here (EBOOT.elf comes last), but the game is not built, or from the sources before an update. */
+static int outdated(void)
+{
+    if (!exists(L"game\\disc\\PS3_GAME\\USRDIR\\EBOOT.elf")) return 0;
+    if (!exists(L"game\\ready.txt") || !exists(L"game\\bin\\MotorStorm-game.exe")) return 1;
+    char id[2][64] = { "", "" };
+    const wchar_t* f[2] = { L"game\\ready.txt", L"tools\\build-id.txt" };
+    for (int i = 0; i < 2; i++) {
+        wchar_t p[N];
+        _snwprintf(p, N, L"%ls\\%ls", dir, f[i]);
+        FILE* h = _wfopen(p, L"rb");
+        if (!h) return 0;
+        if (fscanf(h, "%63s", id[i]) != 1) id[i][0] = 0;
+        fclose(h);
+    }
+    return strcmp(id[0], id[1]) != 0;
 }
 
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR line, int show)
@@ -112,16 +144,20 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR line, int show)
 
     if (n > 1 && !wcscmp(a[1], L"--prepare")) return (int)setup(n - 2, a + 2);
     if (n > 1 && a[1][0] != L'-') {
-        AllocConsole();
-        SetConsoleTitleW(L"MotorStorm: setting up");
-        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-        HANDLE o = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
-        SetStdHandle(STD_OUTPUT_HANDLE, o);
-        SetStdHandle(STD_ERROR_HANDLE, o);
-        DWORD rc = setup(n - 1, a + 1);
+        DWORD rc = setup_console(n - 1, a + 1, L"MotorStorm: setting up");
         MessageBoxW(NULL, rc ? L"The setup stopped. The console window says why." : L"MotorStorm is set up. Start MotorStorm.exe to play.",
                     L"MotorStorm", rc ? MB_ICONERROR : MB_ICONINFORMATION);
         return (int)rc;
+    }
+    if (outdated()) {
+        if (setup_console(0, NULL, L"MotorStorm: building the game, a few minutes")) {
+            MessageBoxW(NULL, L"Building the game failed. The console window says why.", L"MotorStorm", MB_ICONERROR);
+            return 20;
+        }
+        CloseHandle(GetStdHandle(STD_OUTPUT_HANDLE));     /* an open handle keeps the window */
+        SetStdHandle(STD_OUTPUT_HANDLE, NULL);
+        SetStdHandle(STD_ERROR_HANDLE, NULL);
+        FreeConsole();
     }
     if (!exists(L"game\\ready.txt") || !exists(L"game\\bin\\MotorStorm-game.exe")) {
         if (!GetEnvironmentVariableW(L"RECOMPLAUNCHER", NULL, 0))

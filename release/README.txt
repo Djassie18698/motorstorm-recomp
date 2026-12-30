@@ -14,11 +14,12 @@ SET UP
   With RecompLauncher: pick both, press Set Up, then Play.
   Without it: unpack this folder somewhere you can write, select both, and drop them on MotorStorm.exe together.
   Building uses the whole processor for @MINUTES@. After that, MotorStorm.exe starts the game.
+  After an update the game is built again by itself the first time you start it. Your disc copy and saves stay.
 
 WHAT WORKS AND WHAT DOES NOT
-  Works: menus, saving, the first race with 15 vehicles.
-  Does not work yet: the films (black screens; press the cross button to skip them), and no race has been driven to the finish yet. Only the first
-  race was tried. Expect faults and crashes. Speed was about 40 frames a second on the PC it was made on.
+  Works: menus, films, saving, the first race with 15 vehicles.
+  Not tried yet: races after the first one, and driving a race to the finish. Expect faults and crashes there. Speed is about 40
+  frames a second on the PC it was made on.
   No settings, no key list and no full screen switch yet. An Xbox controller is the way to play.
   Keyboard: arrows steer, 2 gas, 1 brake, Z cross, X circle, A square, S triangle, Q and W L1 and R1, Enter Start, Tab Select.
 

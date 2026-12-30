@@ -1,0 +1,147 @@
+From 1829e2158ed09b71013158ac8ddb147b4bcda2c3 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:11:15 +0100
+Subject: [PATCH 15/16] cellVdec: hold AUs up to the command depth instead of
+ BUSY while pictures wait
+
+A title that stops a film waits for AUDONE, where it looks at its stop flag; on BUSY it retried for ever.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/codec/cellVdec.c | 68 +++++++++++++++++++++++++++++++++----------
+ 1 file changed, 52 insertions(+), 16 deletions(-)
+
+diff --git a/libs/codec/cellVdec.c b/libs/codec/cellVdec.c
+index e6d07a11..7d1deb01 100644
+--- a/libs/codec/cellVdec.c
++++ b/libs/codec/cellVdec.c
+@@ -46,7 +46,8 @@ static u64 vdec_now_ms(void)
+  * -----------------------------------------------------------------------*/
+ #define MAX_VDEC 4
+ #define VDEC_QUEUE   32   /* decoded pictures waiting for GetPicture */
+-#define VDEC_BUSY_AT 16   /* refuse new AUs past this many (EndSeq can add more) */
++#define VDEC_BUSY_AT 16   /* hold new AUs back past this many (EndSeq can add more) */
++#define VDEC_CMD_DEPTH 4  /* AUs accepted while held back, then BUSY; the cmdDepth of QueryAttr */
+ #define VDEC_AU_RING 64   /* AUs remembered for pictures that come out late */
+ 
+ /* A decoded picture waiting for the title (decoder path only). */
+@@ -75,6 +76,8 @@ typedef struct {
+     VdecPic queue[VDEC_QUEUE];
+     u32 qHead, qCount;
+     CellVdecAuInfo aus[VDEC_AU_RING];   /* by auCount % VDEC_AU_RING */
++    CellVdecAuInfo held[VDEC_CMD_DEPTH];   /* accepted, not decoded yet: no AUDONE so far */
++    u32 heldCount;
+     u32 newPics;        /* pictures queued by the current decode call */
+     u64 nextPts;        /* synthesized PTS for an AU that carries none (90 kHz) */
+     u32 picsDecoded;    /* pictures the decoder has given back, this sequence */
+@@ -173,6 +176,42 @@ static void vdec_notify_new_pics(u32 slot)
+         vdec_notify(slot, CELL_VDEC_MSG_TYPE_PICOUT, CELL_OK);
+ }
+ 
++/* Decode one AU. Under the lock; the caller sends AUDONE and the PICOUTs. */
++static void vdec_decode_au(VdecSlot* v, const CellVdecAuInfo* au)
++{
++    v->auCount++;
++    v->aus[v->auCount % VDEC_AU_RING] = *au;
++    if (au->size)   /* an empty packet would mean end of stream to FFmpeg */
++        vdec_ff_decode(v->ff, vm_ptr8(au->startAddr), au->size, v->auCount,
++                       vdec_on_picture, v);
++    v->lastAuMs = vdec_now_ms();
++    v->idleDrained = 0;
++}
++
++/* A decoder whose pictures nobody takes still accepts AUs up to its command
++ * depth; it reports them done when it gets to them. Answering BUSY for as long
++ * as pictures wait hangs a title that closes a film: MotorStorm's player looks
++ * at its stop flag while it waits for AUDONE, not while it retries on BUSY.
++ * Decode the oldest held AU if there is room for its picture (or force, at the
++ * end of the sequence). Returns 1 if it did. */
++static int vdec_decode_held(u32 slot, int force)
++{
++    VDEC_LOCK();
++    VdecSlot* v = &s_vdec[slot];
++    const int go = v->in_use && v->ff && v->heldCount && (force || v->qCount < VDEC_BUSY_AT);
++    if (go) {
++        const CellVdecAuInfo au = v->held[0];
++        memmove(v->held, v->held + 1, --v->heldCount * sizeof(v->held[0]));
++        vdec_decode_au(v, &au);
++    }
++    VDEC_UNLOCK();
++    if (go) {
++        vdec_notify(slot, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
++        vdec_notify_new_pics(slot);
++    }
++    return go;
++}
++
+ /* Idle drain. libavcodec holds back the pictures a B-frame stream may still
+  * reorder (has_b_frames of them) until it sees the next AU or the end of the
+  * stream. A title that waits for every picture before it calls EndSeq never
+@@ -194,18 +233,18 @@ static void* vdec_idle_thread(void* arg)
+     (void)arg;
+     const char* e = getenv("VDEC_IDLE_DRAIN_MS");
+     const u64 idle_ms = e ? (u64)strtoull(e, NULL, 0) : 1500u;
+-    if (!idle_ms) return NULL;
+     for (;;) {
+ #ifdef _WIN32
+-        Sleep(50);
++        Sleep(10);
+ #else
+-        usleep(50 * 1000);
++        usleep(10 * 1000);
+ #endif
+         for (CellVdecHandle h = 0; h < MAX_VDEC; h++) {
++            while (vdec_decode_held(h, 0)) {}
+             VDEC_LOCK();
+             VdecSlot* v = &s_vdec[h];
+             int drained = 0;
+-            if (v->in_use && v->ff && v->seqStarted && !v->idleDrained &&
++            if (idle_ms && v->in_use && v->ff && v->seqStarted && !v->idleDrained &&
+                 v->qCount == 0 && v->picsDecoded < v->auCount && v->lastAuMs &&
+                 vdec_now_ms() - v->lastAuMs >= idle_ms) {
+                 v->idleDrained = 1;
+@@ -355,6 +394,7 @@ s32 cellVdecStartSeq(CellVdecHandle handle)
+         vdec_ff_reset(s_vdec[handle].ff);
+         s_vdec[handle].nextPts = 0;
+         vdec_queue_clear(&s_vdec[handle]);
++        s_vdec[handle].heldCount = 0;
+         s_vdec[handle].auCount = 0;
+         s_vdec[handle].picsDecoded = 0;
+         s_vdec[handle].lastAuMs = 0;
+@@ -373,7 +413,8 @@ s32 cellVdecEndSeq(CellVdecHandle handle)
+         return (s32)CELL_VDEC_ERROR_ARG;
+ 
+     /* Pictures the decoder still holds for reordering come out now, each
+-     * with its PICOUT, before SEQDONE. */
++     * with its PICOUT, before SEQDONE. Held AUs are part of the sequence. */
++    while (vdec_decode_held(handle, 1)) {}
+     VDEC_LOCK();
+     s_vdec[handle].seqStarted = 0;
+     const int ff = s_vdec[handle].ff != NULL;
+@@ -424,18 +465,13 @@ s32 cellVdecDecodeAu(CellVdecHandle handle, s32 mode, const CellVdecAuInfo* auIn
+ 
+     if (v->ff) {
+         VDEC_LOCK();
+-        if (v->qCount >= VDEC_BUSY_AT) {
++        if (v->heldCount || v->qCount >= VDEC_BUSY_AT) {   /* title must take pictures */
++            const int room = v->heldCount < VDEC_CMD_DEPTH;
++            if (room) v->held[v->heldCount++] = au;
+             VDEC_UNLOCK();
+-            return (s32)CELL_VDEC_ERROR_BUSY;  /* title must take pictures */
++            return room ? CELL_OK : (s32)CELL_VDEC_ERROR_BUSY;
+         }
+-        v->auCount++;
+-        v->aus[v->auCount % VDEC_AU_RING] = au;
+-        v->newPics = 0;
+-        if (au.size)   /* an empty packet would mean end of stream to FFmpeg */
+-            vdec_ff_decode(v->ff, vm_ptr8(au.startAddr), au.size, v->auCount,
+-                           vdec_on_picture, v);
+-        v->lastAuMs = vdec_now_ms();
+-        v->idleDrained = 0;
++        vdec_decode_au(v, &au);
+         VDEC_UNLOCK();
+         vdec_notify(handle, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
+         vdec_notify_new_pics(handle);
+-- 
+2.56.1.windows.1
+
