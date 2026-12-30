@@ -1,0 +1,79 @@
+From 8282a07c977b5103ffcf36b6d839c94d24549451 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:37:32 +0100
+Subject: [PATCH 22/24] Sound: a limiter instead of cutting off the stereo mix
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/audio/cellAudio.c | 48 +++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 43 insertions(+), 5 deletions(-)
+
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index a21adb80..137dad8a 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -438,6 +438,48 @@ static inline float ld_be_f32(const float* p)
+     return f;
+ }
+ 
++/* Keep the stereo mix inside [-1, 1]. Eight speaker channels folded into two
++ * can reach three times full scale, and cutting that off crackles (MotorStorm's
++ * races: one sample in twelve). So: one block of look-ahead, and a gain that
++ * runs in a straight line between block edges. The gain at an edge is no more
++ * than either neighbouring block allows, so no sample passes full scale. It
++ * falls within a block and recovers over about half a second.
++ * AUDIO_CLIP=1: the plain cut. */
++static void audio_limit(float* mix)
++{
++    enum { N = CELL_AUDIO_BLOCK_SAMPLES };
++    static float held[N * 2], held_need = 1.0f, gain = 1.0f;
++    static int clip = -1;
++    if (clip < 0) clip = getenv("AUDIO_CLIP") ? 1 : 0;
++    float peak = 0.0f;
++    for (u32 i = 0; i < N * 2; i++) {
++        if (!(mix[i] > -64.0f && mix[i] < 64.0f)) mix[i] = 0.0f;     /* NaN or nonsense */
++        const float m = mix[i] < 0.0f ? -mix[i] : mix[i];
++        if (m > peak) peak = m;
++    }
++    if (!clip) {
++        const float need = peak > 0.98f ? 0.98f / peak : 1.0f;
++        float next = gain + 0.01f;
++        if (next > need) next = need;
++        if (next > held_need) next = held_need;
++        const float step = (next - gain) / (float)N;
++        for (u32 s = 0; s < N; s++) {
++            const float g = gain + step * (float)s;
++            for (u32 c = 0; c < 2; c++) {
++                const float v = held[s * 2 + c] * g;
++                held[s * 2 + c] = mix[s * 2 + c];
++                mix[s * 2 + c] = v;
++            }
++        }
++        gain = next;
++        held_need = need;
++    }
++    for (u32 i = 0; i < N * 2; i++) {
++        if (mix[i] > 1.0f) mix[i] = 1.0f;
++        if (mix[i] < -1.0f) mix[i] = -1.0f;
++    }
++}
++
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
+ static void audio_mix_one_block(void)
+ {
+@@ -549,11 +591,7 @@ static void audio_mix_one_block(void)
+ 
+     mutex_unlock(&s_audio_mutex);
+ 
+-    /* Clip to [-1.0, 1.0] */
+-    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
+-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+-    }
++    audio_limit(s_mix_buffer);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,244 @@
+From 4743e36e13a246ba07fdef4043d26baadcd34c07 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:42:21 +0100
+Subject: [PATCH 23/24] lift_jobmods: find the whole code of modules linked at
+ their load address
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/lift_jobmods.py               | 79 ++++++++++++++++++++++++++---
+ tools/test_lift_jobmods_code_end.py | 64 +++++++++++++++++++++++
+ 2 files changed, 137 insertions(+), 6 deletions(-)
+ create mode 100644 tools/test_lift_jobmods_code_end.py
+
+diff --git a/tools/lift_jobmods.py b/tools/lift_jobmods.py
+index f8783799..b526e208 100644
+--- a/tools/lift_jobmods.py
++++ b/tools/lift_jobmods.py
+@@ -44,6 +44,7 @@ Usage:
+ import argparse, glob, hashlib, json, os, struct, subprocess, sys
+ sys.path.insert(0, os.path.dirname(__file__))
+ from wrap_spu_elf import wrap
++from spu_disasm import spu_decode
+ 
+ ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ LIFTER = os.path.join(os.path.dirname(__file__), "spu_lifter.py")
+@@ -78,6 +79,28 @@ EXTRA_FUNCS = [a.strip() for a in
+                os.environ.get("LBP_JOBMOD_EXTRA_FUNCS", "").split(",") if a.strip()]
+ 
+ 
++def link_bias(raw, base=BASE):
++    """What to add to an address immediate of this module to get its LS address.
++
++    The entry computes $r126 = where it runs - where it was linked for:
++        ila $rA, X ; brsl $rB, .+4 ; sf $rB, $rA, $rB
++    X is the address of the instruction after the brsl as the linker saw it. In
++    most modules that is an offset (the bias is the load base); others are linked
++    at the load address itself (the bias is 0, and base + imm pointed past the
++    image, so every manual link and switch table target was dropped)."""
++    entry = struct.unpack_from(">I", raw, 0x10)[0]
++    for off in range(entry & ~3, min(entry + 0x100, len(raw) - 12), 4):
++        w, w2, w3 = struct.unpack_from(">3I", raw, off)
++        if (w >> 25) & 0x7F != 0x21 or w2 >> 7 != (0x066 << 16) | 1:   # ila ; brsl .+4
++            continue
++        link, linked = w2 & 0x7F, (w >> 7) & 0x3FFFF
++        if w3 >> 21 == 0x040 and w3 & 0x7F == link:                    # sf
++            bias = base + off + 8 - linked
++            if bias in (0, base):
++                return bias
++    return base
++
++
+ def manual_link_targets(raw, base=BASE):
+     """Return targets built into the link register by hand:
+         ila  $r0, off
+@@ -95,12 +118,12 @@ def manual_link_targets(raw, base=BASE):
+ 
+ def manual_link_sites(raw, base=BASE):
+     """(LS address of the `ila`, target) for each manual_link_targets entry."""
+-    out = []
++    out, bias = [], link_bias(raw, base)
+     for off in range(0x30, len(raw) - 20, 4):
+         w = struct.unpack_from(">I", raw, off)[0]
+         if (w >> 25) & 0x7F != 0x21 or (w & 0x7F) != 0:          # ila $r0, i18
+             continue
+-        imm = (w >> 7) & 0x3FFFF
++        imm = ((w >> 7) & 0x3FFFF) + bias - base
+         for k in range(1, 5):
+             w2 = struct.unpack_from(">I", raw, off + 4 * k)[0]
+             if (w2 >> 21) & 0x7FF == 0x0C0 and (w2 & 0x7F) == 0 and ((w2 >> 7) & 0x7F) == 0:
+@@ -127,11 +150,11 @@ def switch_table_targets(raw, base=BASE):
+ 
+ def switch_table_sites(raw, base=BASE):
+     """(LS address of the `bi`, target) for each switch_table_targets entry."""
+-    ilas = set()
++    ilas, bias = set(), link_bias(raw, base)
+     for off in range(0x30, len(raw) - 4, 4):
+         w = struct.unpack_from(">I", raw, off)[0]
+         if (w >> 25) & 0x7F == 0x21:                          # ila $rX, i18
+-            ilas.add((w >> 7) & 0x3FFFF)
++            ilas.add(((w >> 7) & 0x3FFFF) + bias - base)
+     out = []
+     for off in range(0x30, len(raw) - 16, 4):
+         w = struct.unpack_from(">I", raw, off)[0]
+@@ -153,6 +176,22 @@ def switch_table_sites(raw, base=BASE):
+ 
+ 
+ 
++def next_jump(raw, off):
++    """1 if the `bi` at `off` jumps to the instruction after it:
++        brsl $rX, .+4 ; ai $rX, $rX, 8 ; bid/bie $rX
++    The way to switch interrupts off or on in straight-line code; what follows
++    is reached by no direct branch."""
++    if off < 0x38:
++        return 0
++    w, w2, w3 = struct.unpack_from(">3I", raw, off - 8)
++    x = w & 0x7F
++    return w >> 7 == (0x066 << 16) | 1 and w2 == 0x1C020000 | x << 7 | x and w3 >> 21 == 0x1A8 and (w3 >> 7) & 0x7F == x
++
++
++def next_jump_targets(raw, base=BASE):
++    return [base + off + 4 for off in range(0x38, len(raw) - 4, 4) if next_jump(raw, off)]
++
++
+ def module_base(raw):
+     """The LS address the module is linked for. The header carries it at +0x28,
+     after the 0xC0DEC0DE magic at +0x20: 0x4000, the job code buffer, for
+@@ -179,7 +218,7 @@ _INDIRECT_END  = {0x1A8, 0x1AA}                     # bi, iret: no fallthrough
+ def reachable(raw, entries, hi, base=BASE):
+     """LS addresses of the instructions reachable from `entries` by direct
+     branches and fallthrough, within [base + 0x30, hi). Indirect targets are
+-    unknown, so code reached only through them is not followed."""
++    unknown (except a jump to the next instruction), so code reached only through them is not followed."""
+     lo = base + 0x30
+     seen, work = set(), [e for e in entries if lo <= e < hi]
+     while work:
+@@ -194,12 +233,27 @@ def reachable(raw, entries, hi, base=BASE):
+                 work.append((pc + (rel << 2)) & 0x3FFFF)
+             elif op9 in _ABSOLUTE_JUMP or op9 in _ABSOLUTE_CONT:
+                 work.append((i16 << 2) & 0x3FFFF)
+-            if op9 in _RELATIVE_JUMP or op9 in _ABSOLUTE_JUMP or op11 in _INDIRECT_END:
++            if op9 in _RELATIVE_JUMP or op9 in _ABSOLUTE_JUMP or \
++                    (op11 in _INDIRECT_END and not next_jump(raw, pc - base)):
+                 break
+             pc += 4
+     return seen
+ 
+ 
++def is_code(raw, start, hi, base=BASE):
++    """The instructions reachable from `start` if every one of them is a real
++    instruction and none runs off the end; else None. A data word taken for a
++    branch does not lead to such a run."""
++    seen = reachable(raw, {start}, hi, base)
++    if not seen or max(seen) + 4 >= hi:
++        return None
++    for pc in seen:
++        ins = spu_decode(struct.unpack_from(">I", raw, pc - base)[0], pc)
++        if ins.mnemonic in (".word", "stop", "stopd"):
++            return None
++    return seen
++
++
+ def module_code_end(raw, name, base=BASE):
+     """End of a module's code: one past the highest instruction reachable from
+     its seeded entries, never past its CODE_END entry. The entry, +0x30 and
+@@ -215,6 +269,18 @@ def module_code_end(raw, name, base=BASE):
+     while True:
+         seen = reachable(raw, seeds, hi, base)
+         new = {t for site, t in derived if site in seen} - seeds
++        if not new and seen:
++            # Functions called only through pointers are not followed above, but
++            # what they branch to is: a direct branch anywhere below the end so
++            # far that leads past it, into something that is code.
++            end = max(seen) + 4
++            for pc in range(base + 0x30, end, 4):
++                w = struct.unpack_from(">I", raw, pc - base)[0]
++                if w >> 23 in _RELATIVE_JUMP or w >> 23 in _RELATIVE_CONT:
++                    i16 = (w >> 7) & 0xFFFF
++                    t = (pc + ((i16 - 0x10000 if i16 & 0x8000 else i16) << 2)) & 0x3FFFF
++                    if end <= t < hi and t not in seeds and is_code(raw, t, hi, base):
++                        new.add(t)
+         if not new:
+             break
+         seeds |= new
+@@ -240,6 +306,7 @@ def module_seeds(raw, base=BASE):
+     inside.append(hex(base + 0x30))
+     inside += [hex(a) for a in manual_link_targets(raw, base)]
+     inside += [hex(a) for a in switch_table_targets(raw, base)]
++    inside += [hex(a) for a in next_jump_targets(raw, base)]
+     return inside
+ 
+ 
+diff --git a/tools/test_lift_jobmods_code_end.py b/tools/test_lift_jobmods_code_end.py
+new file mode 100644
+index 00000000..8f81ae75
+--- /dev/null
++++ b/tools/test_lift_jobmods_code_end.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++"""lift_jobmods.py finds where a job module's code ends.
++
++MotorStorm's modules are linked at the load address itself, so base + immediate
++pointed past the image and their manual link targets were dropped; a function
++called only through a pointer led to code past the end; and code after a jump to
++the next instruction was not followed. The rest of the module ran in the
++interpreter. Synthetic modules only.
++"""
++import struct
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import lift_jobmods as L  # noqa: E402
++
++BASE = L.BASE
++BI_R0, BAD = 0x35000000, 0x65727220                       # bi $r0 ; "err "
++
++
++def ila(rt, imm): return (0x21 << 25) | ((imm & 0x3FFFF) << 7) | rt
++def br(pc, tgt, op=0x064, rt=0): return (op << 23) | ((((tgt - pc) >> 2) & 0xFFFF) << 7) | rt
++def brsl(pc, tgt, rt): return br(pc, tgt, 0x066, rt)
++
++
++def module(linked):
++    """`linked`: what the linker added to an offset (0, or the load base)."""
++    w = {o: BAD for o in range(0x30, 0xC0, 4)}
++    w[0x30] = BI_R0
++    w[0x34] = ila(2, linked + 0x3C)                        # entry: the base probe
++    w[0x38] = brsl(0x38, 0x3C, 126)
++    w[0x3C] = (0x040 << 21) | (126 << 14) | (2 << 7) | 126   # sf $126, $2, $126
++    w[0x40] = ila(0, linked + 0x50)                        # link register by hand
++    w[0x44] = (0x0C0 << 21) | (126 << 14)                  # a $0, $0, $126
++    w[0x48] = br(0x48, 0x78)
++    w[0x4C] = br(0x4C, 0xB0)                               # data that looks like a branch into data
++    w[0x50] = brsl(0x50, 0x54, 2)                          # interrupts off, go on below
++    w[0x54] = 0x1C020000 | (2 << 7) | 2
++    w[0x58] = 0x35040100
++    w[0x5C] = BI_R0
++    w[0x68] = br(0x68, 0x90)                               # called only through a pointer
++    w[0x78] = BI_R0
++    w[0x90] = BI_R0                                        # the last instruction
++    hdr = struct.pack(">12I", 0, 0, 0, 0, 0x34, 0xE0, 0, 0, 0xC0DEC0DE, 0, BASE, 0)
++    return hdr + b"".join(struct.pack(">I", w[o]) for o in sorted(w))
++
++
++def main():
++    fails = 0
++    for linked, bias in ((0, BASE), (BASE, 0)):
++        raw = module(linked)
++        got = {"bias": L.link_bias(raw), "links": L.manual_link_targets(raw),
++               "end": L.module_code_end(raw, "t"), "next": L.next_jump_targets(raw)}
++        want = {"bias": bias, "links": [BASE + 0x50], "end": BASE + 0x94, "next": [BASE + 0x5C]}
++        for k in want:
++            if got[k] != want[k]:
++                print(f"FAIL linked at 0x{linked:X}: {k} = {got[k]}, want {want[k]}")
++                fails += 1
++    print("FAIL" if fails else "PASS: job module code ends found with either link convention")
++    return 1 if fails else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.56.1.windows.1
+

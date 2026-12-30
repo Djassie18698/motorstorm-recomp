@@ -1,0 +1,769 @@
+From d03b4ea776e352ab422f471b78aa5dbcdf370365 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:32:35 +0100
+Subject: [PATCH 21/24] Faster SPU interpreter, vertex reads and per-draw
+ constants
+
+Decoded-instruction cache, inlined step, no lookup call where nothing is lifted;
+denormals stay in the four-lane float path (AVX2); a per-draw vertex fetch plan;
+draw constants in CPU-cached memory, shared by draws that do not change them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 93 ++++++++++++++++++++++++++--------
+ libs/video/rsx_vertex_fetch.c  | 50 ++++++++++++++++--
+ libs/video/rsx_vertex_fetch.h  | 16 ++++++
+ runtime/spu/spu_channels.c     | 28 +++++++++-
+ runtime/spu/spu_helpers.h      | 18 ++++---
+ runtime/spu/spu_interp.c       | 52 ++++++++++++++++---
+ runtime/spu/spu_interp.h       | 92 +++++++++++++++++----------------
+ runtime/spu/spu_workload.c     |  8 ++-
+ 8 files changed, 273 insertions(+), 84 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 6faa3e4d..ef1d716e 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -145,6 +145,7 @@ typedef struct {
+      * DRAW_LIMIT) would otherwise make every surviving draw read some other
+      * object's MVP -- silently transforming it somewhere else entirely. */
+     u32 cb_slot;
++    u32 vpc_slot;             /* the slot its vertex constants are in: an earlier draw's when unchanged */
+     u32 rt_mrt[3];      /* colour targets B,C,D (MRT1/2/3), 0 = none. Deferred
+                          * shading G-buffers write 3-4 targets in one pass. */
+     u32 rt_w, rt_h;     /* surface clip dims at record time (offscreen RT size) */
+@@ -395,6 +396,7 @@ typedef struct {
+     void*                 vp_ib_mapped;
+     u32                   vp_ib_offset;         /* in indices */
+     ID3D12Resource*       vp_cb;                /* per-draw VP constant slots    */
++    int                   vp_cb_cached;         /* vp_cb is CPU-cached memory: reading it back is cheap */
+     void*                 vp_cb_mapped;
+     ID3D12Resource*       vp_fpcb;              /* per-draw FP texscale (b1)     */
+     void*                 vp_fpcb_mapped;
+@@ -1507,7 +1509,16 @@ static int init_d3d12(u32 width, u32 height)
+          * zeros -- indistinguishable from a broken vertex program. Say so. */
+         fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%d draws)%c",
+                 (unsigned long long)(bd.Width >> 20), MAX_DRAWS, 10);
+-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
++        /* CPU-cached system memory: 8 KB a draw is far slower to write into the
++         * write-combined upload heap. The upload heap is the fallback. */
++        D3D12_HEAP_PROPERTIES hc = {0};
++        hc.Type = D3D12_HEAP_TYPE_CUSTOM;
++        hc.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
++        hc.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
++        s_d3d.vp_cb_cached = SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hc,
++                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++                &IID_ID3D12Resource, (void**)&s_d3d.vp_cb));
++        if (s_d3d.vp_cb_cached || SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                 &IID_ID3D12Resource, (void**)&s_d3d.vp_cb)))
+             s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
+@@ -1878,7 +1889,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+                 const D3D12DrawRecord* r = &s_d3d.draws[d];
+                 if (r->is_clear || !r->rt_off) continue;
+                 const float* c = (const float*)((const char*)s_d3d.vp_cb_mapped
+-                    + ((u64)par * MAX_DRAWS + d) * VP_CB_STRIDE);
++                    + ((u64)par * MAX_DRAWS + r->vpc_slot) * VP_CB_STRIDE);
+                 int last_nz = -1; float maxabs = 0.0f;
+                 for (int i = 0; i < RSX_MAX_VERTEX_CONSTANTS * 4; i++) {
+                     float a = c[i] < 0 ? -c[i] : c[i];
+@@ -3695,7 +3706,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+ {
+     const rsx_state* st = s_d3d.current_rsx_state;
+-    if (dr) dr->fp_prog = fp_prog(dr->fp_addr);
++    if (dr) { dr->fp_prog = fp_prog(dr->fp_addr); dr->vpc_slot = slot; }
+     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
+     /* b1: the program's inline constants, then fp_alpha (alpha reference, window
+      * height when WPOS counts from the bottom, pixel centre bias). Read from the
+@@ -3714,14 +3725,23 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+     }
+     char* dst = (char*)s_d3d.vp_cb_mapped
+         + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;
+-    memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
++    /* Most neighbouring draws of a mesh share the whole bank: point at the last
++     * slot written instead of copying 8 KB again. The slots of a frame fill
++     * upwards, so a lower slot of the same half is never rewritten under it. */
++    static u32 s_last_slot = ~0u; static int s_last_par = -1;
++    const char* last = NULL;
++    if (dr && s_last_par == (int)s_d3d.vp_parity && s_last_slot < slot && s_d3d.vp_cb_cached) {
++        last = (const char*)s_d3d.vp_cb_mapped + ((u64)s_d3d.vp_parity * MAX_DRAWS + s_last_slot) * VP_CB_STRIDE;
++        if (memcmp(last, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16)) last = NULL;
++    }
++    if (!last) memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
+     /* VP_MVP=<N>: the constant bank as the shader will see it, for the first N
+      * draws. A snapshot taken from a stale rsx_state looks exactly like a broken
+      * vertex program from the outside -- both give zero fragments. */
+     { static int cap = -1, seen = 0;
+       if (cap < 0) { const char* e = getenv("VP_MVP"); cap = e ? atoi(e) : 0; }
+       if (cap && seen < cap) { seen++;
+-        const float* c = (const float*)dst;
++        const float* c = &st->vertex_constants[0][0];
+         int last_nz = -1;
+         for (int i = 0; i < RSX_MAX_VERTEX_CONSTANTS * 4; i++)
+             if (c[i] > 1e-9f || c[i] < -1e-9f) last_nz = i / 4;
+@@ -3738,7 +3758,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+       if (dc == (const char*)1) { dc = getenv("RSX_DBG_CB");
+                                   wantc = dc ? (u32)strtoul(dc, NULL, 16) : 0; }
+       if (wantc && dr && dr->tex[0].raw == wantc && n < 4) { n++;
+-          const float* c = (const float*)dst;
++          const float* c = &st->vertex_constants[0][0];
+           fprintf(stderr, "[DUCKCB] slot=%u vs_idx=%d posscale=(%g %g %g) posoffset=(%g %g %g)%c",
+                   slot, vs_idx, vpx_dbg[0], vpx_dbg[1], vpx_dbg[2],
+                   vpx_dbg[4], vpx_dbg[5], vpx_dbg[6], 10);
+@@ -3749,7 +3769,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+ 
+     /* Viewport epilogue (see the render_frame notes this logic came from):
+      * x/y identity, z lane remaps GL clip z when the guest programs one. */
+-    float* vpx = (float*)(dst + RSX_MAX_VERTEX_CONSTANTS * 16);
++    float vpx[8];
+     const float* vs_ = st->viewport_scale;
+     const float* vo_ = st->viewport_offset;
+     vpx[0] = vpx[1] = vpx[3] = 1.0f;
+@@ -3784,7 +3804,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+      * with negative elements (e.g. rotation/mirroring transforms where c00 <= 0). */
+     int uses_c03 = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)
+                        ? s_d3d.vp_vs[vs_idx].uses_c03 : s_d3d.vp_uses_c03;
+-    float* c = (float*)dst;
++    const float* c = &st->vertex_constants[0][0];   /* never read back dst: it can be uncached */
+     int all_zero = 1;
+     for (int _i = 0; _i < 16; _i++) {
+         if (c[_i] != 0.0f) { all_zero = 0; break; }
+@@ -3797,11 +3817,22 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+         { static int _fb = 0; if (PS3_LOG_FIRST(_fb, 6))
+             printf("[VPFB] fallback proj on draw slot %u (c00=%g vs_idx=%d)\n",
+                    slot, c[0], vs_idx); }
+-        for (int _i = 0; _i < 16; _i++) c[_i] = 0.0f;
+-        c[0]=1.358f; c[5]=2.414f; c[11]=1.0f;
+-        c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
++        float fb[16] = {0};
++        fb[0]=1.358f; fb[5]=2.414f; fb[11]=1.0f;
++        fb[10]=1.0f/99.0f; fb[14]=-1.0f/99.0f;
+         vpx[2] = 1.0f; vpx[6] = 0.0f;
++        memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
++        memcpy(dst, fb, sizeof fb);
++        last = NULL;
++        s_last_par = -1;
++    } else if (last && !memcmp(last + RSX_MAX_VERTEX_CONSTANTS * 16, vpx, sizeof vpx)) {
++        dr->vpc_slot = s_last_slot;
++        return;
++    } else {
++        if (last) memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
++        s_last_slot = slot; s_last_par = (int)s_d3d.vp_parity;
+     }
++    memcpy(dst + RSX_MAX_VERTEX_CONSTANTS * 16, vpx, sizeof vpx);
+ }
+ 
+ /* The SET_SHADER_CONTROL bits a guest FP's translation depends on. */
+@@ -5926,7 +5957,7 @@ static void render_frame(void)
+                 /* Per-draw constants: this draw's vp_cb + FP texscale slots. */
+                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
+                     s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
+-                    + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_CB_STRIDE);
++                    + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->vpc_slot) * VP_CB_STRIDE);
+                 if (s_d3d.vp_fpcb)
+                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 2,
+                         s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
+@@ -6922,6 +6953,23 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
+     }
+ }
+ 
++/* The same through a per-draw plan (rsx_fetch16), for the paths that read many
++ * vertices of one draw. VTX_PLAN_CHECK=1 compares every vertex with the
++ * per-attribute walk above. */
++static rsx_fetch16_plan s_vplan;
++static void read_vp_vertex_planned(const rsx_state* state, u32 vi, VPSlot* out16)
++{
++    if (s_vs_on > 0) s_vs.conv++;
++    float v[16][4];
++    rsx_fetch16(&s_vplan, vi, v);
++    memcpy(out16, v, sizeof v);             /* one sweep: out16 can be write-combined memory */
++    static int chk = -1; if (chk < 0) chk = getenv("VTX_PLAN_CHECK") ? 1 : 0;
++    if (chk) { static unsigned long long n, bad; VPSlot w[16];
++        for (int i = 0; i < 16; i++) rsx_fetch_attrib(state, i, vi, w[i].v);
++        if (memcmp(w, v, sizeof v)) bad++;
++        if ((++n & 0x3FFFFF) == 0) fprintf(stderr, "[vtx-plan-check] %llu vertices, %llu mismatches\n", n, bad); }
++}
++
+ /* Per-draw vertex cache for the paths that expand one guest vertex into
+  * several output vertices: indexed lists (shared vertices), strips and fans
+  * (each vertex in up to three triangles) and indexed quads. Fetching all 16
+@@ -6936,8 +6984,9 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
+ static VPSlot (*s_vc)[16];
+ static u32 s_vc_tag[VC_N], s_vc_gen[VC_N], s_vc_cur;
+ 
+-static void vc_begin_draw(void)
++static void vc_begin_draw(const rsx_state* state)
+ {
++    rsx_fetch16_begin(&s_vplan, state);
+     static int on = -1;
+     if (on < 0) on = getenv("VTX_NOCACHE") ? 0 : 1;
+     if (!on) return;
+@@ -6947,10 +6996,10 @@ static void vc_begin_draw(void)
+ 
+ static void read_vp_vertex_cached(const rsx_state* state, u32 vi, VPSlot* out16)
+ {
+-    if (!s_vc || !s_vc_cur) { read_vp_vertex(state, vi, out16); return; }
++    if (!s_vc || !s_vc_cur) { read_vp_vertex_planned(state, vi, out16); return; }
+     u32 h = vi & (VC_N - 1);
+     if (s_vc_gen[h] != s_vc_cur || s_vc_tag[h] != vi) {
+-        read_vp_vertex(state, vi, s_vc[h]);
++        read_vp_vertex_planned(state, vi, s_vc[h]);
+         s_vc_gen[h] = s_vc_cur;
+         s_vc_tag[h] = vi;
+     }
+@@ -7136,8 +7185,9 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     { double _tv = perf_on() ? perf_now() : 0.0;
++      rsx_fetch16_begin(&s_vplan, state);
+       for (u32 k = 0; k < count; k++)
+-          read_vp_vertex(state, first + k, &out[k*16]);
++          read_vp_vertex_planned(state, first + k, &out[k*16]);
+       if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+     /* IDXDBG=<hex shader_program>: vertex range for that program's draws. */
+     { static const char* ie = (const char*)1; static u32 iw = 0;
+@@ -7199,7 +7249,7 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+-    vc_begin_draw();
++    vc_begin_draw(state);
+     for (u32 t = 0; t < tris; t++) {
+         u32 i0 = fan ? 0 : t;
+         /* strip winding alternates per triangle to keep facing consistent */
+@@ -7274,7 +7324,7 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+-    vc_begin_draw();
++    vc_begin_draw(state);
+     for (u32 q = 0; q < quads; q++) {
+         VPSlot c[4][16];
+         for (u32 k = 0; k < 4; k++)
+@@ -7369,6 +7419,7 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+     const int local = ((state->index_array_dma & 0xF) == 0);
+     const u8* ip = vm_base + cellGcmResolveLocated(local, state->index_array_offset);
+     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
++    rsx_fetch16_begin(&s_vplan, state);
+     u32 n = s_ix_nverts, e = 0;
+     for (u32 k = 0; k < count; k++) {
+         const u32 kk = first + k;
+@@ -7389,7 +7440,7 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+         if (s_ix_stamp[ix] != s_ix_gen) {
+             s_ix_stamp[ix] = s_ix_gen;
+             s_ix_slot[ix] = n;
+-            read_vp_vertex(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
++            read_vp_vertex_planned(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
+             n++;
+         }
+         e += rsx_index_assembly_push(&s_ix_asm, primitive, s_ix_slot[ix], ib + e);
+@@ -7418,7 +7469,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     { double _tv = perf_on() ? perf_now() : 0.0;
+-      vc_begin_draw();
++      vc_begin_draw(state);
+       for (u32 k = 0; k < count; k++)
+           read_vp_vertex_cached(state, read_guest_index(state, first + k), &out[k*16]);
+       if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+@@ -7634,7 +7685,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+-    vc_begin_draw();
++    vc_begin_draw(state);
+     for (u32 t = 0; t < tris; t++) {
+         u32 i0 = fan ? 0 : t;
+         u32 i1 = t + 1, i2 = t + 2;
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+index 2d9cd42c..f50989b8 100644
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -26,6 +26,45 @@ float rsx_rd_half_be(const u8* p)
+     float o; memcpy(&o, &f, 4); return o;
+ }
+ 
++static void fetch_decode(const u8* p, u32 type, u32 n, int idx, u32 size, u32 stride, float out[4]);
++
++void rsx_fetch16_begin(rsx_fetch16_plan* p, const rsx_state* st)
++{
++    static int nofreq = -1;
++    if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
++    memcpy(p->constant, st->vertex_data4f, sizeof p->constant);
++    p->n = 0;
++    for (int i = 0; i < 16; i++) {
++        const rsx_vertex_attrib* a = &st->vertex_attribs[i];
++        if (!a->enabled || a->stride == 0 || !vm_base) continue;
++        const u32 modulo = (st->frequency_divider_op >> i) & 1u;
++        const int k = p->n++;
++        p->a[k].base = NULL; p->a[k].page = ~0u;
++        p->a[k].offset = a->offset & 0x7FFFFFFFu;
++        p->a[k].local = (a->offset & 0x80000000u) ? 0 : 1;
++        p->a[k].stride = a->stride; p->a[k].freq = a->frequency;
++        p->a[k].idx = (u8)i; p->a[k].type = (u8)a->type;
++        p->a[k].size = (u8)(a->size && a->size < 4 ? a->size : 4);
++        p->a[k].mode = (nofreq || rsx_vertex_freq_plain(a->frequency, modulo)) ? 0 : modulo ? 1 : 2;
++    }
++}
++
++void rsx_fetch16(rsx_fetch16_plan* p, u32 vi, float out[16][4])
++{
++    memcpy(out, p->constant, sizeof p->constant);
++    for (int k = 0; k < p->n; k++) {
++        const u32 ei = p->a[k].mode == 0 ? vi : p->a[k].mode == 1 ? vi % p->a[k].freq : vi / p->a[k].freq;
++        const u32 off = p->a[k].offset + ei * p->a[k].stride;
++        /* The IO map works in 1 MB pages. */
++        if ((off >> 20) != p->a[k].page) {
++            p->a[k].page = off >> 20;
++            p->a[k].base = vm_base + cellGcmResolveLocated(p->a[k].local, off & ~0xFFFFFu);
++        }
++        fetch_decode(p->a[k].base + (off & 0xFFFFFu), p->a[k].type, p->a[k].size, p->a[k].idx,
++                     p->a[k].size, p->a[k].stride, out[p->a[k].idx]);
++    }
++}
++
+ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
+ {
+     /* A disabled attribute array feeds the CONSTANT vertex attribute register
+@@ -77,7 +116,12 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
+         : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
+ 
+     u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
+-    switch (a->type) {
++    fetch_decode(p, a->type, n, idx, a->size, a->stride, out);
++}
++
++static void fetch_decode(const u8* p, u32 type, u32 n, int idx, u32 size, u32 stride, float out[4])
++{
++    switch (type) {
+     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
+         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
+         break;
+@@ -119,9 +163,9 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
+     default:
+         { static int t = -1; if (t < 0) t = getenv("VTX_TYPEDBG") ? 1 : 0;
+           if (t) { static u32 seen = 0;
+-              if (!(seen & (1u << (a->type & 31)))) { seen |= 1u << (a->type & 31);
++              if (!(seen & (1u << (type & 31)))) { seen |= 1u << (type & 31);
+                   fprintf(stderr, "[VTXTYPE] UNHANDLED type=%u attr=%d size=%u stride=%u\n",
+-                          a->type, idx, a->size, a->stride); } } }
++                          type, idx, size, stride); } } }
+         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
+         break;
+     }
+diff --git a/libs/video/rsx_vertex_fetch.h b/libs/video/rsx_vertex_fetch.h
+index a52a2e14..60090e38 100644
+--- a/libs/video/rsx_vertex_fetch.h
++++ b/libs/video/rsx_vertex_fetch.h
+@@ -68,6 +68,22 @@ float rsx_rd_half_be(const u8* p);  /* 2-byte IEEE half -> float  */
+  */
+ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4]);
+ 
++/* The same for all 16 attributes of many vertices of ONE draw: what does not
++ * depend on the vertex (which arrays are on, their type, the constant
++ * registers, the resolved 1 MB page) is worked out once. A plan is stale as
++ * soon as the RSX state or the IO map changes: begin one per draw. */
++typedef struct {
++    float constant[16][4];
++    int n;
++    struct {
++        const u8* base; u32 page;           /* resolved page, ~0 = none yet   */
++        u32 offset, stride, freq;
++        u8 idx, type, size, local, mode;    /* mode 0 plain, 1 modulo, 2 divide */
++    } a[16];
++} rsx_fetch16_plan;
++void rsx_fetch16_begin(rsx_fetch16_plan* p, const rsx_state* st);
++void rsx_fetch16(rsx_fetch16_plan* p, u32 vi, float out[16][4]);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 623f285b..a228993a 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1603,6 +1603,21 @@ static uint32_t s_hash_head[SPU_FN_HASH_SIZE];
+ static uint32_t s_hash_tail[SPU_FN_HASH_SIZE];
+ static uint32_t s_hash_next[SPU_FN_REGISTRY_MAX];
+ 
++/* One bit per LS word: does ANY image have a function there? The interpreter asks
++ * for a lifted function after every instruction, and in code no lift covers (a
++ * plugin the title loads at runtime) the answer is always no, the one answer the
++ * dispatch cache does not keep: MotorStorm's sound plugins ran at 20M
++ * instructions a second and two thirds of the sound came too late. Set before the
++ * registry count is published, never cleared. The map itself is spu_fn_map in
++ * spu_interp.c, which reads it without a call. */
++static int s_any_reloc;   /* relocatable code resolves at another address than the pc */
++static int spu_dcache_mode(void);
++static inline int spu_no_function_at(uint32_t addr)
++{
++    if (addr >= SPU_LS_SIZE || __atomic_load_n(&s_any_reloc, __ATOMIC_RELAXED)) return 0;
++    return !((__atomic_load_n(&spu_fn_map[addr >> 7], __ATOMIC_RELAXED) >> ((addr >> 2) & 31)) & 1u);
++}
++
+ static inline uint32_t spu_fn_hash(uint32_t addr)
+ {
+     return ((addr >> 2) * 2654435761u) & (SPU_FN_HASH_SIZE - 1);
+@@ -1647,6 +1662,9 @@ void spu_register_function(uint32_t addr, spu_fn fn)
+     s_hash_tail[h] = i + 1;
+     /* Published after the entry is linked: the dispatch cache keys its entries
+      * by this count, so a lookup that sees the new count also finds the entry. */
++    if (addr < SPU_LS_SIZE)
++        __atomic_fetch_or(&spu_fn_map[addr >> 7], 1u << ((addr >> 2) & 31), __ATOMIC_RELEASE);
++    __atomic_store_n(&spu_fn_map_on, spu_dcache_mode() == 1 && !__atomic_load_n(&s_any_reloc, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+     __atomic_store_n(&s_registry_count, i + 1, __ATOMIC_RELEASE);
+ }
+ 
+@@ -1850,6 +1868,7 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+ {
+     const int mode = spu_dcache_mode();
+     if (!mode || !ctx) return spu_lifted_lookup_full(ctx, lsa, NULL);
++    if (mode != 2 && spu_no_function_at(lsa)) return NULL;
+     spu_context* c = (spu_context*)ctx;
+     uint32_t id = c->dcache_id;
+     if (!id) {
+@@ -1885,6 +1904,9 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+     }
+     int reloc = 0;
+     const spu_lifted_fn fn = spu_lifted_lookup_full(ctx, lsa, &reloc);
++    if (mode == 2 && fn && spu_no_function_at(lsa) &&
++        __atomic_fetch_add(&s_dcache_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
++        fprintf(stderr, "[spu-dcache] shadow mismatch: no mark for the function at lsa=0x%05X\n", lsa);
+     if (fn) {
+         /* The resolver may have verified a pending slot; the entry records the
+          * residency it resolved against, read after it. */
+@@ -1986,7 +2008,11 @@ void spu_overlay_register_region_reloc(uint32_t content_ea, uint32_t span, uint3
+       if (s_off) return; }   /* SPU_RELOC_OFF=1: leave that code to the interpreter (A/B) */
+     const int n = s_ovl_src_count;
+     spu_overlay_register_region(content_ea, span, image_id);
+-    if (s_ovl_src_count == n + 1) s_ovl_src[n].canon = canon;
++    if (s_ovl_src_count == n + 1) {
++        __atomic_store_n(&s_any_reloc, 1, __ATOMIC_RELAXED);
++        __atomic_store_n(&spu_fn_map_on, 0, __ATOMIC_RELEASE);
++        s_ovl_src[n].canon = canon;
++    }
+ }
+ 
+ /* Residency proves which load happened, not what the bytes are: the source EA
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 34c6c75d..c87eb79e 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -1045,6 +1045,10 @@ SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return SPU__NV_FMA(a, b,
+ #define SPU__X8_SLOW   static __attribute__((noinline, cold, unused))
+ SPU__X8_INLINE __m128i spu__x8_bexp(__m128i x) { return _mm_srli_epi32(_mm_slli_epi32(x, 1), 24); }
+ SPU__X8_INLINE __m128i spu__x8_zero(__m128i x) { return _mm_cmpeq_epi32(_mm_slli_epi32(x, 1), _mm_setzero_si128()); }
++/* a zero or denormal operand is a zero to the SPU */
++SPU__X8_INLINE __m128i spu__x8_daz(__m128i x) {
++    return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128()), x);
++}
+ SPU__X8_INLINE __m128i spu__x8_plain0(__m128i x) {          /* biased exponent 1..254, or +-0 */
+     const __m128i e = spu__x8_bexp(x);
+     return _mm_or_si128(_mm_and_si128(_mm_cmpgt_epi32(e, _mm_setzero_si128()), _mm_cmpgt_epi32(_mm_set1_epi32(255), e)),
+@@ -1059,9 +1063,11 @@ SPU__X8_INLINE __m128i spu__x8_narrow(__m256i m) {
+  * err is given, did not both round and land on a 24-bit boundary. *zm: the zero lanes. */
+ SPU__X8_INLINE __m128i spu__x8_trunc0(__m256d d, __m128i* ok, __m128i* zm, const __m256d* err) {
+     const __m256i u = _mm256_castpd_si256(d);
+-    const __m256i az = _mm256_cmpeq_epi64(_mm256_slli_epi64(u, 1), _mm256_setzero_si256());
+     const __m256i e = _mm256_sub_epi64(_mm256_and_si256(_mm256_srli_epi64(u, 52), _mm256_set1_epi64x(0x7FF)),
+                                        _mm256_set1_epi64x(1023));
++    /* Below the smallest normal single the SPU gives +0, like an exact zero. The double nearest to
++     * the sum is below 2^-126 only when the sum itself is. */
++    const __m256i az = _mm256_cmpgt_epi64(_mm256_set1_epi64x(-126), e);
+     __m256i good = _mm256_andnot_si256(_mm256_or_si256(_mm256_cmpgt_epi64(_mm256_set1_epi64x(-126), e),
+                                                        _mm256_cmpgt_epi64(e, _mm256_set1_epi64x(127))),
+                                        _mm256_set1_epi64x(-1));
+@@ -1074,7 +1080,7 @@ SPU__X8_INLINE __m128i spu__x8_trunc0(__m256d d, __m128i* ok, __m128i* zm, const
+     *ok = spu__x8_narrow(_mm256_or_si256(good, az));
+     *zm = spu__x8_narrow(az);
+     const __m256d t = _mm256_castsi256_pd(_mm256_and_si256(u, _mm256_set1_epi64x(~0x1FFFFFFFll)));
+-    return _mm_andnot_si128(_mm_and_si128(*zm, _mm_set1_epi32((int)0x80000000u)), _mm_castps_si128(_mm256_cvtpd_ps(t)));
++    return _mm_andnot_si128(*zm, _mm_castps_si128(_mm256_cvtpd_ps(t)));
+ }
+ SPU__X8_INLINE int spu__x8_all4(__m128i m) { return _mm_movemask_ps(_mm_castsi128_ps(m)) == 0xF; }
+ SPU__X8_INLINE __m128i spu__x8_ld(u128 a) { return _mm_loadu_si128((const __m128i*)a._u32); }
+@@ -1095,7 +1101,7 @@ SPU__X8_SLOW u128 spu__x8_fma_fix(u128 r, __m128i ok, u128 a, u128 b, u128 c, ui
+     return r;
+ }
+ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
+-    const __m128i x = spu__x8_ld(a), y = _mm_xor_si128(spu__x8_ld(b), _mm_set1_epi32((int)negb));
++    const __m128i x = spu__x8_daz(spu__x8_ld(a)), y = _mm_xor_si128(spu__x8_daz(spu__x8_ld(b)), _mm_set1_epi32((int)negb));
+     /* the exponent-gap limit applies only between two nonzero terms */
+     const __m128i gap = _mm_cmpgt_epi32(_mm_set1_epi32(30), _mm_abs_epi32(_mm_sub_epi32(spu__x8_bexp(x), spu__x8_bexp(y))));
+     const __m128i pre = _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)),
+@@ -1108,7 +1114,7 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
+ SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
+ SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
+ SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
+-    const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
++    const __m128i x = spu__x8_daz(spu__x8_ld(a)), y = spu__x8_daz(spu__x8_ld(b));
+     __m128i ok, zm;
+     const __m128i r = spu__x8_trunc0(_mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, &zm, NULL);
+     ok = _mm_and_si128(ok, _mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)));
+@@ -1116,8 +1122,8 @@ SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
+ }
+ /* (+-a*b) + (+-c): the product is exact in double; TwoSum gives the add's exact rounding error. */
+ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
+-    const __m128i x = _mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)), y = spu__x8_ld(b);
+-    const __m128i z = _mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc));
++    const __m128i x = _mm_xor_si128(spu__x8_daz(spu__x8_ld(a)), _mm_set1_epi32((int)negp)), y = spu__x8_daz(spu__x8_ld(b));
++    const __m128i z = _mm_xor_si128(spu__x8_daz(spu__x8_ld(c)), _mm_set1_epi32((int)negc));
+     const __m256d p = _mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), zz = spu__x8_wide(z);
+     const __m256d sum = _mm256_add_pd(p, zz), bb = _mm256_sub_pd(sum, p);
+     const __m256d err = _mm256_add_pd(_mm256_sub_pd(p, _mm256_sub_pd(sum, bb)), _mm256_sub_pd(zz, bb));
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 1d37e05d..0fa1a72c 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -11,6 +11,7 @@
+ #include "spu_helpers.h"
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
+  * into each generated spu_recomp.h — declared here to stay header-independent. */
+@@ -85,12 +86,35 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
+ #define I   (d.imm)
+ #define PREF(r) ((r)._u32[0])
+ 
+-static int spu_step(spu_context* ctx) {
++/* Decoded instructions, by address, per host thread. An entry is used only while
++ * the word in local store is still the one it was decoded from, so an overlay
++ * or a self-modifying program needs no invalidation. */
++#define DC_N 8192u
++typedef struct { uint32_t pc, insn; spu_ins d; } spu_dc_ent;
++static _Thread_local spu_dc_ent* t_dc;
++static spu_dc_ent* dc_get(void) {
++    if (!t_dc) {
++        t_dc = (spu_dc_ent*)malloc(DC_N * sizeof *t_dc);
++        if (!t_dc) { fprintf(stderr, "[spu_interp] out of memory\n"); abort(); }
++        for (uint32_t i = 0; i < DC_N; i++) t_dc[i].pc = 1;      /* never a pc */
++    }
++    return t_dc;
++}
++
++void spu_interp_thread_done(void) { free(t_dc); t_dc = NULL; }
++
++/* Inlined into the loop: as a call, saving and restoring the ten callee-saved
++ * vector registers of the Windows ABI cost more than most instructions. */
++#if defined(__GNUC__) || defined(__clang__)
++__attribute__((always_inline))
++#endif
++static inline int spu_step(spu_context* ctx, spu_dc_ent* dc) {
+     uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
+     const uint8_t* p = ctx->ls;
+-    uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
+-                  | ((uint32_t)p[m+2] << 8) | p[m+3];
+-    spu_ins d; spu_decode1(insn, pc, &d);
++    uint32_t insn; memcpy(&insn, p + m, 4); insn = __builtin_bswap32(insn);
++    spu_dc_ent* const e = &dc[(pc >> 2) & (DC_N - 1)];
++    if (e->pc != pc || e->insn != insn) { spu_decode1(insn, pc, &e->d); e->pc = pc; e->insn = insn; }
++    const spu_ins d = e->d;
+     uint32_t next = (pc + 4) & 0x3FFFC;
+ 
+     switch (d.op) {
+@@ -355,6 +379,12 @@ static int spu_step(spu_context* ctx) {
+     return 0;
+ }
+ 
++/* One bit per LS word: some lifted image has a function there. Filled by
++ * spu_register_function; spu_fn_map_on says it may be trusted (a program that
++ * brings its own spu_lifted_lookup, or the shadow check, leaves it 0). */
++uint32_t spu_fn_map[0x40000 / 4 / 32];
++int      spu_fn_map_on;
++
+ uint32_t g_spu_interp_last_pc = 0;
+ uint64_t g_spu_interp_steps   = 0;
+ 
+@@ -472,6 +502,9 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+     static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
+     static int _g1in=0;
+     uint32_t ring[64]; int rc=0, rn=0;
++    const int stats = interp_stats_on();
++    int map_on = __atomic_load_n(&spu_fn_map_on, __ATOMIC_ACQUIRE);
++    spu_dc_ent* const dc = dc_get();
+     for (;;) {
+         /* Match the lifted path: only synthetic HLE tasks may bypass the
+          * resident policy. Real tasksets also store 0xA70 in their API table.
+@@ -493,8 +526,10 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+-        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
+-        g_spu_interp_last_pc = ctx->pc;
++        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) ||
++             ((!map_on || (__atomic_load_n(&spu_fn_map[(ctx->pc & 0x3FFFC) >> 7], __ATOMIC_ACQUIRE) >> ((ctx->pc >> 2) & 31) & 1)) &&
++              spu_lifted_lookup(ctx, ctx->pc)))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
++        if (!(steps & 0xFFF)) { g_spu_interp_last_pc = ctx->pc; map_on = __atomic_load_n(&spu_fn_map_on, __ATOMIC_ACQUIRE); }   /* shared by all SPU threads: a write per step would bounce its cache line */
+         if (_g1>0) {
+             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
+             if (inr) { _g1in = 1; }
+@@ -511,7 +546,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+         }
+         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
+         steps++;
+-        if (interp_stats_on()) interp_stats_step(ctx);
++        if (stats) interp_stats_step(ctx);
+         /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
+          * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
+         if (_tr>0 && _cap && steps == _cap) {
+@@ -527,7 +562,8 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+             #undef LB
+             fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
+         }
+-        if (spu_step(ctx)) {
++        if (spu_step(ctx, dc)) {
++            g_spu_interp_last_pc = ctx->pc;
+             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
+              * the SPU queue number to its out-mailbox, stops, and lv2 replies
+              * with {CELL_OK, data1, data2, data3} in the in-mailbox -- which is
+diff --git a/runtime/spu/spu_interp.h b/runtime/spu/spu_interp.h
+index 801245d8..36cca4aa 100644
+--- a/runtime/spu/spu_interp.h
++++ b/runtime/spu/spu_interp.h
+@@ -1,46 +1,52 @@
+-/* spu_interp.h — SPU interpreter: the correctness floor for the SPU recompiler.
+- *
+- * Statically lifted functions are the fast path. Computed/indirect branches
+- * (`bi $reg`) and code that only exists at runtime — DMA'd overlays (LBP),
+- * self-modified code (spu_0004's `stqd; sync; bi $3` trampoline at LS 0xC0) —
+- * have no static bytes to lift. On a lifted-function-table miss we interpret
+- * from live local store instead of falling off a cliff.
+- *
+- * The interpreter shares the EXACT spu_context (gpr, ls, channels) the lifted
+- * code uses and calls the SAME spu_<mnemonic> helpers, so control and state
+- * cross the boundary transparently.
+- */
+-#ifndef SPU_INTERP_H
+-#define SPU_INTERP_H
+-
+-#include "spu_context.h"
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-/* A lifted SPU function: void f(spu_context*). Matches the lifter's signature. */
+-typedef void (*spu_lifted_fn)(spu_context*);
+-
+-/* Resolve this LSA using runtime ownership: bounded resident code (including
+- * authoritative misses), then task, overlay, and primary image. This is the
+- * same resolver used by indirect dispatch. NULL ctx retains wildcard lookup. */
+-spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
+-
+-/* Interpret from `start_lsa` until the SPU stops (`stop`/`stopd`/halt) or a
+- * host-fatal decode. Handles all control flow internally. Returns the stop
+- * code (0 if none). ctx->pc holds the address that stopped execution. */
+-uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa);
++/* spu_interp.h — SPU interpreter: the correctness floor for the SPU recompiler.
++ *
++ * Statically lifted functions are the fast path. Computed/indirect branches
++ * (`bi $reg`) and code that only exists at runtime — DMA'd overlays (LBP),
++ * self-modified code (spu_0004's `stqd; sync; bi $3` trampoline at LS 0xC0) —
++ * have no static bytes to lift. On a lifted-function-table miss we interpret
++ * from live local store instead of falling off a cliff.
++ *
++ * The interpreter shares the EXACT spu_context (gpr, ls, channels) the lifted
++ * code uses and calls the SAME spu_<mnemonic> helpers, so control and state
++ * cross the boundary transparently.
++ */
++#ifndef SPU_INTERP_H
++#define SPU_INTERP_H
++
++#include "spu_context.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* A lifted SPU function: void f(spu_context*). Matches the lifter's signature. */
++typedef void (*spu_lifted_fn)(spu_context*);
++
++/* Resolve this LSA using runtime ownership: bounded resident code (including
++ * authoritative misses), then task, overlay, and primary image. This is the
++ * same resolver used by indirect dispatch. NULL ctx retains wildcard lookup. */
++spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
++
++extern uint32_t spu_fn_map[0x40000 / 4 / 32];   /* see spu_interp.c */
++extern int      spu_fn_map_on;
++
++/* Frees the calling thread's decode cache; for threads made per job. */
++void spu_interp_thread_done(void);
++
++/* Interpret from `start_lsa` until the SPU stops (`stop`/`stopd`/halt) or a
++ * host-fatal decode. Handles all control flow internally. Returns the stop
++ * code (0 if none). ctx->pc holds the address that stopped execution. */
++uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa);
+ /* As spu_interp_run, but also hands back at stop_lsa (0 = no such point): the
+  * return point of the drain the caller goes back to (spu_smc_microstep). */
+ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
+-
+-/* The single dispatch point every computed branch routes through. If `target`
+- * is a registered lifted entry, runs it; otherwise interprets from `target`.
+- * The lifter emits `bi $reg` / unresolved indirect branches as a call here. */
+-void spu_dispatch(spu_context* ctx, uint32_t target);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-#endif /* SPU_INTERP_H */
++
++/* The single dispatch point every computed branch routes through. If `target`
++ * is a registered lifted entry, runs it; otherwise interprets from `target`.
++ * The lifter emits `bi $reg` / unresolved indirect branches as a call here. */
++void spu_dispatch(spu_context* ctx, uint32_t target);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* SPU_INTERP_H */
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index d884d0e8..a80d2384 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -5,6 +5,7 @@
+  * it with the SPURS task ABI. cellSpurs's AddWorkload/CreateTask call
+  * spu_workload_dispatch(); the registry is populated by the title's lifted set.
+  */
++#include "spu_interp.h"
+ #include "spu_workload.h"
+ #include "spu_lifted_job.h"   /* spu_run_lifted_job */
+ #include "../ps3_log.h"      /* ps3_log_verbose */
+@@ -1019,11 +1020,14 @@ static void spu_async_run(spu_async_job* j)
+ #ifdef _WIN32
+ static DWORD WINAPI spu_async_thread(LPVOID p) {
+     ps3_thread_name("spu job");
++    /* A job with its own thread is usually the sound mixer, and it has a deadline. */
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
+      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
+      * instead of killing the process silently with 0x80000001. */
+     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+     spu_async_run((spu_async_job*)p);
++    spu_interp_thread_done();
+     /* Nothing on this stack may stay in the lock-line reserver set. */
+     { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
+       extern void spu_coh_forget_range(uintptr_t, uintptr_t);
+@@ -1032,7 +1036,7 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
+     return 0;
+ }
+ #else
+-static void* spu_async_thread(void* p) { spu_async_run((spu_async_job*)p); return NULL; }
++static void* spu_async_thread(void* p) { spu_async_run((spu_async_job*)p); spu_interp_thread_done(); return NULL; }
+ 
+ /* PS3RECOMP_SPU_TASK_POOL=1 (opt-in, POSIX): run async SPU tasks on reused
+  * host threads instead of one new detached thread per task. Every task still
+@@ -1054,7 +1058,7 @@ static int spu_task_pool_enabled(void)
+     }
+     return v;
+ }
+-static void spu_async_pool_run(void* p) { spu_async_run((spu_async_job*)p); }
++static void spu_async_pool_run(void* p) { spu_async_run((spu_async_job*)p); spu_interp_thread_done(); }
+ #endif
+ 
+ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+-- 
+2.56.1.windows.1
+

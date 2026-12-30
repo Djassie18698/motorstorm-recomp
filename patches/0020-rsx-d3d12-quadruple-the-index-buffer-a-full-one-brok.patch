@@ -1,7 +1,7 @@
 From f93a2f3039ac0be0aaa96bca2d88784b17467b0f Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 20:13:21 +0100
-Subject: [PATCH 20/20] rsx d3d12: quadruple the index buffer; a full one broke
+Subject: [PATCH 20/24] rsx d3d12: quadruple the index buffer; a full one broke
  strips
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

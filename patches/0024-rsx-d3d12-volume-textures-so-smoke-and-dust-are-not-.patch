@@ -1,0 +1,595 @@
+From b43fe5c924aa921380c7e752d079ed141658cf43 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:59:23 +0100
+Subject: [PATCH 24/24] rsx d3d12: volume textures, so smoke and dust are not
+ squares
+
+The backend bound every texture as 2D. MotorStorm's smoke and dust are
+64x64x16 DXT5 animations, one frame per slice, stored in VTC order; the
+first 4 KB read as one 2D image are four slices' blocks interleaved, which
+drew square patches against the sky. 3D units now get a Texture3D resource,
+view and shader declaration. RSX_VOLUME_TEX=0 restores the old reading.
+
+The VTC and swizzled slice helpers move from the draw engine to
+rsx_texture_layout.c so both renderers share them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c         | 99 +++++++++++++++++++-------
+ libs/video/rsx_draw_engine.c           | 56 ++-------------
+ libs/video/rsx_texture_layout.c        | 65 +++++++++++++++++
+ libs/video/rsx_texture_layout.h        | 12 ++++
+ libs/video/tests/test_texture_layout.c | 30 ++++++++
+ 5 files changed, 186 insertions(+), 76 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index ef1d716e..242473ef 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -126,6 +126,7 @@ typedef struct {
+                          * surface come out with black patches and banding. */
+         int set;
+         u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
++        u32 depth;                         /* slices of a 3D texture, else 0 */
+     } tex[16];
+     int tex_rt[16];     /* pre-pass: OffRT index sampled by unit, -1 = none */
+     int tex_ds[16];     /* pre-pass: OffDS read through unit u (its colour copy is tex_rt), -1 = none */
+@@ -230,6 +231,7 @@ typedef struct {
+     u32 pitch;
+     u32 csum;           /* sparse checksum of the source bytes last uploaded */
+     int cube;           /* resource is a 6-face cube, sampled as TextureCube */
++    u32 depth;          /* slices of a 3D resource, sampled as Texture3D; 0 = not one */
+     u32 key;            /* the ORIGINAL bound offset -- the cache lookup key.
+                          * off is the RESOLVED source after TEX_OFF_BIAS/TEX_REMAP
+                          * shift it, so keying on off never matches the raw offset
+@@ -274,6 +276,7 @@ typedef struct {
+  * is read, and the alpha test. Zeroed for units it does not sample. */
+ typedef struct {
+     u32 cube_mask;              /* units declared TextureCube */
++    u32 vol_mask;               /* units declared Texture3D */
+     u32 alpha_func;             /* 0x200..0x207, 0 = no alpha test */
+     rsx_fp_shadow_desc shadow[16];
+     u8  gamma[16], expand[16];
+@@ -416,7 +419,8 @@ typedef struct {
+     u32                   srv_inc;              /* CBV_SRV_UAV descriptor size   */
+     /* VP path: latest texture bound per unit (t0-t15). */
+     struct { u32 off, raw, w, h, fmt, ctrl1, mips, pitch; int cube; int set;
+-             u32 addr, filter, ctrl0, border; } cur_texs[16];
++             u32 addr, filter, ctrl0, border;
++             u32 depth; } cur_texs[16];     /* slices of a 3D texture, else 0 */
+     /* Guest sampler states, one shader-visible descriptor each (samp_key[i]
+      * describes descriptor i; 0 and 1 are the defaults for units with none). */
+     ID3D12DescriptorHeap* samp_heap;
+@@ -2469,6 +2473,17 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
+     return m;
+ }
+ 
++/* The slices of the 3D texture on a draw's unit, 0 when it is not one
++ * (RSX_VOLUME_TEX=0: read every one as 2D). MotorStorm's smoke and dust are
++ * 64x64 DXT5 animations with a frame per slice; read as 2D images their
++ * interleaved blocks drew square patches. */
++static u32 dr_tex_depth(const D3D12DrawRecord* dr, int u)
++{
++    static int en = -1;
++    if (en < 0) { const char* e = getenv("RSX_VOLUME_TEX"); en = e ? atoi(e) : 1; }
++    return en && dr->tex[u].set && !dr->tex[u].cube ? dr->tex[u].depth : 0;
++}
++
+ /* Which of a draw's texture units use unnormalized coordinates, with dimensions. */
+ static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
+ {
+@@ -2480,7 +2495,7 @@ static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
+         mask |= 1u << u;
+         dim[u][0] = dr->tex[u].w;
+         dim[u][1] = dr->tex[u].h;
+-        dim[u][2] = 1;
++        dim[u][2] = dr->tex[u].depth ? dr->tex[u].depth : 1;
+     }
+     return mask;
+ }
+@@ -2536,7 +2551,9 @@ static void dr_fp_variant(const D3D12DrawRecord* dr, FPVariant* v)
+         v->alpha_func = 0x200u | ((dr->alpha_ctl >> 8) & 7u);
+     for (u32 u = 0; u < 16; u++) {
+         if (!(units & (1u << u)) || !dr->tex[u].set) continue;
+-        rsx_fp_shadow_desc_from_texture(&v->shadow[u], dr->tex[u].fmt, 2, dr->tex[u].cube, 1,
++        const int vol = dr_tex_depth(dr, (int)u) != 0;
++        if (vol) v->vol_mask |= 1u << u;
++        rsx_fp_shadow_desc_from_texture(&v->shadow[u], dr->tex[u].fmt, vol ? 3 : 2, dr->tex[u].cube, 1,
+                                         dr->tex[u].filter, dr->tex[u].addr, dr->tex[u].ctrl0);
+         if (v->shadow[u].enabled == 2) v->shadow[u].enabled = 0;   /* no such helper: read as colour */
+         v->gamma[u]  = rsx_texture_gamma_mask(dr->tex[u].fmt, dr->tex[u].ctrl1, dr->tex[u].filter, dr->tex[u].addr);
+@@ -2640,7 +2657,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+      * kept those of the first draw that used it for every later material. */
+     const u32 cube_mask = var->cube_mask;
+     u32 nconst = 0;
+-    int n = rsx_fp_decompile_buffered_shadow_color_expand_ex(ucode, usize, fp_ctrl, cube_mask,
++    int n = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(ucode, usize, fp_ctrl, cube_mask, var->vol_mask,
+                 var->shadow, var->gamma, var->expand, hlsl, sizeof(hlsl), &nconst);
+     if (n > 0 && nconst > VP_FP_MAX_CONSTS) n = -1;
+     if (n > 0 && (ctrl & FP_CTRL_SRGB) && rsx_fp_apply_srgb_output(hlsl, sizeof hlsl) < 0) n = -1;
+@@ -2649,7 +2666,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X, size %u, %u constants, cube %X, alpha %X, ctrl %X)\n",
+         fp_addr, rsx_fp_program_size(ucode, usize), nconst, cube_mask, var->alpha_func, ctrl); return NULL; }
+     if (unnorm_mask) {
+-        rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, 0);
++        rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, var->vol_mask);
+     }
+     /* FP_LIST=1: every program the title actually compiles, with its size. A
+      * fragment program that hangs the GPU shows up here as an implausible
+@@ -3071,7 +3088,7 @@ static DXGI_FORMAT vp_tex_dxgi(u32 fmt)
+     }
+ }
+ 
+-static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, u32 pitch_arg)
++static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 depth, u32 mips, u32 pitch_arg)
+ {
+     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
+      * tried against the TDR and does not help, because PERF shows the upload
+@@ -3120,11 +3137,17 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     if (!mips || !(tl.compressed || tl.swizzled)) mips = 1;
+     rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+     const u32 nlev = rsx_texture_mip_chain(fmt, w, h, mips, pitch_arg, lv);
++    static u8* scratch; static u32 scratch_bytes;   /* one slice of a 3D texture */
++    if (depth && scratch_bytes < tl.face_bytes) {
++        u8* p = (u8*)realloc(scratch, tl.face_bytes);
++        if (!p) return -1;
++        scratch = p; scratch_bytes = tl.face_bytes;
++    }
+     int slot = -1, freeslot = -1;
+     for (int i = s_tex_head[TEX_HASH(key_off)] - 1; i >= 0; i = s_d3d.vp_tex[i].next - 1) {
+         VPTexSlot* c = &s_d3d.vp_tex[i];
+         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
+-            && c->cube == cube && c->pitch == pitch_arg && c->mips == mips) {
++            && c->cube == cube && c->depth == depth && c->pitch == pitch_arg && c->mips == mips) {
+             c->last_frame = s_d3d.frame_count;
+             if (c->used) return i;                /* already bound this frame */
+             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
+@@ -3265,7 +3288,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * the same dimensions would otherwise be reused with 1 array slice while the
+      * cube path copies 6 subresources and writes a 6x upload buffer -- which
+      * crashes. */
+-    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->mips != mips)) {
++    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube ||
++                   t->depth != depth || t->mips != mips)) {
+         retire(t->res); t->res = NULL;
+         retire(t->up);  t->up = NULL;
+     }
+@@ -3275,6 +3299,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+         td.Width = w; td.Height = h;
+         td.DepthOrArraySize = cube ? 6 : 1;   /* cube = 6 array slices */
++        if (depth) { td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D; td.DepthOrArraySize = (UINT16)depth; }
+         td.MipLevels = (UINT16)nlev;
+         td.Format = dxfmt; td.SampleDesc.Count = 1;
+         td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+@@ -3291,7 +3316,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     for (u32 l = 0; l < nlev; l++) {
+         lv_pitch[l] = (lv[l].tl.dst_row_bytes + 255u) & ~255u;
+         lv_at[l] = face_up;
+-        face_up += (lv_pitch[l] * lv[l].tl.rows + 511u) & ~511u;   /* placement alignment */
++        const u32 slices = depth >> l ? depth >> l : 1u;   /* a 3D level halves in depth too */
++        face_up += (lv_pitch[l] * lv[l].tl.rows * slices + 511u) & ~511u;   /* placement alignment */
+     }
+     const u64 up_bytes = (u64)face_up * (cube ? 6 : 1);
+     const u32 fi = s_d3d.frame_index;
+@@ -3374,14 +3400,25 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+         fprintf(stderr, "[CUBEFACE] f=%u off=0x%X bytes=%u bpp=%u swz=%d csum=%08X%c",
+                 _f, off, _face_bytes, bpp, swz, _s, 10); }
+     mapped = _map0 + (u64)_f * face_up;
+-    for (u32 l = 1; l < nlev; l++)
++    if (depth) {
++        const u8* level = vm_base + off;
++        for (u32 l = 0; l < nlev; l++) {
++            const u32 slices = depth >> l ? depth >> l : 1u;
++            for (u32 z = 0; z < slices; z++)
++                rsx_texture_decode_3d_slice((u8*)mapped + lv_at[l] + (size_t)z * lv_pitch[l] * lv[l].tl.rows,
++                                            lv_pitch[l], level, lv[l].w, lv[l].h, slices, z, &lv[l].tl,
++                                            rsx_texture_argb_is_rgba(), scratch);
++            level += (size_t)lv[l].tl.face_bytes * slices;
++        }
++    }
++    for (u32 l = 1; l < nlev && !depth; l++)
+         rsx_texture_decode((u8*)mapped + lv_at[l], lv_pitch[l], vm_base + off + lv[l].offset,
+                            lv[l].w, lv[l].h, &lv[l].tl, rsx_texture_argb_is_rgba());
+     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
+      * semantics and lives in rsx_texture_layout.c, so a second backend gets
+      * it by calling this rather than porting the loops again. */
+-    rsx_texture_decode(mapped, pitch, vm_base + off, w, h, &tl,
+-                       rsx_texture_argb_is_rgba());
++    if (!depth) rsx_texture_decode(mapped, pitch, vm_base + off, w, h, &tl,
++                                   rsx_texture_argb_is_rgba());
+ 
+     /* The diagnostics below only apply to the linear 8-bit case (Bink video
+      * planes); they used to sit inside that branch of the conversion. */
+@@ -3666,6 +3703,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+             src.PlacedFootprint.Footprint.Width    = dxt ? (lv[l].w + 3u) & ~3u : lv[l].w;
+             src.PlacedFootprint.Footprint.Height   = dxt ? (lv[l].h + 3u) & ~3u : lv[l].h;
+             src.PlacedFootprint.Footprint.RowPitch = lv_pitch[l];
++            src.PlacedFootprint.Footprint.Depth    = depth >> l ? depth >> l : 1u;
+             s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+         }
+     {
+@@ -3679,9 +3717,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     }
+ 
+     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
+-    t->cube = cube; t->used = 1;
++    t->cube = cube; t->depth = depth; t->used = 1;
+     t->pitch = pitch_arg; t->mips = mips;
+-    t->src_bytes = lv[nlev - 1].offset + lv[nlev - 1].tl.face_bytes;
++    t->src_bytes = depth ? rsx_texture_span_3d(fmt, w, h, depth, mips, pitch_arg)
++                         : lv[nlev - 1].offset + lv[nlev - 1].tl.face_bytes;
+     t->csum = TEX_CSUM(vm_base + off, t->src_bytes);
+     t->next = s_tex_head[TEX_HASH(key_off)];
+     s_tex_head[TEX_HASH(key_off)] = slot + 1;
+@@ -4153,7 +4192,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
+ /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
+  * heap slot. Used to fill per-draw t0-t3 descriptor windows. */
+ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+-                         UINT mapping, int cube)
++                         UINT mapping, int cube, int volume)
+ {
+     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
+     sv.Format = fmt;
+@@ -4165,6 +4204,11 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+         sv.TextureCube.MipLevels = (UINT)-1;
+         sv.TextureCube.MostDetailedMip = 0;
+         sv.TextureCube.ResourceMinLODClamp = 0.0f;
++    } else if (volume) {   /* and here the Texture3D one */
++        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
++        sv.Texture3D.MipLevels = (UINT)-1;
++        sv.Texture3D.MostDetailedMip = 0;
++        sv.Texture3D.ResourceMinLODClamp = 0.0f;
+     }
+     D3D12_CPU_DESCRIPTOR_HANDLE h;
+     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
+@@ -4174,7 +4218,7 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+ 
+ static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping)
+ {
+-    srv_write_ex(heap_slot, res, fmt, mapping, 0);
++    srv_write_ex(heap_slot, res, fmt, mapping, 0, 0);
+ }
+ 
+ static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to)
+@@ -5386,10 +5430,11 @@ static void render_frame(void)
+         for (int _u = 0; _u < DRAW_SRV_STRIDE; _u++) {
+             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
+             dr->tex_rt[_u] = -1;
++            const u32 _vol = dr_tex_depth(dr, _u);   /* always guest data, never a surface */
+             /* A depth surface read as a texture: its colour copy (made in the
+              * RT pre-pass), refreshed from the depth buffer just before this
+              * draw (ds_convert). */
+-            if (dr->tex[_u].set) {
++            if (dr->tex[_u].set && !_vol) {
+                 const int ds = off_ds_find(dr->tex[_u].raw);
+                 const int zc = ds >= 0 && tex_is_depth(dr, _u) ? off_rt_find(dr->tex[_u].raw | RT_KEY_DEPTH) : -1;
+                 if (zc >= 0) {
+@@ -5408,7 +5453,7 @@ static void render_frame(void)
+                 }
+             }
+             /* Display-sized sampler source -> the rendered frame. */
+-            if (dr->tex[_u].set && s_screen_copy &&
++            if (dr->tex[_u].set && !_vol && s_screen_copy &&
+                 dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height) {
+                 static int en = -1;
+                 if (en < 0) { const char* e = getenv("SCREEN_AS_TEX"); en = e ? atoi(e) : 1; }
+@@ -5424,7 +5469,7 @@ static void render_frame(void)
+             }
+             /* A sampler whose guest buffer was never written, at the size of a
+              * reduced-viewport pass we captured: that pass IS its producer. */
+-            if (dr->tex[_u].set && dr->tex[_u].off && s_subvp_n) {
++            if (dr->tex[_u].set && !_vol && dr->tex[_u].off && s_subvp_n) {
+                 int hit = -1;
+                 for (int i = 0; i < s_subvp_n; i++)
+                     if (s_subvp[i].res && s_subvp[i].w == dr->tex[_u].w &&
+@@ -5445,8 +5490,8 @@ static void render_frame(void)
+                 }
+             }
+             if (dr->tex[_u].set) {
+-                int rt = off_rt_find(dr->tex[_u].raw);
+-                const int xy = tex_is_xy16f_rt(dr, _u);
++                int rt = _vol ? -1 : off_rt_find(dr->tex[_u].raw);
++                const int xy = _vol ? -1 : tex_is_xy16f_rt(dr, _u);
+                 const int xyc = xy >= 0 ? off_rt_find(dr->tex[_u].raw | RT_KEY_XY16F) : -1;
+                 if (xyc >= 0) {
+                     dr->tex_rt[_u] = xyc;
+@@ -5472,7 +5517,7 @@ static void render_frame(void)
+                     int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
+                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
+                                                 dr->tex[_u].h, dr->tex[_u].fmt,
+-                                                _cube, dr->tex[_u].mips, dr->tex[_u].pitch);
++                                                _cube, _vol, dr->tex[_u].mips, dr->tex[_u].pitch);
+                     if (perf_on()) { s_perf_tex += perf_now() - _tt; s_perf_ntex++;
+                         s_perf_texbytes += (u64)dr->tex[_u].w * dr->tex[_u].h * 4u; }
+                     /* Both forms of the offset are in hand here; the filters
+@@ -5486,7 +5531,7 @@ static void render_frame(void)
+                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
+                                   (_bf == 0x81) ? 0x1000
+                                                 : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
+-                                  _cube);
++                                  _cube, _vol != 0);
+                         continue;
+                     }
+                 }
+@@ -5501,7 +5546,7 @@ static void render_frame(void)
+                         _u, dr->tex[_u].raw, dr->tex[_u].off, dr->tex[_u].w,
+                         dr->tex[_u].h, dr->tex[_u].fmt, 10); } }
+             srv_write_ex(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+-                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, (dr_cube_mask(dr) >> _u) & 1u);
++                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, (dr_cube_mask(dr) >> _u) & 1u, _vol != 0);
+         }
+         if (perf_on()) s_perf_srv += perf_now() - _sv0;
+         double _ps0 = perf_on() ? perf_now() : 0.0;
+@@ -7801,6 +7846,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                     dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
+                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
+                     dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
++                    dr->tex[_u].depth = s_d3d.cur_texs[_u].depth;
+                     dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips;
+                     dr->tex[_u].pitch = s_d3d.cur_texs[_u].pitch;
+                     dr->tex[_u].addr = s_d3d.cur_texs[_u].addr;
+@@ -7935,6 +7981,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                 dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
+                 dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
+                 dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
++                dr->tex[_u].depth = s_d3d.cur_texs[_u].depth;
+                 dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips;
+                 dr->tex[_u].pitch = s_d3d.cur_texs[_u].pitch;
+                 dr->tex[_u].addr = s_d3d.cur_texs[_u].addr;
+@@ -8113,6 +8160,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+             dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
+             dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
+             dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
++            dr->tex[_u].depth = s_d3d.cur_texs[_u].depth;
+             dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips;
+             dr->tex[_u].pitch = s_d3d.cur_texs[_u].pitch;
+             dr->tex[_u].addr = s_d3d.cur_texs[_u].addr;
+@@ -8288,6 +8336,9 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+         s_d3d.cur_texs[unit].fmt = format;   /* full byte: LN(0x20)/UN(0x40) kept */
+         s_d3d.cur_texs[unit].ctrl1 = tex->control1;
+         s_d3d.cur_texs[unit].cube  = (tex->format & 4) ? 1 : 0;
++        /* dimension [7:4] of the format, depth in CONTROL3 [31:20] */
++        s_d3d.cur_texs[unit].depth = !(tex->format & 4) && ((tex->format >> 4) & 0xFu) == 3 &&
++                                     (tex->control3 >> 20) > 1 ? tex->control3 >> 20 : 0;
+         s_d3d.cur_texs[unit].mips  = (tex->format >> 16) & 0xFFFFu;
+         s_d3d.cur_texs[unit].pitch = tex->control3 & 0xFFFFFu;
+         s_d3d.cur_texs[unit].addr   = tex->address;
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index f8a97a62..20c42ab8 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1385,54 +1385,6 @@ static u32 eng_texture_span(u32 fmt, u32 w, u32 h, u32 levels, u32 pitch, int cu
+     return lv[n - 1].offset + lv[n - 1].tl.face_bytes;
+ }
+ 
+-/* A 3D texture: each level is `depth` slices (halving with the level), one
+- * face_bytes each -- consecutive for a linear image, one Morton block for a
+- * swizzled one. */
+-static u32 eng_texture_span_3d(u32 fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch)
+-{
+-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+-    const u32 n = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
+-    if (!n) return 0;
+-    u32 total = 0, d = depth ? depth : 1u;
+-    for (u32 m = 0; m < n; m++) { total += lv[m].tl.face_bytes * d; if (d > 1) d >>= 1; }
+-    return total;
+-}
+-
+-/* Slice z of a swizzled 3D level, de-interleaved into row-major rows of
+- * w * bpp bytes, so the 2D decode can convert it as a linear image. */
+-static void eng_deswizzle_3d_slice(u8* dst, const u8* src, u32 w, u32 h, u32 d, u32 z, u32 bpp)
+-{
+-    u32 lw = 0, lh = 0, ld = 0;
+-    while ((1u << lw) < w) lw++;
+-    while ((1u << lh) < h) lh++;
+-    while ((1u << ld) < d) ld++;
+-    for (u32 y = 0; y < h; y++)
+-        for (u32 x = 0; x < w; x++)
+-            memcpy(dst + ((size_t)y * w + x) * bpp,
+-                   src + (size_t)rsx_swizzle_offset_3d(x, y, z, lw, lh, ld) * bpp, bpp);
+-}
+-
+-/* Slice z of a block-compressed 3D level in NVIDIA's VTC layout
+- * (https://registry.khronos.org/OpenGL/extensions/NV/NV_texture_compression_vtc.txt),
+- * into dst in plain S3TC order. Slices go in groups of four, and each 4x4x4
+- * block is four consecutive 4x4 blocks, one per layer; the d % 4 slices left
+- * over form a last group of 4x4x1, 4x4x2 or 4x4x3 blocks. So block i of slice
+- * z is at (4 * floor(z / 4) * blocks + i * n + z % 4) * block_bytes, n the
+- * layer count of z's group. For full groups that is the spec's blockIndex; for
+- * the last group the spec's formula stores the slices one after another, which
+- * contradicts its prose for d % 4 >= 2, and the prose is followed. `blocks` is
+- * the blocks in one slice. Only a volume whose width and height are powers of
+- * two is stored this way; any other is slice after slice. */
+-static void eng_unvtc_3d_slice(u8* dst, const u8* src, u32 blocks, u32 d, u32 z, u32 block_bytes)
+-{
+-    const u32 group = z & ~3u;
+-    const u32 n = group + 4 <= d ? 4 : d - group;
+-    const u8* base = src + (size_t)group * blocks * block_bytes;
+-    for (u32 i = 0; i < blocks; i++)
+-        memcpy(dst + (size_t)i * block_bytes,
+-               base + ((size_t)i * n + (z & 3)) * block_bytes, block_bytes);
+-}
+-
+ /* One hash per cached texture per presented frame. Word-at-a-time FNV over
+  * the whole span is deliberately cheap: this is a mutation detector, not a
+  * content id (rsx_live_draw.c:2002-2026). */
+@@ -1525,7 +1477,7 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+      * blocks interleaved) drew dark squares where the smoke was. */
+     if (!into && depth > 1 && !cube && g.be->texture_create_3d && g.be->texture_upload_3d &&
+         (lv[0].tl.compressed || lv[0].tl.bytes_per_texel)) {
+-        const u32 span = eng_texture_span_3d(fmt, w, h, depth, levels, pitch);
++        const u32 span = rsx_texture_span_3d(fmt, w, h, depth, levels, pitch);
+         const u8* src = eng_guest_linear(location, offset, span);
+         if (!src) return 0;
+         const u32 handle = g.be->texture_create_3d(g.be->user, eng_texfmt(lv[0].tl.fmt),
+@@ -1545,11 +1497,11 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             for (u32 z = 0; z < d; z++) {
+                 if (vtc) {
+                     /* Block rows go up as they are (rsx_texture_decode only copies them). */
+-                    eng_unvtc_3d_slice(g.tex_staging, level_src, tl->face_bytes / tl->block_bytes, d, z,
++                    rsx_unvtc_3d_slice(g.tex_staging, level_src, tl->face_bytes / tl->block_bytes, d, z,
+                                        tl->block_bytes);
+                 } else if (tl->swizzled) {
+                     u8* lin = g.tex_staging + tl->dst_row_bytes * tl->rows;
+-                    eng_deswizzle_3d_slice(lin, level_src, lv[m].w, lv[m].h, d, z, tl->bytes_per_texel);
++                    rsx_deswizzle_3d_slice(lin, level_src, lv[m].w, lv[m].h, d, z, tl->bytes_per_texel);
+                     rsx_tex_layout ltl = *tl; ltl.swizzled = 0;
+                     rsx_texture_decode(g.tex_staging, tl->dst_row_bytes, lin, lv[m].w, lv[m].h,
+                                        &ltl, rsx_texture_argb_is_rgba());
+@@ -1607,7 +1559,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+ {
+     if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
+     if (!depth) depth = 1;
+-    const u32 span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
++    const u32 span = depth > 1 ? rsx_texture_span_3d(fmt, w, h, depth, levels, pitch)
+                                : eng_texture_span(fmt, w, h, levels, pitch, cube);
+     if (!span) return 0;
+ 
+diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
+index e79dcd8a..78dd9053 100644
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -463,3 +463,68 @@ u8 rsx_texture_expand_mask(u32 format, u32 control1, u32 filter, u32 address)
+     if (mask && ((format & 0x9Fu) == 0x94u || (format & 0x9Fu) == 0x95u)) mask |= 0x10u;
+     return mask;
+ }
++
++/* A 3D texture: each level is `depth` slices (halving with the level), one
++ * face_bytes each -- consecutive for a linear image, one Morton block for a
++ * swizzled one. */
++u32 rsx_texture_span_3d(u32 fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch)
++{
++    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++    const u32 n = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
++    if (!n) return 0;
++    u32 total = 0, d = depth ? depth : 1u;
++    for (u32 m = 0; m < n; m++) { total += lv[m].tl.face_bytes * d; if (d > 1) d >>= 1; }
++    return total;
++}
++
++/* Slice z of a swizzled 3D level, de-interleaved into row-major rows of
++ * w * bpp bytes, so the 2D decode can convert it as a linear image. */
++void rsx_deswizzle_3d_slice(u8* dst, const u8* src, u32 w, u32 h, u32 d, u32 z, u32 bpp)
++{
++    u32 lw = 0, lh = 0, ld = 0;
++    while ((1u << lw) < w) lw++;
++    while ((1u << lh) < h) lh++;
++    while ((1u << ld) < d) ld++;
++    for (u32 y = 0; y < h; y++)
++        for (u32 x = 0; x < w; x++)
++            memcpy(dst + ((size_t)y * w + x) * bpp,
++                   src + (size_t)rsx_swizzle_offset_3d(x, y, z, lw, lh, ld) * bpp, bpp);
++}
++
++/* Slice z of a block-compressed 3D level in NVIDIA's VTC layout
++ * (https://registry.khronos.org/OpenGL/extensions/NV/NV_texture_compression_vtc.txt),
++ * into dst in plain S3TC order. Slices go in groups of four, and each 4x4x4
++ * block is four consecutive 4x4 blocks, one per layer; the d % 4 slices left
++ * over form a last group of 4x4x1, 4x4x2 or 4x4x3 blocks. So block i of slice
++ * z is at (4 * floor(z / 4) * blocks + i * n + z % 4) * block_bytes, n the
++ * layer count of z's group. For full groups that is the spec's blockIndex; for
++ * the last group the spec's formula stores the slices one after another, which
++ * contradicts its prose for d % 4 >= 2, and the prose is followed. `blocks` is
++ * the blocks in one slice. Only a volume whose width and height are powers of
++ * two is stored this way; any other is slice after slice. */
++void rsx_unvtc_3d_slice(u8* dst, const u8* src, u32 blocks, u32 d, u32 z, u32 block_bytes)
++{
++    const u32 group = z & ~3u;
++    const u32 n = group + 4 <= d ? 4 : d - group;
++    const u8* base = src + (size_t)group * blocks * block_bytes;
++    for (u32 i = 0; i < blocks; i++)
++        memcpy(dst + (size_t)i * block_bytes,
++               base + ((size_t)i * n + (z & 3)) * block_bytes, block_bytes);
++}
++
++void rsx_texture_decode_3d_slice(void* dst, u32 dst_pitch, const u8* level, u32 w, u32 h,
++                                 u32 d, u32 z, const rsx_tex_layout* tl, int argb_as_rgba,
++                                 u8* scratch)
++{
++    if (tl->compressed && !(w & (w - 1u)) && !(h & (h - 1u))) {
++        rsx_unvtc_3d_slice(scratch, level, tl->face_bytes / tl->block_bytes, d, z, tl->block_bytes);
++        rsx_texture_decode(dst, dst_pitch, scratch, w, h, tl, argb_as_rgba);
++    } else if (tl->swizzled) {
++        rsx_tex_layout linear = *tl;
++        linear.swizzled = 0;
++        rsx_deswizzle_3d_slice(scratch, level, w, h, d, z, tl->bytes_per_texel);
++        rsx_texture_decode(dst, dst_pitch, scratch, w, h, &linear, argb_as_rgba);
++    } else {
++        rsx_texture_decode(dst, dst_pitch, level + (size_t)z * tl->face_bytes, w, h, tl, argb_as_rgba);
++    }
++}
+diff --git a/libs/video/rsx_texture_layout.h b/libs/video/rsx_texture_layout.h
+index 1ac2845e..f70bc2b9 100644
+--- a/libs/video/rsx_texture_layout.h
++++ b/libs/video/rsx_texture_layout.h
+@@ -144,6 +144,18 @@ u32 rsx_swizzle_offset(u32 x, u32 y, u32 log2w, u32 log2h);
+  * three have bits, then whichever still do (RPCS3 convert_linear_swizzle_3d). */
+ u32 rsx_swizzle_offset_3d(u32 x, u32 y, u32 z, u32 log2w, u32 log2h, u32 log2d);
+ 
++/* 3D textures. The guest bytes of the whole mip chain; one slice of a swizzled
++ * level as linear rows; one slice of a block-compressed level (stored in
++ * NVIDIA's VTC order when width and height are powers of two) as plain blocks. */
++u32 rsx_texture_span_3d(u32 fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch);
++void rsx_deswizzle_3d_slice(u8* dst, const u8* src, u32 w, u32 h, u32 d, u32 z, u32 bpp);
++void rsx_unvtc_3d_slice(u8* dst, const u8* src, u32 blocks, u32 d, u32 z, u32 block_bytes);
++/* rsx_texture_decode for slice z of a 3D level of depth d starting at `level`,
++ * whichever of those ways it is stored. `scratch` holds tl->face_bytes. */
++void rsx_texture_decode_3d_slice(void* dst, u32 dst_pitch, const u8* level, u32 w, u32 h,
++                                 u32 d, u32 z, const rsx_tex_layout* tl, int argb_as_rgba,
++                                 u8* scratch);
++
+ /* ceil(log2(v)); 0 for v <= 1. */
+ u32 rsx_log2_ceil(u32 v);
+ 
+diff --git a/libs/video/tests/test_texture_layout.c b/libs/video/tests/test_texture_layout.c
+index 5b177b83..500529a5 100644
+--- a/libs/video/tests/test_texture_layout.c
++++ b/libs/video/tests/test_texture_layout.c
+@@ -841,6 +841,35 @@ static void test_remap_rejects_null(void)
+     rsx_texture_component_remap(0xAAE4u, FMT_A8R8G8B8, NULL);   /* must not crash */
+ }
+ 
++/* Slices of a 3D level, however it is stored; the fill byte names the slice. */
++static void test_decode_3d_slice(void)
++{
++    u8 src[6 * 4 * 16], out[4 * 16], scratch[4 * 16 * 4];
++    rsx_tex_layout tl;
++    /* 8x8x6 DXT5, four blocks a slice: slices 0-3 interleave block by block,
++     * the two left over do so in a group of their own. */
++    rsx_texture_layout(0x88, 8, 8, &tl);
++    for (u32 z = 0; z < 6; z++)
++        for (u32 b = 0; b < 4; b++) {
++            const u32 n = z < 4 ? 4 : 2;
++            memset(src + ((z & ~3u) * 4 + b * n + (z & 3u)) * 16, (int)(z * 16 + b), 16);
++        }
++    for (u32 z = 0; z < 6; z++) {
++        rsx_texture_decode_3d_slice(out, tl.dst_row_bytes, src, 8, 8, 6, z, &tl, 0, scratch);
++        for (u32 b = 0; b < 4; b++) CHECK_EQ(out[b * 16], z * 16 + b);
++    }
++    CHECK_EQ(rsx_texture_span_3d(0x88, 8, 8, 6, 1, 0), 6 * 4 * 16);
++    CHECK_EQ(rsx_texture_span_3d(0x88, 8, 8, 6, 2, 0), 6 * 4 * 16 + 3 * 16);   /* depth halves too */
++
++    /* 2x2x2 swizzled B8: x, y, z bits interleave. */
++    static const u8 cube[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
++    rsx_texture_layout(0x81, 2, 2, &tl);
++    for (u32 z = 0; z < 2; z++) {
++        rsx_texture_decode_3d_slice(out, 2, cube, 2, 2, 2, z, &tl, 0, scratch);
++        for (u32 i = 0; i < 4; i++) CHECK_EQ(out[i], z * 4 + i);
++    }
++}
++
+ int main(void)
+ {
+     test_argb();
+@@ -875,6 +904,7 @@ int main(void)
+     test_remap_dxt_matches_argb();
+     test_remap_depth_lanes();
+     test_expand_mask();
++    test_decode_3d_slice();
+     test_remap_rejects_null();
+ 
+     if (g_fail) { printf("\nRSX texture layout: %d FAILED\n", g_fail); return 1; }
+-- 
+2.56.1.windows.1
+

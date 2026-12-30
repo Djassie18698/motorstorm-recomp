@@ -1,20 +1,25 @@
 # State, 30 December 2026
 
 The game boots, runs its menus and races. A driven race (throttle held by a script) shows the right picture at
-1280x720, 40 fps on the development PC, and the race clock keeps real time.
+1280x720, and the race clock keeps real time. Speed in a race on the development PC (Ryzen 7 9800X3D): 20 fps on the crowded
+start line, about 31 fps after it. The same stretch gave about 11 fps before the changes under "Speed and sound".
 
 Works: menus, save data, bike screen, loading screen, race with 15 vehicles, sunlight and shadows, dust, motion blur,
 auto exposure, HUD, crash camera. No Direct3D error in the last runs.
 
 Not done or not checked:
 - Films play, through Windows' own MPEG-2 decoder (libs/codec/vdec_mf.c).
-- Sound: the three MultiStream plugins run interpreted. Output has not been judged by ear.
+- Sound: in a race 0 to 4% of the sound blocks are still empty (it was about 50%), and a limiter keeps the 8-channel mix from clipping in stereo (patch 0022). Nobody has judged it by ear.
 - Races 1 and 2 (tickets 1 and 2) were driven to the finish by tools/autodrive.py; results, Retry, Continue, the save after a win and
-  the unlocked second ticket work. Tickets 3 to 21 are untried.
+  the unlocked second ticket work. Tickets 7, 10, 14, 18 and 21 were driven too, and with them all eight tracks: no device error, no
+  crash. Some of those runs reached the results. The other tickets are untried, and so is driving a big rig.
+- Smoke and dust are volume (3D) textures, drawn right since patch 0024.
+- Some storm and night races (tickets 18 and 21) are very dark. Whether the original looks like that is not known.
 - 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
   0x400400 and 0x40044C.
 - Dynamic resolution is switched off by reporting no GPU time (PS3RECOMP_GCM_REPORT_BUSY_SCALE=0, set in
   port/main.cpp). With it on, a shrunken picture is not scaled back up.
+- Tests never make sound: tools/boot.py sets PS3_MUTE=1. The mixer still runs, so the sound figures stay valid.
 - F11 / Alt+Enter full screen, F1 About (links recomp.fyi), data/settings.ini with the keys, the same settings in RecompLauncher.
 
 ## Build and run
@@ -27,6 +32,26 @@ Not done or not checked:
   `DRIVE="118:0x0200:80"` in front holds the throttle.
 - Debugging: RSX_CAP=frame:count:stride with RSX_CAP_DIR writes every render target and a list of the draws,
   FP_DUMP and VP_DUMP write the shaders, PERF=1 prints timing, RSX_SHADOW_LIT=1 switches shadows off.
+
+## Speed and sound
+
+- The game's mixer makes two blocks a round and has 10.7 ms for it. A round that takes longer leaves empty blocks: gaps.
+- Its three sound plugins are loaded while the game runs, have no translated code and go through the interpreter
+  (runtime/spu/spu_interp.c). That now keeps decoded instructions and runs its step inside the loop.
+- The SPU code is built with AVX2 (`SPU_AVX2`, on by default in port/CMakeLists.txt), with -ffp-contract=off so results do not
+  change. release/setup.py does the same on a PC that has AVX2, and builds without it elsewhere; there the sound is slower and
+  has not been measured. A finished install moved to a PC without AVX2 has to be built again: delete game/ready.txt.
+- The drawing thread was the limit for the picture. Constants of a draw now go to CPU-cached memory and are shared by draws that do
+  not change them, and what is the same for all vertices of a draw is worked out once.
+- Measuring: one race at a time, on an otherwise idle PC, from about 105 s after the start (the race) on.
+  `sh tools/race.sh NAME 130 --set PERF=1 --set AUDIO_RATE=1` prints frames per second and the share of empty blocks ("silent").
+  Loading screens count as silent. A sampling profiler on the sound thread makes gaps of its own: never read both from one run.
+- Checks: VTX_PLAN_CHECK=1 compares every vertex with the old way, SPU_DISPATCH_CACHE=shadow every function lookup.
+
+## Stretched shapes on crowded start lines (fixed in 0.4.0)
+
+The index buffer of a frame was full (2,097,152; Dust Devil needs up to 2.4 million). Draws then took a path that cannot carry
+strips across batches. VP_MAX_INDICES is now 1 << 23, and the log says "index buffer full" if it ever happens again.
 
 ## Race starts with a black picture, about one in eight (fixed in 0.2.0)
 

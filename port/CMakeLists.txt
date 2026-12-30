@@ -145,7 +145,8 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
     include("${PS3RECOMP_DIR}/cmake/PS3RecompSPU.cmake")
     ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${PORT_SPU_INPUTS})
     list(APPEND SPU_SOURCES ${SPU_GENERATED_SOURCES}
-         "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+         "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c"
+         "${PS3RECOMP_DIR}/runtime/spu/spu_interp.c")
 elseif(PORT_ENABLE_SPU)
     file(GLOB SPU_LIFTED CONFIGURE_DEPENDS "${SPU_DIR}/*/spu_recomp.c")
     if(SPU_LIFTED)
@@ -157,7 +158,8 @@ elseif(PORT_ENABLE_SPU)
         # loop that branches indirectly walks the thread stack off its guard
         # page a few thousand iterations in.
         list(APPEND SPU_SOURCES ${SPU_LIFTED}
-             "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+             "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c"
+         "${PS3RECOMP_DIR}/runtime/spu/spu_interp.c")
         # Generated beside the lift; each is present only once its generator
         # has been run, so each is included only if it is actually here.
         foreach(gen IN ITEMS spu_workloads.c jobmods_register.c taskset_policy_bytes.c)
@@ -190,12 +192,18 @@ add_executable(${PROJECT_NAME}
 #   -O2                 -- the target-wide -O1 exists for the huge PPU TUs; the
 #                          SPU sources are small and decode-hot, so they get
 #                          full optimization. The last -O on the line wins.
+#   -mavx2              -- the float helpers have a four-lane path for it. The
+#                          interpreter runs the sound plugins the game loads at
+#                          run time, so it is built here with the same flags
+#                          (the runtime library's copy is then not linked).
+#                          SPU_AVX2=OFF for a PC without it.
+option(SPU_AVX2 "Build the SPU code for AVX2" ON)
 if(SPU_SOURCES)
     set_source_files_properties(${SPU_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT)
     if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-ffp-contract=off$<$<BOOL:${SPU_AVX2}>:;-mavx2>")
     endif()
 endif()
 

@@ -17,10 +17,10 @@ SET UP
   After an update the game is built again by itself the first time you start it. Your disc copy and saves stay.
 
 WHAT WORKS AND WHAT DOES NOT
-  Works: menus, films, saving, the first two races (the second is on Coyote Rage) from start to finish, the results, and going on
-  to the next ticket after a win. The menu after a race hides itself after five seconds: the first press only brings it back.
-  Not tried yet: the tickets after the second one. Expect faults there. Speed is about 40
-  frames a second on the PC it was made on.
+  Works: menus, films, saving, the first two races from start to finish, the results, and going on to the next ticket after a win.
+  All eight tracks were raced on. The menu after a race hides itself after five seconds: the first press only brings it back.
+  Not tried yet: most of the later tickets. Expect faults there. Speed in a race is about 20 to 31 frames a second on the PC it was
+  made on (Ryzen 7 9800X3D). A processor with AVX2 (most since 2013) is best: without it the sound may have gaps.
 
 CONTROLS AND SETTINGS
   An Xbox controller works as it is. Keyboard: arrows steer, 2 gas, 1 brake, Z cross, X circle, A square, S triangle, Q and W L1

@@ -196,6 +196,11 @@ def jobs():
     return max(1, min((os.cpu_count() or 2) - 1, int(m.b / 1.2e9)))      # b: free memory
 
 
+def avx2():
+    # PF_AVX2_INSTRUCTIONS_AVAILABLE: the processor has it and Windows saves its registers. Older Windows 10 says no.
+    return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+
+
 def build():
     gen = OBJ / "generated"
     shutil.rmtree(OBJ, ignore_errors=True)
@@ -213,7 +218,10 @@ def build():
     todo = [(p, cxx + ["-ffp-contract=off"]) for p in (gen / "ppu").glob("*.cpp")]
     todo += [(p, cxx) for p in port.glob("*.cpp")]
     todo += [(sdk / f"runtime/ppu/{x}.cpp", cxx) for x in ("ppu_loader", "ppu_hle", "ppu_fs", "ppu_sysprx")]
-    todo += [(p, cc) for p in (gen / "spu").rglob("*.c")] + [(sdk / "runtime/spu/spu_dispatch_mt.c", cc)]
+    # The SPU code, with AVX2 where there is: the sound mixer has a deadline. The interpreter runs the sound plugins, so it is
+    # built here too; the linker then leaves the runtime library's copy out.
+    spu = cc + ["-ffp-contract=off"] + (["-mavx2"] if avx2() else [])
+    todo += [(p, spu) for p in [*(gen / "spu").rglob("*.c"), *(sdk / f"runtime/spu/{x}.c" for x in ("spu_dispatch_mt", "spu_interp"))]]
     todo.sort(key=lambda t: -t[0].stat().st_size)       # the big ones first
     clang, objs = TOOLS / "llvm/bin", []
 
