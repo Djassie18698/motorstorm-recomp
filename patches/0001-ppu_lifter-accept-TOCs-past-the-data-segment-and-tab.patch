@@ -1,0 +1,76 @@
+From acf1fc06c85c1c3cfc29c1e633d2a8941ceb224a Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:03:16 +0100
+Subject: [PATCH 01/13] ppu_lifter: accept TOCs past the data segment and
+ tables right behind the bctr
+
+A TOC value is its table's start + 0x8000, so it can lie past the segment.
+MotorStorm's second TOC (0xE08F7C, 12,073 descriptors) was dropped and 181 of
+its 325 switches lifted to unresolved indirect jumps.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/ppu_lifter.py | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 6a6d9d9a..c43b8e3c 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -4906,6 +4906,34 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+                     best, best_key = targets, _key
+         if best:
+             tables[all_insns[i].addr] = sorted(set(best))
++    # Fallback for a dispatcher whose table base could not be followed (reloaded
++    # from a slot written by code the scan does not model): gcc puts an offset
++    # table right behind its bctr. Accepted only when the shape is exact and the
++    # table ends precisely where its first case begins, which stray code or data
++    # does not satisfy (MotorStorm 0xC55DE4, 25 entries).
++    for i in range(4, n):
++        here = all_insns[i].addr
++        if all_insns[i].mnemonic != 'bctr' or here in tables:
++            continue
++        w = all_insns[max(0, i - 6):i]
++        if [x.mnemonic for x in w[-4:]] != ['lwzx', 'extsw', 'add', 'mtctr']:
++            continue
++        base, targets, k = here + 4, [], 0
++        while k < 4096:
++            if any(t == base + k * 4 for t in targets):
++                break                           # reached the first case: table over
++            v = read_u32(base + k * 4)
++            if v is None:
++                targets = []
++                break
++            t = (base + (v - (1 << 32) if v & 0x80000000 else v)) & 0xFFFFFFFF
++            if t & 3 or not (text_lo <= t < text_hi) or abs(t - here) > 0x40000:
++                targets = []
++                break
++            targets.append(t)
++            k += 1
++        if len(targets) >= 2 and k < 4096:
++            tables[here] = sorted(set(targets))
+     return tables
+ 
+ 
+@@ -5413,6 +5441,9 @@ def main() -> None:
+             # segments for OPD descriptor pairs {code-in-text, toc} and keeping
+             # frequent toc values. Dispatcher table loads are then tried
+             # against each candidate (see discover_jump_tables).
++            # A TOC value is its table's start + 0x8000, so a small table near the
++            # end of the data segment puts the value past the segment itself
++            # (MotorStorm: 0xE08F7C, used by 12,073 of its 25,409 descriptors).
+             toc_candidates = [toc]
+             from collections import Counter
+             toc_freq = Counter()
+@@ -5423,7 +5454,7 @@ def main() -> None:
+                     c = int.from_bytes(d[o:o+4], 'big')
+                     t = int.from_bytes(d[o+4:o+8], 'big')
+                     if text_lo <= c < text_hi and (c & 3) == 0 and \
+-                       v0 <= t < v1 and (t & 3) == 0:
++                       v0 <= t < v1 + 0x8000 and (t & 3) == 0:
+                         toc_freq[t] += 1
+             for t, n in toc_freq.most_common(8):
+                 if n >= 64 and t not in toc_candidates:
+-- 
+2.56.1.windows.1
+

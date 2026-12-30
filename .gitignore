@@ -2,12 +2,15 @@
 # key or code made from the game can get in by accident.
 /*
 !/.gitignore
+!/.gitattributes
 !/.recomp.json
 !/README.md
 !/PLAN.md
 !/STATE.md
 !/docs/
 !/tools/
+!/port/
+!/patches/
 __pycache__/
 *.iso
 *.pkg

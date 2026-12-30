@@ -1,0 +1,62 @@
+From 7d2086846b24835dab6f93211e0a1d67fd704a0c Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:01:31 +0100
+Subject: [PATCH 06/13] find_spu_functions: a start inside a symbol keeps its
+ own entry; PS3_WINDOW_QUIET
+
+A sized STT_FUNC swallowed the switch cases and resume points found inside
+it, so MotorStorm's Havok solver branched to unlifted code and the physics
+step waited forever. After robbe1912/motorstorm-mv-recomp (MIT).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 8 ++++++--
+ tools/find_spu_functions.py    | 9 +++++++--
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index ee6ba152..5fbc43dc 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -697,11 +697,15 @@ static HWND create_window(u32 width, u32 height, const char* title)
+ 
+     /* Keep the display awake (see rsx_null_backend.c). */
+     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
++    /* PS3_WINDOW_QUIET=1: for unattended test runs. The window opens past the
++     * edge of the desktop and never takes the focus; PrintWindow still sees it. */
++    const int quiet = getenv("PS3_WINDOW_QUIET") != NULL;
+     return CreateWindowExA(
+-        0, "ps3recomp_d3d12",
++        quiet ? WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW : 0, "ps3recomp_d3d12",
+         title ? title : "ps3recomp (D3D12)",
+         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+-        CW_USEDEFAULT, CW_USEDEFAULT,
++        quiet ? GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 50 : CW_USEDEFAULT,
++        quiet ? 0 : CW_USEDEFAULT,
+         wr.right - wr.left, wr.bottom - wr.top,
+         NULL, NULL, GetModuleHandle(NULL), NULL);
+ }
+diff --git a/tools/find_spu_functions.py b/tools/find_spu_functions.py
+index af16afd8..7911f6ee 100644
+--- a/tools/find_spu_functions.py
++++ b/tools/find_spu_functions.py
+@@ -675,9 +675,14 @@ def detect_functions(buf, base_override=None, verbose=True, raw=False):
+ 
+     # ---- end discovery ----
+     funcs = []
+-    for start in sorted_starts:
++    for index, start in enumerate(sorted_starts):
+         if start in sized_by_start:
+-            end = sized_by_start[start]
++            # A symbol gives the original function's extent, not its only entry:
++            # a switch case or resume point inside it is a start of its own.
++            # Merged back into the symbol, MotorStorm's Havok solver lost every
++            # case of its nine jump tables. (After robbe1912/motorstorm-mv-recomp, MIT.)
++            next_start = sorted_starts[index + 1] if index + 1 < len(sorted_starts) else code_end
++            end = min(sized_by_start[start], next_start, code_end)
+         else:
+             end = find_end(start, insns_by_addr, sorted_starts, code_end)
+         if end > start:
+-- 
+2.56.1.windows.1
+

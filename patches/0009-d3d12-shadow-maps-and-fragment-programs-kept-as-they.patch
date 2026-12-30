@@ -1,0 +1,192 @@
+From 0b170e0dc9e9a018474c4bea0c6e108b7ba28c12 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:48:07 +0100
+Subject: [PATCH 09/13] d3d12: shadow maps, and fragment programs kept as they
+ were at the draw
+
+DEPTH24_D8 textures were refused at bind time, so the shadow unit kept
+whatever texture it had before. A program's code is copied when the draw is
+recorded: MotorStorm reuses program memory within a frame.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 83 ++++++++++++++++++++--------------
+ 1 file changed, 48 insertions(+), 35 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index b6c32c86..7860e93d 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -164,6 +164,7 @@ typedef struct {
+      * indices into vp_ib, relative to the vertex at vb_byte_offset. */
+     int   indexed;
+     u32   ib_first, index_count;
++    int   fp_prog;              /* s_fp_prog entry of the fragment program, -1 = none */
+     ID3D12PipelineState* pso;   /* built by the pre-pass, NULL = none */
+ } D3D12DrawRecord;
+ /* An indexed run (upload_vp_ix) may take the next batch; cleared with the records. */
+@@ -2371,14 +2372,41 @@ static u32 dr_fp_ea(u32 fp_addr)
+     return ea == 0xFFFFFFFFu ? 0 : ea;
+ }
+ 
+-static void dr_fp_variant(const D3D12DrawRecord* dr, FPVariant* v)
++/* Fragment programs by content. A title may reuse a program's memory within the
++ * frame (MotorStorm's per-frame ring), so a draw keeps the copy that was there
++ * when it was issued; pipelines are only built at the end of the frame. */
++typedef struct { u32 hash, size, units; u8* code; } FPProg;
++#define FP_PROGS 8192   /* power of two */
++static FPProg s_fp_prog[FP_PROGS];
++
++static int fp_prog(u32 fp_addr)
+ {
+     extern uint8_t* vm_base;
++    const u32 ea = dr_fp_ea(fp_addr);
++    if (!ea) return -1;
++    const u32 size = rsx_fp_program_size(vm_base + ea, 4096);
++    if (!size) return -1;
++    const u32 hash = rsx_fp_code_hash(vm_base + ea, size);
++    s_perf_pso_hashbytes += (int)size;
++    for (u32 n = 0, i = hash & (FP_PROGS - 1); n < FP_PROGS; n++, i = (i + 1) & (FP_PROGS - 1)) {
++        FPProg* p = &s_fp_prog[i];
++        if (p->code && p->hash == hash && p->size == size) return (int)i;
++        if (p->code) continue;
++        p->code = (u8*)malloc(size);
++        if (!p->code) return -1;
++        memcpy(p->code, vm_base + ea, size);
++        p->hash = hash; p->size = size;
++        p->units = rsx_fp_texture_units(p->code, size);
++        return (int)i;
++    }
++    return -1;
++}
++
++static void dr_fp_variant(const D3D12DrawRecord* dr, FPVariant* v)
++{
+     memset(v, 0, sizeof *v);
+-    const u32 ea = dr_fp_ea(dr->fp_addr);
+-    if (!ea) return;
+-    const u8* uc = vm_base + ea;
+-    const u32 units = rsx_fp_texture_units(uc, 4096);
++    if (dr->fp_prog < 0) return;
++    const u32 units = s_fp_prog[dr->fp_prog].units;
+     v->cube_mask = dr_cube_mask(dr) & units;
+     if ((dr->alpha_ctl >> 16) && !env_on("NO_ALPHATEST", &s_env_noalphatest))
+         v->alpha_func = 0x200u | ((dr->alpha_ctl >> 8) & 7u);
+@@ -2392,15 +2420,13 @@ static void dr_fp_variant(const D3D12DrawRecord* dr, FPVariant* v)
+     }
+ }
+ 
+-static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
++static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
+                                           const FPVariant* var, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs)
+ {
+     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
+     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+-    extern uint8_t* vm_base;
+-    extern u32 cellGcmResolveOffset(u32);
+-    if (!fp_addr || !vm_base) return NULL;
++    if (prog < 0) return NULL;
+     { static int _off=-1; if(_off<0)_off=getenv("FP_OFF")?1:0; if(_off) return NULL; }
+     /* Resolve the VS: the draw's cached per-VP blob, else the primary. */
+     ID3DBlob* vsb = NULL; u32 vs_hash = 0;
+@@ -2410,24 +2436,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     if (!vsb) { vsb = s_d3d.vp_vs_blob; vs_idx = -1; }
+     if (!vsb) return NULL;
+ 
+-    /* SET_SHADER_PROGRAM low bits = location+1 (same as textures): 1 = LOCAL
+-     * (VRAM), 2 = MAIN (gcm/cube emits 0x00B90001 for its VRAM-resident FP). */
+-    extern u32 cellGcmResolveLocated(int local, u32 offset);
+-    u32 off = cellGcmResolveLocated((fp_addr & 0x3u) == 1, fp_addr & ~0x3u);
+-    if (off == 0xFFFFFFFFu) return NULL;
+-
+-    /* Content hash: inline constants are patched in place per frame (wave's
+-     * stamp), so identity is the BYTES, not the address. */
+-    /* Hash the CODE, not the constants: with fp_k[] hoisted into the per-draw
+-     * constant buffer the compiled shader is invariant under constant changes,
+-     * so hashing them made the pipeline key move every draw. */
+-    u32 uhash;
+-    {
+-        u32 usz = rsx_fp_program_size(vm_base + off, 4096);
+-        if (usz == 0) usz = 64;
+-        s_perf_pso_hashbytes += (int)usz;
+-        uhash = rsx_fp_code_hash(vm_base + off, 4096);
+-    }
++    /* Identity is the code, not its address and not its inline constants. */
++    const u8* const ucode = s_fp_prog[prog].code;
++    const u32 usize = s_fp_prog[prog].size, uhash = s_fp_prog[prog].hash;
+ 
+     s_perf_pso_calls++;
+     /* Keyed on the code, not on where it lives. The compiled shader reads its
+@@ -2505,14 +2516,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+      * kept those of the first draw that used it for every later material. */
+     const u32 cube_mask = var->cube_mask;
+     u32 nconst = 0;
+-    int n = rsx_fp_decompile_buffered_shadow_color_expand_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
++    int n = rsx_fp_decompile_buffered_shadow_color_expand_ex(ucode, usize, fp_ctrl, cube_mask,
+                 var->shadow, var->gamma, var->expand, hlsl, sizeof(hlsl), &nconst);
+     if (n > 0 && nconst > VP_FP_MAX_CONSTS) n = -1;
+     if (n > 0 && (ctrl & FP_CTRL_SRGB) && rsx_fp_apply_srgb_output(hlsl, sizeof hlsl) < 0) n = -1;
+     if (n > 0 && var->alpha_func &&
+         rsx_fp_apply_alpha_test_buffered(hlsl, sizeof hlsl, var->alpha_func) < 0) n = -1;
+     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X, size %u, %u constants, cube %X, alpha %X, ctrl %X)\n",
+-        fp_addr, rsx_fp_program_size(vm_base + off, 4096), nconst, cube_mask, var->alpha_func, ctrl); return NULL; }
++        fp_addr, rsx_fp_program_size(ucode, usize), nconst, cube_mask, var->alpha_func, ctrl); return NULL; }
+     if (unnorm_mask) {
+         rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, 0);
+     }
+@@ -2532,7 +2543,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+         if (f) {
+             fputs(hlsl, f);
+             float k[VP_FP_MAX_CONSTS * 4];
+-            const int nk = rsx_fp_extract_consts(vm_base + off, 4096, k, VP_FP_MAX_CONSTS);
++            const int nk = rsx_fp_extract_consts(ucode, usize, k, VP_FP_MAX_CONSTS);
+             fprintf(f, "/* blend %08X cmask %X targets %d format %u; constants now:\n", blend, cmask, nrt, (u32)rtfmt);
+             for (int i = 0; i < nk; i++)
+                 fprintf(f, " [%d] %g %g %g %g\n", i, k[i*4], k[i*4+1], k[i*4+2], k[i*4+3]);
+@@ -3544,9 +3555,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+ /* Snapshot the VP constant bank + viewport epilogue for one draw into its
+  * vp_cb slot. Runs at record time so every draw keeps the constants that
+  * were live when the guest issued it. */
+-static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
++static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+ {
+     const rsx_state* st = s_d3d.current_rsx_state;
++    if (dr) dr->fp_prog = fp_prog(dr->fp_addr);
+     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
+     /* b1: the program's inline constants, then fp_alpha (alpha reference, window
+      * height when WPOS counts from the bottom, pixel centre bias). Read from the
+@@ -5300,7 +5312,7 @@ static void render_frame(void)
+         FPVariant var;
+         dr_fp_variant(dr, &var);
+         dr->pso = NULL;
+-        if (dr->fp_addr) dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
++        if (dr->fp_addr) dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->fp_prog, dr->blend_key,
+                                        dr_num_rts(dr),
+                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
+                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
+@@ -7932,9 +7944,9 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+           for (int k = 0; k < ns; k++) if (seen[k] == key) known = 1;
+           if (!known && ns < 256) { seen[ns++] = key;
+               fprintf(stderr, "[TEXFMT_ALL] unit=%u fmt=0x%02X %ux%u pitch=%u off=0x%08X "
+-                              "remap=0x%08X ctrl0=0x%08X filter=0x%08X%c",
++                              "remap=0x%08X ctrl0=0x%08X filter=0x%08X addr=0x%08X%c",
+                       unit, format, (tex->image_rect >> 16) & 0xFFFF, tex->image_rect & 0xFFFF,
+-                      tex->control3 & 0xFFFFF, offset, tex->control1, tex->control0, tex->filter, 10); }
++                      tex->control3 & 0xFFFFF, offset, tex->control1, tex->control0, tex->filter, tex->address, 10); }
+       } }
+     /* CUBEDBG=1: NV4097_SET_TEXTURE_FORMAT bit 2 is the cubemap flag, and the
+      * line above throws it away with the rest of the low byte. Nothing in this
+@@ -8006,7 +8018,8 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+           * decodes: X16 (God of War: Ascension's 256x256 font atlas -- without
+           * it every glyph drew as a solid quad), Y16_X16, X32_FLOAT and
+           * Y16_X16_FLOAT (its post-process intermediates). */
+-         base_fmt == 0x94 || base_fmt == 0x95 || base_fmt == 0x9C || base_fmt == 0x9F)) {
++         base_fmt == 0x94 || base_fmt == 0x95 || base_fmt == 0x9C || base_fmt == 0x9F ||
++         base_fmt == 0x90 /* DEPTH24_D8: a shadow map, sampled from its depth surface */)) {
+         /* TEX_RESOLVE_AUTO=1: resolve through the page tables (local-page map
+          * then IO table) instead of trusting the format's location bits. A
+          * texture the guest built in main memory but tagged local resolves to
+-- 
+2.56.1.windows.1
+

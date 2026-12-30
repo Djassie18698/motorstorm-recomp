@@ -1,0 +1,158 @@
+From 372e0e334b4a851495995564a8b257f12de69edb Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:17:55 +0100
+Subject: [PATCH 03/13] ppu_lifter: --setjmp/--longjmp, a guest longjmp unwinds
+ as a C++ exception
+
+Design and most of the code from motorstorm-mv-recomp (MIT, robbe1912).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/ppu_lifter.py | 92 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 91 insertions(+), 1 deletion(-)
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index c43b8e3c..2c8f1609 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -109,6 +109,11 @@ typedef struct ppu_context {
+     uint32_t vrsave;        /* VRSAVE (SPR 256): plain state      */
+ } ppu_context;
+ 
++#ifdef __cplusplus
++/* A guest longjmp in flight (ppu_lifter.py --setjmp/--longjmp). */
++struct ppu_nonlocal_jump { ppu_context* ctx; uint32_t pc; uint64_t sp; };
++#endif
++
+ /* Memory access helpers (provided by runtime) */
+ #ifdef __cplusplus
+ extern "C" {
+@@ -1073,6 +1078,11 @@ class PPULifter:
+             prefix += "_"
+         self.prefix = prefix
+         self.weak_emit = bool(weak_emit)
++        # Guest setjmp/longjmp entries (--setjmp/--longjmp); see _lower_nonlocal.
++        self.setjmp_addrs: set[int] = set()
++        self.longjmp_addrs: set[int] = set()
++        self.nonlocal_resumes = 0
++        self.nonlocal_throws = 0
+         # Cache for _range_insns: (instructions, len, ordered, addrs). Keyed by
+         # the instruction-list identity so the FULL list (mid-function / serial
+         # lift) is sorted+indexed once, not rescanned per call.
+@@ -4197,7 +4207,18 @@ class PPULifter:
+                       f"extern int {g};", "#endif"]
+         lines.append(f"void {weak}{func.name}(ppu_context* ctx) {{")
+         lines.append("    PPU_MM_SNAP")
+-        for bline in _fuse_cr(func.body_lines):
++        body, resume_points = self._lower_nonlocal(func, _fuse_cr(func.body_lines), func_by_addr)
++        if resume_points:
++            # Declarations go before the try and its resume labels: a jump past
++            # an initialization is illegal C++ and would lose the caller's state.
++            snapshots = [b for b in body if re.match(r"\s*(?:const )?uint64_t _cs_", b)]
++            body = [b for b in body if b not in snapshots]
++            lines += snapshots + ["    uint32_t _nonlocal_pc = 0;"]
++            lines += [f"    uint64_t _nonlocal_sp_{pc:08X} = 0;" for pc in resume_points]
++            lines += ["    for (;;) {", "    try {", "    switch (_nonlocal_pc) {"]
++            lines += [f"    case 0x{pc:08X}: goto loc_nonlocal_{pc:08X};" for pc in resume_points]
++            lines += ["    default: break;", "    }"]
++        for bline in body:
+             lines.append(f"    {bline}" if not bline.endswith(":") else bline)
+ 
+         # If a function doesn't end with blr/b/bctr (a return or unconditional
+@@ -4232,10 +4253,68 @@ class PPULifter:
+                       f"0x{func.fallthrough_to:08X}; emitting halt", flush=True)
+                 lines.append(f"        /* missing continuation 0x{func.fallthrough_to:08X}: halt */ return;")
+ 
++        if resume_points:
++            lines += ["    return;", "    } catch (const ppu_nonlocal_jump& jump) {",
++                      "    bool handled = false;", "    if (jump.ctx == ctx) switch (jump.pc) {"]
++            lines += [f"    case 0x{pc:08X}: handled = jump.sp == _nonlocal_sp_{pc:08X}; break;"
++                      for pc in resume_points]
++            lines += ["    default: break;", "    }", "    if (!handled) throw;",
++                      "    _nonlocal_pc = jump.pc;", "    g_trampoline_fn = 0;", "    }", "    }"]
+         lines.append("}")
+         lines.append("")
+         return lines
+ 
++    def _lower_nonlocal(self, func, body, func_by_addr):
++        """C++ lowering of the guest's setjmp/longjmp (--setjmp/--longjmp).
++
++        A lifted longjmp restores the guest registers but returns to its own
++        host caller, which then runs on with another frame's registers. Here it
++        throws instead, and every function that calls setjmp catches and
++        resumes after that call. The saved SP tells recursive invocations with
++        the same return address apart. Design and most of the code from
++        motorstorm-mv-recomp (MIT, robbe1912), which finds the two by symbol.
++        Returns (body, resume addresses)."""
++        if not self.setjmp_addrs:
++            return body, []
++        cache = getattr(self, "_nonlocal_alias_cache", None)
++        if cache is None or cache[0] is not func_by_addr:
++            aliases = set(self.setjmp_addrs)
++            tail_pattern = re.compile(r"\{ g_trampoline_fn = \(void\(\*\)\(void\*\)\)" +
++                                      re.escape(self.prefix) + r"func_([0-9A-F]+); return; \}")
++            changed = True
++            while changed:                      # cross-TOC stubs that only tail-call it
++                changed = False
++                for a, cand in func_by_addr.items():
++                    if a in aliases or not cand.body_lines or len(cand.body_lines) > 6:
++                        continue
++                    tail = tail_pattern.fullmatch(cand.body_lines[-1].strip())
++                    if tail and int(tail[1], 16) in aliases and all(
++                            b.strip() == "vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]);" or
++                            b.strip().startswith("ctx->gpr[2] = ctx->gpr[2] + ")
++                            for b in cand.body_lines[:-1]):
++                        aliases.add(a)
++                        changed = True
++            self._nonlocal_alias_cache = (func_by_addr, aliases)
++        else:
++            aliases = cache[1]
++        call_pattern = re.compile(r"ctx->lr = 0x([0-9A-F]+); " +
++                                  re.escape(self.prefix) + r"func_([0-9A-F]+)\(ctx\);")
++        out, resume_points = [], []
++        is_longjmp = func.start_addr in self.longjmp_addrs
++        for bline in body:
++            m = call_pattern.search(bline)
++            if m and int(m[2], 16) in aliases:
++                pc = int(m[1], 16)
++                resume_points.append(pc)
++                out += [f"    _nonlocal_sp_{pc:08X} = ctx->gpr[1];", bline, f"loc_nonlocal_{pc:08X}: ;"]
++                self.nonlocal_resumes += 1
++            elif is_longjmp and bline.strip() == "return;":
++                out.append("    throw ppu_nonlocal_jump{ctx, (uint32_t)ctx->lr, ctx->gpr[1]};")
++                self.nonlocal_throws += 1
++            else:
++                out.append(bline)
++        return out, resume_points
++
+     def _table_lines(self) -> list[str]:
+         """The exported function table (typedef + extern declaration live in
+         the header). Emitted once, into the final chunk file."""
+@@ -5107,6 +5186,14 @@ def main() -> None:
+                         help="Emit lifted function definitions as weak symbols "
+                              "so a port's idiomatic overrides (strong symbols "
+                              "of the same name) shadow them at link time")
++    parser.add_argument("--setjmp", action="append", default=[], metavar="ADDR",
++                        type=lambda x: int(x, 0),
++                        help="Entry of the guest's setjmp (repeatable). With --longjmp, "
++                             "a guest longjmp unwinds the host stack as a C++ exception. "
++                             "Needs C++ output, and exceptions that may cross extern "
++                             "\"C\" (/EHs, not /EHsc)")
++    parser.add_argument("--longjmp", action="append", default=[], metavar="ADDR",
++                        type=lambda x: int(x, 0), help="Entry of the guest's longjmp (repeatable)")
+     parser.add_argument("--hle-stubs", metavar="FILE", default=None,
+                         help="EBOOT.imports.json ([{library,nid,stub}]). Each "
+                              "import stub address is lifted as ps3_hle_call(nid) "
+@@ -5598,6 +5685,9 @@ def main() -> None:
+     print(f"Lifting {len(func_bounds)} functions...")
+ 
+     lifter = PPULifter(prefix=args.symbol_prefix, weak_emit=args.weak)
++    if bool(args.setjmp) != bool(args.longjmp):
++        parser.error("--setjmp and --longjmp go together")
++    lifter.setjmp_addrs, lifter.longjmp_addrs = set(args.setjmp), set(args.longjmp)
+     lifter.header_name = args.header_name
+     # A single-module executable keeps r2 (TOC) constant, so an `ld r2, N(r1)` TOC
+     # restore can be lowered to this literal instead of a stack read (the recomp has
+-- 
+2.56.1.windows.1
+

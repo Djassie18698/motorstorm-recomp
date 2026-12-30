@@ -1,0 +1,463 @@
+From 5a73c9206f58a45d47da813c28d469584053cda6 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:47:18 +0100
+Subject: [PATCH 05/13] d3d12: read targets back to guest memory, keep replaced
+ resources until the frame is done
+
+- RSX_LAND_TARGETS copies listed colour targets to guest memory once per frame (auto exposure).
+- Resources replaced while a frame is built are released when the GPU is idle, not on the spot.
+- A colour target's address follows its context DMA instead of a guess.
+- NaN and Inf in guest bytes load as 0 into half-float targets.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_commands.c      |   6 +-
+ libs/video/rsx_commands.h      |   6 +-
+ libs/video/rsx_d3d12_backend.c | 235 ++++++++++++++++++++++++++++-----
+ 3 files changed, 212 insertions(+), 35 deletions(-)
+
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 5c337584..72dca144 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -189,6 +189,9 @@ static int process_surface_method(rsx_state* state, u32 method, u32 data)
+         state->color_target = data;
+         state->surface_dirty = 1;
+         return 0;
++    case NV4097_SET_CONTEXT_DMA_COLOR_A:
++        state->surface_color_dma = data;
++        return 0;
+     case NV4097_SET_SURFACE_PITCH_A:
+         state->surface_color_pitch[0] = data;
+         return 0;
+@@ -578,7 +581,8 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+         return 0;
+       } }
+     if ((method >= 0x200 && method <= 0x23C) ||
+-        (method >= 0x280 && method <= 0x28C))
++        (method >= 0x280 && method <= 0x28C) ||
++        method == NV4097_SET_CONTEXT_DMA_COLOR_A)
+         return process_surface_method(state, method, data);
+ 
+     /* Texture methods: 0x1A00..0x1A00 + 16*0x20 - 1 */
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index 246ca166..df73cf91 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -45,8 +45,8 @@ extern "C" {
+  * 0xFEED0000 is RSX local memory and 0xFEED0001 is IO-mapped main memory.
+  * RSX offsets are two overlapping number spaces, so this is what tells a
+  * surface at offset X from a texture at offset X in the other one. Decoded
+- * by rsx_dispatch (rsx_dsp_surface.color_location); rsx_state has no field
+- * for it and rsx_process_method ignores it. */
++ * by rsx_dispatch (rsx_dsp_surface.color_location) and kept in rsx_state as
++ * surface_color_dma. */
+ #define NV4097_SET_CONTEXT_DMA_COLOR_A         0x00000194
+ /* ...and the same for colour target B, which sits BELOW A in the register
+  * file rather than after it (C and D are at 0x1B4 and 0x1B8). An MRT set
+@@ -260,6 +260,8 @@ typedef struct rsx_state {
+     u32 surface_format;
+     u32 surface_color_offset[RSX_MAX_RENDER_TARGETS];
+     u32 surface_color_pitch[RSX_MAX_RENDER_TARGETS];
++    u32 surface_color_dma;     /* SET_CONTEXT_DMA_COLOR_A: which memory the
++                                * offsets are in; 0 until the title sets it */
+     u32 surface_zeta_offset;
+     u32 surface_zeta_pitch;
+     u32 surface_clip_x, surface_clip_y;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 90238150..ee6ba152 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -138,6 +138,7 @@ typedef struct {
+     u32 rt_mrt[3];      /* colour targets B,C,D (MRT1/2/3), 0 = none. Deferred
+                          * shading G-buffers write 3-4 targets in one pass. */
+     u32 rt_w, rt_h;     /* surface clip dims at record time (offscreen RT size) */
++    u32 rt_dma;         /* context DMA of the colour target (local or main), 0 = not set */
+     u32 rt_fmt;         /* RSX surface colour format (SET_SURFACE_FORMAT [4:0]) */
+     u32 zeta_off;       /* depth surface (SET_SURFACE_ZETA_OFFSET) when the surface has one */
+     int no_color;       /* colour target NONE with a depth surface: a depth-only pass */
+@@ -170,6 +171,7 @@ typedef struct {
+     u32                   dxgi;        /* DXGI_FORMAT of the resource */
+     D3D12_RESOURCE_STATES st;          /* tracked resource state */
+     int                   used;        /* referenced this frame */
++    u32                   dma;         /* context DMA the offset was set with */
+ } OffRT;
+ #define MAX_OFF_RTS  128 /* titles with bloom pyramids and cubemap RTT passes allocate 20+ surfaces */
+ 
+@@ -1455,6 +1457,36 @@ static void wait_for_gpu(void)
+     }
+ }
+ 
++/* Resources replaced while a frame is being built. The open command list and
++ * the descriptors already written for its earlier draws may still name them, and
++ * waiting for the GPU does not help: that work has not been submitted yet.
++ * Releasing one on the spot was an MMU fault in the pixel shader and a lost
++ * device (MotorStorm, entering a race, where many textures change size at once).
++ * They are kept until render_frame() has drained the GPU for the next frame. */
++static IUnknown** s_retired;
++static u32 s_retired_n, s_retired_cap;
++
++static void retire(void* object)
++{
++    if (!object) return;
++    if (s_retired_n == s_retired_cap) {
++        u32 cap = s_retired_cap ? s_retired_cap * 2 : 64;
++        IUnknown** n = (IUnknown**)realloc(s_retired, cap * sizeof *n);
++        if (!n) return;                 /* a leak is better than a lost device */
++        s_retired = n; s_retired_cap = cap;
++    }
++    s_retired[s_retired_n++] = (IUnknown*)object;
++}
++
++/* Call only when the GPU is idle and no command list is open. */
++static void release_retired(void)
++{
++    while (s_retired_n) {
++        IUnknown* o = s_retired[--s_retired_n];
++        o->lpVtbl->Release(o);
++    }
++}
++
+ static void move_to_next_frame(void)
+ {
+     u64 current_fence = s_d3d.fence_values[s_d3d.frame_index];
+@@ -2767,7 +2799,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+ 
+     /* insert (evict oldest when full) */
+     if (s_d3d.vp_fp_n >= VP_FP_CACHE) {
+-        if (s_d3d.vp_fp[0].pso) s_d3d.vp_fp[0].pso->lpVtbl->Release(s_d3d.vp_fp[0].pso);
++        retire(s_d3d.vp_fp[0].pso);
+         memmove(&s_d3d.vp_fp[0], &s_d3d.vp_fp[1], sizeof(VPFPEntry) * (VP_FP_CACHE - 1));
+         s_d3d.vp_fp_n = VP_FP_CACHE - 1;
+     }
+@@ -3062,8 +3094,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * cube path copies 6 subresources and writes a 6x upload buffer -- which
+      * crashes. */
+     if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->pitch != pitch_arg)) {
+-        t->res->lpVtbl->Release(t->res); t->res = NULL;
+-        if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
++        retire(t->res); t->res = NULL;
++        retire(t->up);  t->up = NULL;
+     }
+     if (!t->res) {
+         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+@@ -3763,9 +3795,20 @@ static int off_rt_find(u32 off)
+     return -1;
+ }
+ 
++/* Guest address of a colour target. An offset can be valid in both memories, so
++ * the surface's context DMA decides; without one, fall back to the IO table. */
++static u32 surface_ea(u32 dma, u32 off)
++{
++    extern u32 cellGcmResolveOffset(u32);
++    extern u32 cellGcmResolveLocated(int local, u32 offset);
++    if (dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER) return cellGcmResolveLocated(1, off);
++    if (dma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER)  return cellGcmResolveLocated(0, off);
++    return cellGcmResolveOffset(off);
++}
++
+ /* Ensure an RT resource exists for this surface; (re)creates the RTV at
+  * rt_rtv_heap[i] and the SRV at srv_heap[RT_SRV_BASE+i]. */
+-static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
++static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+ {
+     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
+     if (!w) w = s_d3d.width;
+@@ -3782,15 +3825,10 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+     int slot = off_rt_find(off);
+     if (slot >= 0) {
+         OffRT* r = &s_d3d.off_rt[slot];
+-        if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; return slot; }
+-        /* The frame in flight still references this resource -- releasing it here
+-         * is "was deleted prior to closing the command list" (D3D12 message 921),
+-         * and every draw recorded against it silently lands nowhere while the
+-         * replacement reads back empty. Let the GPU finish first. Recreations are
+-         * rare (a surface changing size), so the stall costs nothing. */
+-        wait_for_gpu();
+-        r->res->lpVtbl->Release(r->res); r->res = NULL;   /* dims/format changed */
+-        if (r->up) { r->up->lpVtbl->Release(r->up); r->up = NULL; }
++        if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; r->dma = dma; return slot; }
++        /* Dims or format changed. The frame being built may still use it. */
++        retire(r->res); r->res = NULL;
++        retire(r->up);  r->up = NULL;
+     } else {
+         for (int i = 0; i < MAX_OFF_RTS; i++)
+             if (!s_d3d.off_rt[i].res) { slot = i; break; }
+@@ -3798,13 +3836,8 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+             for (int i = 0; i < MAX_OFF_RTS; i++)
+                 if (!s_d3d.off_rt[i].used) { slot = i; break; }
+             if (slot < 0) return -1;
+-            wait_for_gpu();   /* same hazard as above: the frame may still use it */
+-            s_d3d.off_rt[slot].res->lpVtbl->Release(s_d3d.off_rt[slot].res);
+-            s_d3d.off_rt[slot].res = NULL;
+-            if (s_d3d.off_rt[slot].up) {
+-                s_d3d.off_rt[slot].up->lpVtbl->Release(s_d3d.off_rt[slot].up);
+-                s_d3d.off_rt[slot].up = NULL;
+-            }
++            retire(s_d3d.off_rt[slot].res); s_d3d.off_rt[slot].res = NULL;
++            retire(s_d3d.off_rt[slot].up);  s_d3d.off_rt[slot].up = NULL;
+         }
+     }
+     OffRT* r = &s_d3d.off_rt[slot];
+@@ -3822,7 +3855,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+             D3D12_RESOURCE_STATE_COPY_DEST, &cv,
+             &IID_ID3D12Resource, (void**)&r->res)))
+         return -1;
+-    r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt;
++    r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt; r->dma = dma;
+     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
+     r->used = 1;
+     rdoc_name((ID3D12Object*)r->res, "rt 0x%08X %ux%u rsxfmt %02X", off, w, h, rsx_fmt);
+@@ -3834,12 +3867,11 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+      * big-endian and tightly packed. */
+     {
+         extern uint8_t* vm_base;
+-        extern u32 cellGcmResolveOffset(u32);
+         u32 bpp = (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8u :
+                   (want_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16u :
+                   (want_fmt == DXGI_FORMAT_R32_FLOAT) ? 4u : 4u;
+         u32 pitch = (w * bpp + 255) & ~255u;
+-        u32 src = cellGcmResolveOffset(off);
++        u32 src = surface_ea(dma, off);
+         if (vm_base && src != 0xFFFFFFFFu) {
+             D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+             D3D12_RESOURCE_DESC bd = {0};
+@@ -3866,9 +3898,16 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+                                 drow[x*4+3] = srow[x*4+0];
+                             }
+                         } else if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+-                            for (u32 x = 0; x < w * 4; x++) {   /* u16 halves, BE */
+-                                drow[x*2+0] = srow[x*2+1];
+-                                drow[x*2+1] = srow[x*2+0];
++                            /* u16 halves, BE. An all-ones exponent (NaN, Inf)
++                             * is another object's leftover bytes, not picture
++                             * data. Loaded as is it never goes away in a target
++                             * the title only blends into: NaN * 0 is NaN.
++                             * MotorStorm's exposure surface kept half of itself
++                             * NaN and blacked out half the screen. */
++                            for (u32 x = 0; x < w * 4; x++) {
++                                const int num = (srow[x*2] & 0x7C) != 0x7C;
++                                drow[x*2+0] = num ? srow[x*2+1] : 0;
++                                drow[x*2+1] = num ? srow[x*2+0] : 0;
+                             }
+                         } else {                                 /* u32 floats, BE */
+                             u32 nw = (w * bpp) / 4;
+@@ -3980,6 +4019,132 @@ static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to)
+     r->st = to;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * RSX_LAND_TARGETS=<hex offset>[,<hex offset>...]: colour targets the title
++ * reads back with the CPU. Each is copied off the GPU at the end of every frame
++ * that rendered to it and written to guest memory when the next frame starts,
++ * where render_frame() has just drained the GPU anyway -- so the guest sees a
++ * value one frame old and nothing waits for it.
++ *
++ * MotorStorm needs it for auto exposure: it renders the scene's brightness to a
++ * 64x64 half-float surface, and the PPU low-passes the centre pixel into the
++ * constant every lit fragment is multiplied by. Without the copy that pixel
++ * stays 0 and all 3D fades to black while the HUD looks right.
++ * -----------------------------------------------------------------------*/
++#define MAX_LAND 8
++static struct {
++    u32 off, w, h, bpp, dxgi, pitch, dma;
++    u64 cap;
++    ID3D12Resource* rb;
++    int queued;
++} s_land[MAX_LAND];
++static int s_land_n = -1;
++
++static void land_config(void)
++{
++    s_land_n = 0;
++    const char* e = getenv("RSX_LAND_TARGETS");
++    while (e && *e && s_land_n < MAX_LAND) {
++        char* end = NULL;
++        u32 off = (u32)strtoul(e, &end, 16);
++        if (end == e) break;
++        if (off) s_land[s_land_n++].off = off;
++        e = (*end == ',') ? end + 1 : end;
++        if (*end != ',') break;
++    }
++}
++
++/* Record the copies on the open command list. */
++static void land_queue(void)
++{
++    if (s_land_n < 0) land_config();
++    for (int i = 0; i < s_land_n; i++) {
++        int slot = off_rt_find(s_land[i].off);
++        if (slot < 0 || !s_d3d.off_rt[slot].used) continue;
++        OffRT* r = &s_d3d.off_rt[slot];
++        u32 bpp = (r->dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8u :
++                  (r->dxgi == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16u : 4u;
++        u32 pitch = (r->w * bpp + 255) & ~255u;
++        u64 need = (u64)pitch * r->h;
++        if (s_land[i].rb && s_land[i].cap < need) {
++            /* The last frame's copy has landed: its fence was waited for. */
++            s_land[i].rb->lpVtbl->Release(s_land[i].rb);
++            s_land[i].rb = NULL;
++        }
++        if (!s_land[i].rb) {
++            D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++            D3D12_RESOURCE_DESC rd = {0};
++            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++            rd.Width = need; rd.Height = 1; rd.DepthOrArraySize = 1;
++            rd.MipLevels = 1; rd.SampleDesc.Count = 1;
++            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++            if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
++                    s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++                    D3D12_RESOURCE_STATE_COPY_DEST, NULL,
++                    &IID_ID3D12Resource, (void**)&s_land[i].rb))) {
++                s_land[i].rb = NULL;
++                continue;
++            }
++            s_land[i].cap = need;
++        }
++        off_rt_transition(slot, D3D12_RESOURCE_STATE_COPY_SOURCE);
++        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
++        dst.pResource = s_land[i].rb;
++        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        dst.PlacedFootprint.Footprint.Format   = (DXGI_FORMAT)r->dxgi;
++        dst.PlacedFootprint.Footprint.Width    = r->w;
++        dst.PlacedFootprint.Footprint.Height   = r->h;
++        dst.PlacedFootprint.Footprint.Depth    = 1;
++        dst.PlacedFootprint.Footprint.RowPitch = pitch;
++        src.pResource = r->res;
++        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
++        off_rt_transition(slot, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++        s_land[i].w = r->w; s_land[i].h = r->h; s_land[i].bpp = bpp;
++        s_land[i].dxgi = r->dxgi; s_land[i].pitch = pitch;
++        s_land[i].dma = r->dma;
++        s_land[i].queued = 1;
++    }
++}
++
++/* Write the copies to guest memory, big-endian and tightly packed (the layout
++ * off_rt_get() reads them in). Call only after the GPU finished the frame. */
++static void land_store(void)
++{
++    extern uint8_t* vm_base;
++    for (int i = 0; i < s_land_n; i++) {
++        if (!s_land[i].queued) continue;
++        s_land[i].queued = 0;
++        u32 ea = surface_ea(s_land[i].dma, s_land[i].off);
++        if (!vm_base || ea == 0xFFFFFFFFu) continue;
++        void* mp = NULL;
++        D3D12_RANGE rr = {0, (SIZE_T)s_land[i].pitch * s_land[i].h};
++        if (FAILED(s_land[i].rb->lpVtbl->Map(s_land[i].rb, 0, &rr, &mp)) || !mp) continue;
++        const u32 rowb = s_land[i].w * s_land[i].bpp;
++        for (u32 y = 0; y < s_land[i].h; y++) {
++            const u8* sp = (const u8*)mp + (u64)y * s_land[i].pitch;
++            u8* dp = vm_base + ea + (u64)y * rowb;
++            if (s_land[i].dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++                for (u32 x = 0; x < rowb; x += 2) { dp[x] = sp[x+1]; dp[x+1] = sp[x]; }
++            } else if (s_land[i].dxgi == DXGI_FORMAT_R8G8B8A8_UNORM) {
++                for (u32 x = 0; x < rowb; x += 4) {      /* R,G,B,A -> A,R,G,B */
++                    dp[x] = sp[x+3]; dp[x+1] = sp[x]; dp[x+2] = sp[x+1]; dp[x+3] = sp[x+2];
++                }
++            } else {
++                for (u32 x = 0; x < rowb; x += 4) {
++                    dp[x] = sp[x+3]; dp[x+1] = sp[x+2]; dp[x+2] = sp[x+1]; dp[x+3] = sp[x];
++                }
++            }
++        }
++        { static int _n = 0; if (PS3_LOG_FIRST(_n, 3)) {
++            const u8* c = vm_base + ea + (u64)(s_land[i].h / 2) * rowb + (s_land[i].w / 2) * s_land[i].bpp;
++            fprintf(stderr, "[LAND] target 0x%X %ux%u -> 0x%08X centre %02X%02X %02X%02X\n",
++                    s_land[i].off, s_land[i].w, s_land[i].h, ea, c[0], c[1], c[2], c[3]); } }
++        D3D12_RANGE wr = {0, 0};
++        s_land[i].rb->lpVtbl->Unmap(s_land[i].rb, 0, &wr);
++    }
++}
++
+ static int off_ds_find(u32 off)
+ {
+     if (!off) return -1;
+@@ -4034,9 +4199,7 @@ static int off_ds_get(u32 off, u32 w, u32 h)
+         }
+     }
+     if (s_d3d.off_ds[i].res) {
+-        /* An earlier frame may still reference it (see off_rt_get). */
+-        wait_for_gpu();
+-        s_d3d.off_ds[i].res->lpVtbl->Release(s_d3d.off_ds[i].res);
++        retire(s_d3d.off_ds[i].res);
+         s_d3d.off_ds[i].res = NULL;
+     }
+     if (!s_d3d.ds_heap) {
+@@ -4601,6 +4764,8 @@ static void render_frame(void)
+      * polygons). These workloads are a few draws/frame, so full serialisation
+      * costs little. */
+     wait_for_gpu();
++    release_retired();
++    land_store();
+     rdoc_frame_begin(s_d3d.draw_count);
+ 
+     /* Compile the real vertex program once its microcode is captured, and keep
+@@ -4869,10 +5034,10 @@ static void render_frame(void)
+     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+         D3D12DrawRecord* dr = &s_d3d.draws[_d];
+         if (dr->is_vp && dr->rt_off)
+-            off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt);
++            off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_dma);
+         for (int _m = 0; _m < 3; _m++)
+             if (dr->is_vp && dr->rt_mrt[_m])
+-                off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);
++                off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_dma);
+         if (dr->is_vp && dr->zeta_off && (dr->rt_off || dr->no_color))
+             off_ds_get(dr->zeta_off, dr->rt_w, dr->rt_h);
+         for (int _u = 0; _u < 16; _u++) dr->tex_ds[_u] = -1;   /* set below for draws */
+@@ -4883,7 +5048,7 @@ static void render_frame(void)
+             const int ds = dr->tex[_u].set ? off_ds_find(dr->tex[_u].raw) : -1;
+             if (ds < 0) continue;
+             s_d3d.off_ds[ds].last_frame = s_d3d.frame_count;
+-            off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, 0x08u);
++            off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, 0x08u, dr->rt_dma);
+         }
+     }
+ 
+@@ -5863,6 +6028,8 @@ skip_dump_consider: ;
+         s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &barrier);
+     }
+ 
++    land_queue();
++
+     /* Close and execute */
+     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
+@@ -6187,6 +6354,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+             rec_zeta(dr);
+             dr->rt_w = rt_w; dr->rt_h = rt_h;
+             dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
++            dr->rt_dma = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_color_dma : 0;
+             memcpy(dr->cc, cc, sizeof(cc));
+             dr->clear_mask = flags;
+             dr->clear_z = depth;
+@@ -7366,6 +7534,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                                 dr->blend, dr->blend_key, 10); } }
+                 dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
+                 dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
++                dr->rt_dma = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_color_dma : 0;
+                 if (s_d3d.current_rsx_state) {
+                     dr->vp_x = s_d3d.current_rsx_state->viewport_x;
+                     dr->vp_y = s_d3d.current_rsx_state->viewport_y;
+@@ -7493,6 +7662,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+             dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
+             dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
+             dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
++            dr->rt_dma = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_color_dma : 0;
+             if (s_d3d.current_rsx_state) {
+                 dr->vp_x = s_d3d.current_rsx_state->viewport_x;
+                 dr->vp_y = s_d3d.current_rsx_state->viewport_y;
+@@ -7669,6 +7839,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+         dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
+         dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
+         dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
++        dr->rt_dma = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_color_dma : 0;
+         if (s_d3d.current_rsx_state) {
+             dr->vp_x = s_d3d.current_rsx_state->viewport_x;
+             dr->vp_y = s_d3d.current_rsx_state->viewport_y;
+-- 
+2.56.1.windows.1
+

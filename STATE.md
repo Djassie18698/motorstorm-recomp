@@ -1,13 +1,36 @@
 # State, 30 December 2026
 
-- Step 1 done: VS 2022 Build Tools (Clang 19.1.5, CMake 3.31, Ninja, Windows SDK) in
-  I:\Claude Projects\_SDKs\VSBuildTools2022. Start tools through tools\env.bat, e.g. `tools\env.bat cmake ...`.
-  ps3recomp 4e8f3ca8 (branch motorstorm) builds in 21 s. The toolkit's CI uses Clang 22; ours is 19.
-  Tests: 21 of 21 C tests, 118 of 119 Python tests. test_milestone needs the path to vcvars64.bat given by hand,
-  test_error_bases needs GCC (msys64), test_spu_event_producers does not compile with MinGW GCC.
-- Step 0 done: docs/SURVEY.md, verdict yes. Disc chosen: BCUS-98137 v01.00, in game/disc (never published).
-- Step 2 partly done: program hashes noted and equal to the PS5 port's. Archive cache_ps3.dat not checked yet.
-- Next: step 3, translate. Read the Windows port (MIT) first. The PS5 port's scripts are GPL-3.0: using them
-  would make this project GPL-3.0. The PS5 port uses ps3recomp e85647a3, newer than our 4e8f3ca8.
-- recomp.fyi: public repository made, .recomp.json at its root.
-- Earlier ports of this game exist, one of them on Windows. See PLAN.md.
+The game boots, runs its menus and races. A driven race (throttle held by a script) shows the right picture at
+1280x720, 40 fps on the development PC, and the race clock keeps real time.
+
+Works: menus, save data, bike screen, loading screen, race with 15 vehicles, sunlight and shadows, dust, motion blur,
+auto exposure, HUD, crash camera. No Direct3D error in the last runs.
+
+Not done or not checked:
+- Films: the MPEG-2 films do not play (no decoder built in), so film backgrounds are black.
+- Sound: the three MultiStream plugins run interpreted. Output has not been judged by ear.
+- Only the first race was tried, never to the finish. Steering was not tried.
+- 30 fps logic: the retail time-step patches are not in yet: 0x13030 (0 to 1), 0x13034 (2 to 1),
+  0x400400 and 0x40044C.
+- Dynamic resolution is switched off by reporting no GPU time (PS3RECOMP_GCM_REPORT_BUSY_SCALE=0, set in
+  port/main.cpp). With it on, a shrunken picture is not scaled back up.
+- No launcher, controller settings or About page.
+
+## Build and run
+
+- Disc: BCUS-98137 v01.00, in game/disc. EBOOT.elf SHA-256
+  8e0abf4f611752f74f0f726f77f25e7bfef043c964451b96cffe5cf2089f3886.
+- Toolkit: ps3recomp e85647a3 plus patches/ (`git am patches/*.patch`).
+- `tools/lift.py` translates into generated/ (never published), `tools\build.bat 14` builds the port.
+- `sh tools/race.sh NAME 185 --shot 160` drives the menus into the first race and saves pictures in build/runs/NAME.
+  `DRIVE="118:0x0200:80"` in front holds the throttle.
+- Debugging: RSX_CAP=frame:count:stride with RSX_CAP_DIR writes every render target and a list of the draws,
+  FP_DUMP and VP_DUMP write the shaders, PERF=1 prints timing, RSX_SHADOW_LIT=1 switches shadows off.
+
+## What the picture needed
+
+- Fragment constants belong to the draw, not to the pipeline.
+- H and R registers are one storage: the motion vector is left in H0.xy and unpacked from R0.x.
+- Depth: 0xB0 textures compare; a pass with depth off must not take a depth surface (90 reflection faces a frame did).
+- The PPU reads the 64x64 exposure surface back (RSX_LAND_TARGETS=02A30480).
+- Tests: 42 of 42 toolkit CTests, 123 of 123 shader checks. The Python tests were not rerun after the last changes.

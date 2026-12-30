@@ -9,7 +9,7 @@
     "revision": "1.00",
     "serial": "BCUS-98137"
   },
-  "status": "exploring",
+  "status": "in-progress",
   "targets": [
     "Windows"
   ],
@@ -22,5 +22,5 @@
       "url": "https://recomp.fyi/game/motorstorm-ps3"
     }
   ],
-  "notes": "Early days: tools set up, game code not translated yet. No game files included; you need your own copy."
+  "notes": "Boots, menus work and races run. Films do not play yet and there is no release. No game files included; you need your own copy."
 }

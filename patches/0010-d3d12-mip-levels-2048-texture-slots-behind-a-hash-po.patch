@@ -1,0 +1,411 @@
+From 484837a0ca36d891560da0d31c1a9ce695378d5d Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:55:55 +0100
+Subject: [PATCH 10/13] d3d12: mip levels, 2048 texture slots behind a hash,
+ polygon offset, long programs
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_commands.c      |   3 +
+ libs/video/rsx_commands.h      |   4 +
+ libs/video/rsx_d3d12_backend.c | 140 +++++++++++++++++++++------------
+ 3 files changed, 95 insertions(+), 52 deletions(-)
+
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 862f3ec7..03b51846 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -947,6 +947,9 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+         return 0;
+     }
+ 
++    if (method == NV4097_SET_POLY_OFFSET_FILL_ENABLE) { state->poly_offset_fill = data & 1u; return 0; }
++    if (method == NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR) { state->poly_offset_factor = data; return 0; }
++    if (method == NV4097_SET_POLYGON_OFFSET_BIAS) { state->poly_offset_units = data; return 0; }
+     if (method == NV4097_SET_SHADER_WINDOW) { state->shader_window = data; return 0; }
+     if (method == NV4097_SET_SHADER_PACKER) { state->shader_packer = data; return 0; }
+ 
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index c50f88e8..4f7c2082 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -213,6 +213,9 @@ extern "C" {
+ /* Culling */
+ #define NV4097_SET_CULL_FACE_ENABLE             0x0000183C
+ #define NV4097_SET_CULL_FACE                    0x00001830
++#define NV4097_SET_POLY_OFFSET_FILL_ENABLE      0x00000A68
++#define NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR  0x00000A78
++#define NV4097_SET_POLYGON_OFFSET_BIAS          0x00000A7C
+ #define NV4097_SET_FRONT_FACE                   0x00001834
+ 
+ /* Primitive types */
+@@ -307,6 +310,7 @@ typedef struct rsx_state {
+ 
+     /* Culling */
+     int cull_face_enable;
++    u32 poly_offset_fill, poly_offset_factor, poly_offset_units;   /* the last two are float bits */
+     u32 cull_face;
+     u32 front_face;
+ 
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 7860e93d..98e935e8 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -78,10 +78,10 @@
+  * with the LAST pass's constants. */
+ #define VP_CB_STRIDE      8448
+ /* b1 per-draw FP slot, the layout the buffered decompiler declares: the
+- * program's inline constants (one instruction and one constant are 32 bytes of a
+- * 4096-byte window, so 128 at most), then fp_alpha. 256-byte CBV alignment. */
+-#define VP_FP_MAX_CONSTS  128
+-#define VP_FPCB_STRIDE    2304
++ * program's inline constants, then fp_alpha. 256-byte CBV alignment. */
++#define VP_FP_MAX_CONSTS  255
++#define VP_FPCB_STRIDE    4096
++#define VP_FP_MAX_BYTES   16384     /* longest program read; MotorStorm has some over 4 KB */
+ #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
+ 
+ typedef struct {
+@@ -100,6 +100,7 @@ typedef struct {
+                          * faces on most solid geometry; rendering everything
+                          * double-sided lets a shell's interior faces show
+                          * through and shade unlit (black). */
++    u64 bias_key;       /* polygon offset (rsx_bias_key), PSO key */
+     u64 zs_key;         /* packed guest depth/stencil state (rsx_zs_key), PSO key */
+     u32 stencil_ref;    /* guest stencil reference at draw time (dynamic state) */
+     u32 cmask;          /* D3D write mask from SET_COLOR_MASK at draw time
+@@ -231,9 +232,14 @@ typedef struct {
+     int used;           /* referenced this frame */
+     u32 last_frame;     /* frame_count when last referenced: the slot least
+                          * recently used is the one given to a new texture */
++    u32 mips;           /* levels in SET_TEXTURE_FORMAT, 1 or more */
++    u32 src_bytes;      /* guest bytes the checksum covers (all levels of a face) */
++    int next;           /* hash chain (s_tex_head) by key, index + 1, 0 = end */
+ } VPTexSlot;
++static int s_tex_head[4096];   /* by TEX_HASH(key), slot index + 1 */
++#define TEX_HASH(off) (((off) * 2654435761u) >> 20)
+ /* Distinct textures uploadable per frame. */
+-#define VP_TEX_SLOTS 256
++#define VP_TEX_SLOTS 2048   /* a MotorStorm race frame binds 280 */
+ /* Guest texture uploads are staged in one persistently mapped upload buffer,
+  * a part per frame in flight, reset when that frame's command allocator is
+  * (the GPU has finished its copies by then). A committed upload buffer per
+@@ -288,7 +294,7 @@ typedef struct {
+     FPVariant var;          /* how the program reads its units (PSO key) */
+     u32 unnorm_mask;        /* unnormalized textures mask (PSO key) */
+     u32 unnorm_dim[16][3];  /* unnormalized dimensions for scaling */
+-    u64 zs;                 /* depth/stencil state, rsx_zs_key (PSO key) */
++    u64 zs, bias;           /* rsx_zs_key, rsx_bias_key (PSO key) */
+     ID3D12PipelineState* pso;
+ } VPFPEntry;
+ /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more
+@@ -2197,7 +2203,7 @@ static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
+     s->BorderColor[2] = (float)(border & 0xFFu) / 255.0f;
+     s->BorderColor[3] = (float)(border >> 24) / 255.0f;
+     s->MinLOD = 0.0f;
+-    s->MaxLOD = D3D12_FLOAT32_MAX;
++    s->MaxLOD = minf >= 3 && minf <= 6 ? D3D12_FLOAT32_MAX : 0.0f;   /* NEAREST, LINEAR: level 0 */
+ }
+ 
+ static void vp_sampler_write(u32 i, const D3D12_SAMPLER_DESC* s)
+@@ -2256,6 +2262,14 @@ static u32 rsx_stencil_op(u32 op)
+     }
+ }
+ 
++/* Polygon offset of filled polygons as a PSO key: factor and units, as the guest
++ * wrote them (after robbe1912's motorstorm-mv-recomp, MIT). */
++static u64 rsx_bias_key(const rsx_state* st)
++{
++    if (!st || !st->poly_offset_fill) return 0;
++    return ((u64)st->poly_offset_factor << 32) | st->poly_offset_units;
++}
++
+ /* Guest depth/stencil state, packed as a PSO key. Comparison functions are
+  * GL enums 0x200 NEVER .. 0x207 ALWAYS, so the low three bits are D3D12's
+  * D3D12_COMPARISON_FUNC - 1. Fields that cannot matter are left zero (no
+@@ -2384,7 +2398,7 @@ static int fp_prog(u32 fp_addr)
+     extern uint8_t* vm_base;
+     const u32 ea = dr_fp_ea(fp_addr);
+     if (!ea) return -1;
+-    const u32 size = rsx_fp_program_size(vm_base + ea, 4096);
++    const u32 size = rsx_fp_program_size(vm_base + ea, VP_FP_MAX_BYTES);
+     if (!size) return -1;
+     const u32 hash = rsx_fp_code_hash(vm_base + ea, size);
+     s_perf_pso_hashbytes += (int)size;
+@@ -2422,7 +2436,7 @@ static void dr_fp_variant(const D3D12DrawRecord* dr, FPVariant* v)
+ 
+ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
+-                                          const FPVariant* var, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs)
++                                          const FPVariant* var, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs, u64 bias)
+ {
+     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
+     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+@@ -2456,7 +2470,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+             s_d3d.vp_fp[i].rtfmt == (u32)rtfmt && s_d3d.vp_fp[i].ctrl == ctrl &&
+             s_d3d.vp_fp[i].ucode_hash == uhash && s_d3d.vp_fp[i].cmask == cmask &&
+             s_d3d.vp_fp[i].cull == cull &&
+-            s_d3d.vp_fp[i].zs == zs && !memcmp(&s_d3d.vp_fp[i].var, var, sizeof *var) &&
++            s_d3d.vp_fp[i].zs == zs && s_d3d.vp_fp[i].bias == bias && !memcmp(&s_d3d.vp_fp[i].var, var, sizeof *var) &&
+             s_d3d.vp_fp[i].unnorm_mask == unnorm_mask &&
+             (!unnorm_mask || memcmp(s_d3d.vp_fp[i].unnorm_dim, unnorm_dim, sizeof(s_d3d.vp_fp[i].unnorm_dim)) == 0))
+             return s_d3d.vp_fp[i].pso;
+@@ -2747,6 +2761,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+       static int _cfl = -1; if (_cfl < 0) _cfl = getenv("CULL_FLIP") ? 1 : 0;
+       pd.RasterizerState.FrontCounterClockwise =
+           (((cull & 4u) ? 1 : 0) ^ _cfl) ? TRUE : FALSE; }
++    if (bias) {
++        const u32 fb = (u32)(bias >> 32), ub = (u32)bias;
++        float units;
++        memcpy(&pd.RasterizerState.SlopeScaledDepthBias, &fb, 4);
++        memcpy(&units, &ub, 4);
++        if (units == units && units > -1e9f && units < 1e9f)
++            pd.RasterizerState.DepthBias = (INT)(units + (units < 0 ? -0.5f : 0.5f));
++    }
+     /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
+      * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
+      * light accumulation is additive ONE,ONE. */
+@@ -2848,6 +2870,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+     else
+         memset(s_d3d.vp_fp[s_d3d.vp_fp_n].unnorm_dim, 0, sizeof(s_d3d.vp_fp[s_d3d.vp_fp_n].unnorm_dim));
+     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
++    s_d3d.vp_fp[s_d3d.vp_fp_n].bias    = bias;
+     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
+     s_d3d.vp_fp_n++;
+     return pso;
+@@ -2980,11 +3003,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     /* (portable helper tex_csum() -- see above; a statement-expression macro
+      * here was a GCC/Clang extension MSVC rejects.) */
+     #define TEX_CSUM(base, nbytes) tex_csum((base), (nbytes))
++    /* Lower levels: packed after level 0 (compressed and swizzled images; a
++     * linear one is only ever sampled at level 0 here). */
++    if (!mips || !(tl.compressed || tl.swizzled)) mips = 1;
++    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++    const u32 nlev = rsx_texture_mip_chain(fmt, w, h, mips, pitch_arg, lv);
+     int slot = -1, freeslot = -1;
+-    for (int i = 0; i < VP_TEX_SLOTS; i++) {
++    for (int i = s_tex_head[TEX_HASH(key_off)] - 1; i >= 0; i = s_d3d.vp_tex[i].next - 1) {
+         VPTexSlot* c = &s_d3d.vp_tex[i];
+         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
+-            && c->cube == cube && c->pitch == pitch_arg) {
++            && c->cube == cube && c->pitch == pitch_arg && c->mips == mips) {
+             c->last_frame = s_d3d.frame_count;
+             if (c->used) return i;                /* already bound this frame */
+             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
+@@ -2994,17 +3022,18 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+             /* Held from an earlier frame: re-upload only if the guest bytes
+              * changed. Most of this scene's textures are static, and converting
+              * every one of them every frame was ~70% of the frame's CPU time. */
+-            u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
+-            u32 cs = TEX_CSUM(vm_base + c->off, nb);
++            u32 cs = TEX_CSUM(vm_base + c->off, c->src_bytes);
+             if (cs == c->csum) { c->used = 1; return i; }
+             slot = i; break;                      /* stale: fall through and redo */
+         }
++    }
++    for (int i = 0; slot < 0 && i < VP_TEX_SLOTS; i++) {
++        VPTexSlot* c = &s_d3d.vp_tex[i];
++        if (!c->res) { freeslot = i; break; }
+         /* A new texture takes an empty slot, else the one used least
+          * recently. Taking the first slot not used this frame evicted
+          * textures the next frame needed again. */
+-        if (!c->used && (freeslot < 0 ||
+-                         (s_d3d.vp_tex[freeslot].res &&
+-                          (!c->res || c->last_frame < s_d3d.vp_tex[freeslot].last_frame))))
++        if (!c->used && (freeslot < 0 || c->last_frame < s_d3d.vp_tex[freeslot].last_frame))
+             freeslot = i;
+     }
+     /* TEX_OFF_BIAS=1: sample the image one whole level-0 BELOW the bound offset.
+@@ -3109,7 +3138,11 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     if (slot < 0) return -1;
+     VPTexSlot* t = &s_d3d.vp_tex[slot];
+     t->last_frame = s_d3d.frame_count;
+-    t->pitch = pitch_arg;
++    if (t->res) {   /* leave the chain of the old key */
++        int* at = &s_tex_head[TEX_HASH(t->key)];
++        while (*at && *at != slot + 1) at = &s_d3d.vp_tex[*at - 1].next;
++        if (*at) *at = t->next;
++    }
+     /* The upload buffer's rows hold the DECODED image, so they are sized from
+      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
+      * format rsx_texture_decode unpacks. */
+@@ -3120,7 +3153,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * the same dimensions would otherwise be reused with 1 array slice while the
+      * cube path copies 6 subresources and writes a 6x upload buffer -- which
+      * crashes. */
+-    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->pitch != pitch_arg)) {
++    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->mips != mips)) {
+         retire(t->res); t->res = NULL;
+         retire(t->up);  t->up = NULL;
+     }
+@@ -3130,7 +3163,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+         td.Width = w; td.Height = h;
+         td.DepthOrArraySize = cube ? 6 : 1;   /* cube = 6 array slices */
+-        td.MipLevels = 1;
++        td.MipLevels = (UINT16)nlev;
+         td.Format = dxfmt; td.SampleDesc.Count = 1;
+         td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+         if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+@@ -3142,7 +3175,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     }
+     /* Stage the decoded image in the ring, or in the slot's own upload
+      * buffer when the ring is full or could not be made. */
+-    const u64 up_bytes = (u64)pitch * (dxt ? blkrows : h) * (cube ? 6 : 1);
++    u32 lv_at[RSX_MAX_TEXTURE_LEVELS], lv_pitch[RSX_MAX_TEXTURE_LEVELS], face_up = 0;
++    for (u32 l = 0; l < nlev; l++) {
++        lv_pitch[l] = (lv[l].tl.dst_row_bytes + 255u) & ~255u;
++        lv_at[l] = face_up;
++        face_up += (lv_pitch[l] * lv[l].tl.rows + 511u) & ~511u;   /* placement alignment */
++    }
++    const u64 up_bytes = (u64)face_up * (cube ? 6 : 1);
+     const u32 fi = s_d3d.frame_index;
+     if (!s_d3d.tex_ring) {
+         D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+@@ -3207,23 +3246,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     /* Cube textures store their 6 faces consecutively. Convert each into its own
+      * slice of the upload buffer; the conversion below is unchanged and simply
+      * runs once per face with off/mapped rebased. */
+-    const u32 _face_rows  = dxt ? blkrows : h;
+     /* The face stride is NOT one mip-0 image: RSX stores each cube face as its
+      * own complete mip pyramid, so face f starts a whole pyramid (128-byte
+      * aligned) in. Assuming mip-0-sized strides made face 1 land inside face 0's
+      * mip chain -- which is exactly what the dumps showed, every face after the
+      * first a progressively smaller copy of the first. */
+-    u32 _face_bytes = dxt ? (blkrow * blkrows) : (w * h * bpp);
+-    if (cube) {
+-        u32 total = 0;
+-        for (u32 lw = w, lh = h, l = 0; l < (mips ? mips : 1u); l++) {
+-            total += dxt ? (((lw + 3) / 4) * (bpp == 8 ? 16u : 8u) * ((lh + 3) / 4))
+-                         : (lw * lh * bpp);
+-            if (lw > 1) lw >>= 1;
+-            if (lh > 1) lh >>= 1;
+-        }
+-        _face_bytes = (total + 127u) & ~127u;
+-    }
++    const u32 _face_bytes = cube ? rsx_texture_cube_face_stride(fmt, w, h, mips, pitch_arg)
++                                 : lv[nlev - 1].offset + lv[nlev - 1].tl.face_bytes;
+     const u32 _nfaces     = cube ? 6u : 1u;
+     const u32 _off0 = off; u8* const _map0 = (u8*)mapped;
+     for (u32 _f = 0; _f < _nfaces; _f++) {
+@@ -3232,7 +3261,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+         for (u32 _i = 0; _i < _face_bytes; _i += 97) _s = _s*131 + _p[_i];
+         fprintf(stderr, "[CUBEFACE] f=%u off=0x%X bytes=%u bpp=%u swz=%d csum=%08X%c",
+                 _f, off, _face_bytes, bpp, swz, _s, 10); }
+-    mapped = _map0 + (u64)_f * pitch * _face_rows;
++    mapped = _map0 + (u64)_f * face_up;
++    for (u32 l = 1; l < nlev; l++)
++        rsx_texture_decode((u8*)mapped + lv_at[l], lv_pitch[l], vm_base + off + lv[l].offset,
++                           lv[l].w, lv[l].h, &lv[l].tl, rsx_texture_argb_is_rgba());
+     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
+      * semantics and lives in rsx_texture_layout.c, so a second backend gets
+      * it by calling this rather than porting the loops again. */
+@@ -3387,7 +3419,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+                 hd[26]=1; hd[28]=24;
+                 fwrite(hd, 1, 54, f);
+                 for (int y = (int)h - 1; y >= 0; y--) {
+-                    const u8* srow = _map0 + (u64)_face * pitch * _face_rows
++                    const u8* srow = _map0 + (u64)_face * face_up
+                                      + (u64)y * pitch;
+                     for (u32 x = 0; x < w; x++) {
+                         u8 px[3];
+@@ -3514,15 +3546,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     dst.pResource = t->res; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     src.pResource = up_res; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+     src.PlacedFootprint.Footprint.Format   = dxfmt;
+-    src.PlacedFootprint.Footprint.Width    = w;
+-    src.PlacedFootprint.Footprint.Height   = h;
+     src.PlacedFootprint.Footprint.Depth    = 1;
+-    src.PlacedFootprint.Footprint.RowPitch = pitch;
+-    for (u32 _f = 0; _f < _nfaces; _f++) {
+-        dst.SubresourceIndex        = _f;      /* cube face = array slice */
+-        src.PlacedFootprint.Offset  = up_base + (u64)_f * pitch * _face_rows;
+-        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+-    }
++    for (u32 _f = 0; _f < _nfaces; _f++)       /* cube face = array slice */
++        for (u32 l = 0; l < nlev; l++) {
++            dst.SubresourceIndex = _f * nlev + l;
++            src.PlacedFootprint.Offset = up_base + (u64)_f * face_up + lv_at[l];
++            src.PlacedFootprint.Footprint.Width    = dxt ? (lv[l].w + 3u) & ~3u : lv[l].w;
++            src.PlacedFootprint.Footprint.Height   = dxt ? (lv[l].h + 3u) & ~3u : lv[l].h;
++            src.PlacedFootprint.Footprint.RowPitch = lv_pitch[l];
++            s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
++        }
+     {
+         D3D12_RESOURCE_BARRIER b = {0};
+         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -3535,8 +3568,11 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+ 
+     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
+     t->cube = cube; t->used = 1;
+-    { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
+-      t->csum = TEX_CSUM(vm_base + off, nb); }
++    t->pitch = pitch_arg; t->mips = mips;
++    t->src_bytes = lv[nlev - 1].offset + lv[nlev - 1].tl.face_bytes;
++    t->csum = TEX_CSUM(vm_base + off, t->src_bytes);
++    t->next = s_tex_head[TEX_HASH(key_off)];
++    s_tex_head[TEX_HASH(key_off)] = slot + 1;
+     #undef TEX_CSUM
+     return slot;
+ }
+@@ -3568,7 +3604,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+         float* fk = (float*)((char*)s_d3d.vp_fpcb_mapped
+             + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_FPCB_STRIDE);
+         const u32 foff = dr_fp_ea(dr->fp_addr);
+-        int n = foff ? rsx_fp_extract_consts(vm_base + foff, 4096, fk, VP_FP_MAX_CONSTS) : 0;
++        int n = foff ? rsx_fp_extract_consts(vm_base + foff, VP_FP_MAX_BYTES, fk, VP_FP_MAX_CONSTS) : 0;
+         float* alpha = fk + (n ? n : 1) * 4;
+         alpha[0] = rsx_fp_alpha_ref(st->alpha_ref, st->surface_format & 0x1Fu);
+         alpha[1] = ((st->shader_window >> 12) & 0xFu) ? (float)(st->shader_window & 0xFFFu) : 0.0f;
+@@ -3965,10 +4001,10 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
+     sv.Format = fmt;
+     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+     sv.Shader4ComponentMapping = mapping;
+-    sv.Texture2D.MipLevels = 1;
++    sv.Texture2D.MipLevels = (UINT)-1;   /* all */
+     if (cube) {   /* must match the TextureCube declaration in the HLSL */
+         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+-        sv.TextureCube.MipLevels = 1;
++        sv.TextureCube.MipLevels = (UINT)-1;
+         sv.TextureCube.MostDetailedMip = 0;
+         sv.TextureCube.ResourceMinLODClamp = 0.0f;
+     }
+@@ -5317,7 +5353,7 @@ static void render_frame(void)
+                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
+                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                        dr->fp_ctrl, dr->cmask, dr->cull, &var,
+-                                       unnorm_mask, unnorm_dim, dr->zs_key);
++                                       unnorm_mask, unnorm_dim, dr->zs_key, dr->bias_key);
+         if (perf_on()) s_perf_pso += perf_now() - _ps0;
+     }
+ 
+@@ -7555,7 +7591,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                 dr->is_vp          = 1;
+                 dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0;
+                 dr->fp_ctrl = rec_fp_ctrl();
+-                dr->cull = rsx_cull_key(s_d3d.current_rsx_state); dr->zs_key = rsx_zs_key(s_d3d.current_rsx_state); dr->stencil_ref = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->stencil_ref : 0;
++                dr->cull = rsx_cull_key(s_d3d.current_rsx_state); dr->zs_key = rsx_zs_key(s_d3d.current_rsx_state); dr->bias_key = rsx_bias_key(s_d3d.current_rsx_state); dr->stencil_ref = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->stencil_ref : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+             dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+                 dr->cmask = 0xF;
+@@ -7689,7 +7725,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+             dr->is_vp          = 1;
+             dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0;
+             dr->fp_ctrl = rec_fp_ctrl();
+-            dr->cull = rsx_cull_key(s_d3d.current_rsx_state); dr->zs_key = rsx_zs_key(s_d3d.current_rsx_state); dr->stencil_ref = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->stencil_ref : 0;
++            dr->cull = rsx_cull_key(s_d3d.current_rsx_state); dr->zs_key = rsx_zs_key(s_d3d.current_rsx_state); dr->bias_key = rsx_bias_key(s_d3d.current_rsx_state); dr->stencil_ref = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->stencil_ref : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+             dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+             dr->cmask = 0xF;
+@@ -7868,7 +7904,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+         dr->is_vp          = 1;
+         dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0;
+         dr->fp_ctrl = rec_fp_ctrl();
+-        dr->cull = rsx_cull_key(s_d3d.current_rsx_state); dr->zs_key = rsx_zs_key(s_d3d.current_rsx_state); dr->stencil_ref = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->stencil_ref : 0;
++        dr->cull = rsx_cull_key(s_d3d.current_rsx_state); dr->zs_key = rsx_zs_key(s_d3d.current_rsx_state); dr->bias_key = rsx_bias_key(s_d3d.current_rsx_state); dr->stencil_ref = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->stencil_ref : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+         dr->cmask = 0xF;
+         if (s_d3d.current_rsx_state) {
+-- 
+2.56.1.windows.1
+

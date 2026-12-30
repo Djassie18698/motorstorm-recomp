@@ -1,0 +1,56 @@
+From 3a7e3af6b7f524c5267efa7c72531b873c9e04e2 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:34:51 +0100
+Subject: [PATCH 13/13] test_fp_decompiler: H/R register storage, builds on
+ Windows
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/tests/test_fp_decompiler.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/libs/video/tests/test_fp_decompiler.c b/libs/video/tests/test_fp_decompiler.c
+index 1bdec3f1..b18b4f15 100644
+--- a/libs/video/tests/test_fp_decompiler.c
++++ b/libs/video/tests/test_fp_decompiler.c
+@@ -17,6 +17,10 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef _WIN32
++#define setenv(n, v, o) _putenv_s(n, v)
++#define unsetenv(n) _putenv_s(n, "")
++#endif
+ 
+ static int g_pass = 0, g_fail = 0;
+ 
+@@ -141,6 +145,26 @@ int main(void)
+                                   "    return (_o == _o) ? _o : (float4)0;\n}\n");
+     }
+ 
++    /* H and R registers share storage: MOV h3.zw, COL0 then MOV r0, r1 reads what
++     * h3.zw left in r1.w; a program that keeps to one file gets no copies. */
++    {
++        u8 prog[32];
++        const u32 mask_zw = (1u<<11)|(1u<<12);
++        put_word(prog + 0, OPC(0x01) | mask_zw | OUTREG(3) | OUTHALF | INSRC(1));
++        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
++        put_word(prog + 8, T_CONST + 1u);            /* unused sources: type 3 */
++        put_word(prog + 12, T_CONST + 1u);
++        put_word(prog + 16, OPC(0x01) | OUTMASK_ALL | END);
++        put_word(prog + 20, T_TEMP | REG(1) | SWZ_IDENT | EXEC_ALWAYS);
++        put_word(prog + 24, T_CONST + 1u);
++        put_word(prog + 28, T_CONST + 1u);
++        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
++        check("alias_h_to_r", hlsl, "h[3].zw = _v.zw; }\n    r[1].w = _rsx_pair(h[3].zw);\n");
++        put_word(prog + 20, T_TEMP | REG(2) | SWZ_IDENT | EXEC_ALWAYS);   /* r2: not h3 */
++        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
++        check_absent("alias_unrelated", hlsl, "_rsx_pair");
++    }
++
+     /* Test 2: MUL r1.xy, r0, r0  (partial write mask). */
+     {
+         u8 prog[16];
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,95 @@
+From 8c0f3a10af5da0ded89348d05a6bb395a0c90a74 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:47:18 +0100
+Subject: [PATCH 04/13] sys_memory: syscalls 341 and 342 are container create
+ and destroy
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ runtime/syscalls/sys_memory.c | 65 +++--------------------------------
+ 1 file changed, 5 insertions(+), 60 deletions(-)
+
+diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
+index 3f4ffcd9..85ae9826 100644
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -507,64 +507,6 @@ int64_t sys_mmapper_allocate_shared_memory(ppu_context* ctx)
+     return CELL_OK;
+ }
+ 
+-/* ---------------------------------------------------------------------------
+- * sys_mmapper_allocate_memory (lv2 341)
+- *
+- * r3 = pointer to receive the allocated address (u32*)
+- * r4 = size
+- *
+- * The ABI here was read off the caller rather than a header. GT5P's PDI device
+- * worker calls this the moment it starts -- func_00941808 loads r3 with a
+- * pointer and r4 with 0x300000, issues the syscall, retries on any non-zero
+- * result, and on success immediately does `lwz r29, 0(r29)`, reading back
+- * through the pointer it passed in r3.
+- *
+- * Answering CELL_OK without writing anything is the worst of both worlds: the
+- * worker believes it has three megabytes, reads a null buffer back, and exits
+- * on the spot -- which leaves the packed-filesystem device with no worker at
+- * all and stalls asset loading. Answering an error is worse still, because the
+- * caller retries forever.
+- *
+- * The flat VM has no distinction between reserving and mapping, so this hands
+- * back committed guest memory directly and sys_mmapper_allocate_memory_from_
+- * container below accepts it as already mapped.
+- * -----------------------------------------------------------------------*/
+-int64_t sys_mmapper_allocate_memory(ppu_context* ctx)
+-{
+-    uint32_t addr_out = LV2_ARG_PTR(ctx, 0);
+-    uint32_t size     = LV2_ARG_U32(ctx, 1);
+-
+-    if (size == 0)
+-        return (int64_t)(int32_t)CELL_EINVAL;
+-
+-    bump_lock();
+-    uint32_t addr = mapper_address(size, VM_PAGE_SIZE);
+-    bump_unlock();
+-    if (!addr) return (int64_t)(int32_t)CELL_ENOMEM;
+-
+-    if (addr_out != 0)
+-        write_be32(addr_out, addr);
+-
+-    { static int n = 0; if (PS3_LOG_FIRST(n, 4))
+-        fprintf(stderr, "[sys_memory] mmapper_allocate_memory size=0x%X -> 0x%08X\n",
+-                size, addr); }
+-
+-    return CELL_OK;
+-}
+-
+-/* ---------------------------------------------------------------------------
+- * sys_mmapper_allocate_memory_from_container (lv2 342)
+- *
+- * The same allocation charged to a container. GT5P calls it straight after 341
+- * with the address 341 handed back, so with a flat VM there is nothing further
+- * to do -- the memory is already committed and addressable.
+- * -----------------------------------------------------------------------*/
+-int64_t sys_mmapper_allocate_memory_from_container(ppu_context* ctx)
+-{
+-    (void)ctx;
+-    return CELL_OK;
+-}
+-
+ /* ---------------------------------------------------------------------------
+  * sys_mmapper_map_shared_memory
+  *
+@@ -623,6 +565,9 @@ void sys_memory_init(lv2_syscall_table* tbl)
+     lv2_syscall_register(tbl, SYS_MMAPPER_FREE_ADDRESS,        sys_mmapper_free_address);
+     lv2_syscall_register(tbl, SYS_MMAPPER_ALLOCATE_SHARED_MEMORY, sys_mmapper_allocate_shared_memory);
+     lv2_syscall_register(tbl, SYS_MMAPPER_MAP_SHARED_MEMORY,  sys_mmapper_map_shared_memory);
+-    lv2_syscall_register(tbl, 341, sys_mmapper_allocate_memory);
+-    lv2_syscall_register(tbl, 342, sys_mmapper_allocate_memory_from_container);
++    /* 341 and 342 are a second pair of numbers for container create/destroy.
++     * MotorStorm shows both sides: 341(&id, 0xA00000), then syscall 350 and the
++     * save-data library with *id as the container, then 342(id) to clean up. */
++    lv2_syscall_register(tbl, 341, sys_memory_container_create);
++    lv2_syscall_register(tbl, 342, sys_memory_container_destroy);
+ }
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,208 @@
+From dc7591ae2beefbb2b3164a22b0c2f6408014d9e6 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:15:16 +0100
+Subject: [PATCH 11/13] fp: H and R registers are one storage; d3d12: blend
+ enable per target; capture fields
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_commands.c      |  1 +
+ libs/video/rsx_commands.h      |  2 ++
+ libs/video/rsx_d3d12_backend.c | 20 ++++++++---
+ libs/video/rsx_fp_decompiler.c | 65 +++++++++++++++++++++++++++++++++-
+ 4 files changed, 83 insertions(+), 5 deletions(-)
+
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 03b51846..caba5319 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -950,6 +950,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+     if (method == NV4097_SET_POLY_OFFSET_FILL_ENABLE) { state->poly_offset_fill = data & 1u; return 0; }
+     if (method == NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR) { state->poly_offset_factor = data; return 0; }
+     if (method == NV4097_SET_POLYGON_OFFSET_BIAS) { state->poly_offset_units = data; return 0; }
++    if (method == NV4097_SET_BLEND_ENABLE_MRT) { state->blend_mrt = data; return 0; }
+     if (method == NV4097_SET_SHADER_WINDOW) { state->shader_window = data; return 0; }
+     if (method == NV4097_SET_SHADER_PACKER) { state->shader_packer = data; return 0; }
+ 
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index 4f7c2082..d2c6353e 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -173,6 +173,7 @@ extern "C" {
+ 
+ /* Color mask */
+ #define NV4097_SET_COLOR_MASK                   0x00000324
++#define NV4097_SET_BLEND_ENABLE_MRT             0x0000036C
+ 
+ /* Alpha test */
+ #define NV4097_SET_ALPHA_TEST_ENABLE            0x00000304
+@@ -316,6 +317,7 @@ typedef struct rsx_state {
+ 
+     /* Color mask — bits: [0] B, [8] G, [16] R, [24] A */
+     u32 color_mask;
++    u32 blend_mrt;      /* SET_BLEND_ENABLE_MRT: bit i = blend on target i (1..3) */
+     int color_mask_dirty;
+ 
+     /* Alpha test */
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 98e935e8..e59db94e 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1761,10 +1761,11 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+                         r->cc[0], r->cc[1], r->cc[2], r->cc[3]);
+             else {
+                 fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X vp=%u,%u,%ux%u fp=0x%08X vs=%d "
+-                            "n=%u cmask=%X blend=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X\n",
++                            "n=%u cmask=%X blend=%d bk=0x%X zs=%llX z=0x%X cull=%u bias=%llX at=%X ctrl=%X pso=%d t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X\n",
+                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2],
+                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
+-                        r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend, r->blend_key,
++                        r->fp_addr, r->vs_idx, r->indexed ? r->index_count : r->vertex_count, r->cmask, r->blend, r->blend_key,
++                        (unsigned long long)r->zs_key, r->zeta_off, r->cull, (unsigned long long)r->bias_key, r->alpha_ctl, r->fp_ctrl, r->pso != NULL,
+                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw);
+                 for (int u = 0; u < 4; u++)
+                     if (r->tex[u].set)
+@@ -2017,7 +2018,15 @@ static int vp_get_vs(const rsx_state* st)
+     static char hlsl[262144];
+     int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
+     if (ni <= 0) return -1;
+-    if (getenv("VP_DUMP")) { static int _d=0; if (PS3_LOG_FIRST(_d, 4)) {
++    /* VP_DUMP=<dir>: every vertex program, numbered as the capture's vs=. */
++    { const char* dir = getenv("VP_DUMP");
++      if (dir) {
++          char path[512];
++          snprintf(path, sizeof path, "%s/vs_%d.hlsl", dir, s_d3d.vp_vs_n);
++          FILE* f = fopen(path, "w");
++          if (f) { fputs(hlsl, f); fclose(f); }
++      } }
++    if (getenv("VP_DUMP4")) { static int _d=0; if (PS3_LOG_FIRST(_d, 4)) {
+         FILE* f = fopen("vp2_dump.hlsl", _d==1 ? "w" : "a");
+         if (f) { fprintf(f, "/* per-draw VS hash pending, %d instrs */%s%s", ni, hlsl, "\n"); fclose(f); } } }
+     /* RSX_DBG_VP=<hex tex0 offset>: write the vertex program belonging to the draws
+@@ -2329,7 +2338,8 @@ static u32 rsx_blend_key(const rsx_state* st, int enable)
+          | ((u32)gl_blend_factor_d3d(st->blend_sfactor >> 16, 1) << 11)
+          | ((u32)gl_blend_factor_d3d(st->blend_dfactor >> 16, 1) << 16)
+          | ((u32)gl_blend_op_d3d(st->blend_equation)       << 21)
+-         | ((u32)gl_blend_op_d3d(st->blend_equation >> 16) << 24);
++         | ((u32)gl_blend_op_d3d(st->blend_equation >> 16) << 24)
++         | ((st->blend_mrt & 0xEu) << 27);   /* targets 1..3 blend only when switched on */
+ }
+ 
+ /* Bound colour target count for a draw record: 1 (target A) + the contiguous
+@@ -2788,7 +2798,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+         /* Zero-init leaves RenderTargetWriteMask 0 on secondary targets --
+          * every MRT-B write would be masked off. Mirror RT0's blend state. */
+         pd.BlendState.RenderTarget[_r] = pd.BlendState.RenderTarget[0];
++        if (_r && !((blend >> (27 + _r)) & 1u)) pd.BlendState.RenderTarget[_r].BlendEnable = FALSE;
+     }
++    pd.BlendState.IndependentBlendEnable = nrt > 1;
+     /* Guest colour write mask (RGBA nibble, already D3D-ordered). cmask is 0xF
+      * by default (unset colour_mask register decodes to all-on); a literal 0
+      * therefore means the guest EXPLICITLY masked every channel -- a depth-only
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index c2c760e8..3c164f88 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -513,6 +513,59 @@ u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
+     return units;
+ }
+ 
++/* R and H registers are one storage: H(2n).xy is Rn.x, H(2n).zw is Rn.y,
++ * H(2n+1).xy is Rn.z and H(2n+1).zw is Rn.w, two halves to a word. The register
++ * files are separate variables here, so a program that writes one side and reads
++ * the other (MotorStorm leaves its motion vector in H0.xy and unpacks R0.x) needs
++ * the write carried over. Which Rn have a write on one side and a read on the
++ * other, over the whole program; the shader compiler drops the copies nobody reads. */
++static u32 fp_alias_regs(const u8* ucode, u32 max_bytes)
++{
++    u32 rd[2] = { 0, 0 }, wr[2] = { 0, 0 };   /* [half], bit = Rn */
++    for (u32 off = 0; off + 16 <= max_bytes;) {
++        const u32 w0 = rsx_fp_read_word(ucode + off);
++        u32 src[3];
++        for (u32 i = 0; i < 3; i++) src[i] = rsx_fp_read_word(ucode + off + 4 + i * 4);
++        off += 16;
++        if (!(src[1] & FP_BRANCH)) {
++            for (u32 i = 0; i < 3; i++) {
++                if ((src[i] & FP_REG_TYPE_MASK) != 0) continue;   /* 0 = temporary */
++                const int half = (src[i] & FP_SRC_HALF) != 0;
++                const u32 n = ((src[i] & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) >> half;
++                if (n < 24) rd[half] |= 1u << n;
++            }
++            if (!(w0 & FP_OUT_NONE)) {
++                const int half = (w0 & FP_OUT_HALF) != 0;
++                const u32 n = ((w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT) >> half;
++                if (n < 24) wr[half] |= 1u << n;
++            }
++            if (fp_instruction_has_constant(src[0], src[1], src[2])) off += 16;
++        }
++        if (w0 & FP_END) break;
++    }
++    return (rd[0] & wr[1]) | (rd[1] & wr[0]);
++}
++
++/* Carry a write of `lanes` (bit 0 = x) of a register over to its other name. */
++static void fp_alias_write(Out* o, u32 idx, int half, u32 lanes)
++{
++    char line[200];
++    /* H to R takes both halves from the H side, which is always current: reading the
++     * other half back from r trips an internal error in D3DCompile (X8000). */
++    for (u32 c = 0; half && c < 2; c++) {
++        if (!(lanes & (3u << (c * 2u)))) continue;
++        snprintf(line, sizeof line, "    r[%u].%c = _rsx_pair(h[%u].%s);\n",
++                 idx >> 1, "xyzw"[(idx & 1u) * 2u + c], idx, c ? "zw" : "xy");
++        out_puts(o, line);
++    }
++    for (u32 c = 0; !half && c < 4; c++) {
++        if (!(lanes & (1u << c))) continue;
++        snprintf(line, sizeof line, "    h[%u].%s = _rsx_halves(r[%u].%c);\n",
++                 idx * 2u + (c >> 1), (c & 1u) ? "zw" : "xy", idx, "xyzw"[c]);
++        out_puts(o, line);
++    }
++}
++
+ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
+                               const rsx_fp_shadow_desc* d)
+ {
+@@ -527,7 +580,7 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
+         "float _rsx_shadow_cmp%u(float reference, float depth) { return (float)(%s); }\n"
+         "float4 _rsx_shadow%u(float3 coordinate) {\n"
+         "    float reference = saturate(coordinate.z);\n",
+-        unit, cmp[d->func], unit);
++        unit, getenv("RSX_SHADOW_LIT") ? "1.0" : cmp[d->func], unit);   /* RSX_SHADOW_LIT=1: no shadows, to tell a shadow fault from others */
+     out_puts(p, text);
+     if (d->linear || d->unnormalized) {
+         snprintf(text, sizeof text, "    uint width, height; %s.GetDimensions(width, height);\n"
+@@ -739,6 +792,8 @@ static int rsx_fp_decompile_internal(
+     /* Which colour export each register file received a write to, indexed
+      * [half][target]. The whole file is tracked, not just target 0, because
+      * the highest one written decides how many SV_TARGETs come out. */
++    const u32 alias_regs = fp_alias_regs(ucode, max_bytes);
++    int uses_alias = 0;
+     int wrote[2][FP_MAX_COLOR_TARGETS];
+     memset(wrote, 0, sizeof wrote);
+     int count = 0;
+@@ -1235,6 +1290,11 @@ static int rsx_fp_decompile_internal(
+                 out_puts(&o, "    }\n");
+             }
+ 
++            const u32 alias_n = dst_idx >> dst_half;
++            if (has_dest && !is_never && alias_n < 24 && (alias_regs >> alias_n) & 1u) {
++                fp_alias_write(&o, dst_idx, dst_half, (w0 >> FP_OUT_MASK_SHIFT) & 15u);
++                uses_alias = 1;
++            }
+             if (has_dest) {
+                 const int target = fp_export_target(dst_idx, dst_half);
+                 if (target >= 0) wrote[dst_half][target] = 1;
+@@ -1419,6 +1479,9 @@ static int rsx_fp_decompile_internal(
+      * decompiler skipped, leaving the destination with whatever it held.
+      * Only for a program that uses one, so every other program's text is
+      * unchanged. */
++    if (uses_alias) out_puts(&p,
++        "float  _rsx_pair(float2 h) { return asfloat(f32tof16(h.x) | (f32tof16(h.y) << 16)); }\n"
++        "float2 _rsx_halves(float r) { uint u = asuint(r); return float2(f16tof32(u & 0xFFFFu), f16tof32(u >> 16)); }\n");
+     if (uses_pack) out_puts(&p,
+         "uint   _rsx_pk4ub(float4 v) { uint4 b = (uint4)round(saturate(v) * 255.0); return b.x | (b.y << 8) | (b.z << 16) | (b.w << 24); }\n"
+         "float4 _rsx_up4ub(float v) { uint u = asuint(v); return float4(u & 255u, (u >> 8) & 255u, (u >> 16) & 255u, (u >> 24) & 255u) / 255.0; }\n"
+-- 
+2.56.1.windows.1
+

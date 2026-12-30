@@ -1,0 +1,114 @@
+From 7b7c4677ee7d810c6873c9ce2f803375d8e1f1ff Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:23:46 +0100
+Subject: [PATCH 12/13] d3d12: depth buffers only for passes that use depth,
+ larger pools; pad: held presses in PAD_SCRIPT
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/input/cellPad.c           | 11 +++++++----
+ libs/video/rsx_d3d12_backend.c | 21 +++++++++++++--------
+ 2 files changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index ab241cfa..a95dcb0f 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -1012,9 +1012,10 @@ skip_inject: ;
+      * field before CROSS means anything. Masks are CELL_PAD_CTRL_* packed as
+      * (DIGITAL2 << 8) | DIGITAL1: START 0x0008, UP 0x0010, DOWN 0x0040,
+      * LEFT 0x0080, RIGHT 0x0020, CROSS 0x4000, CIRCLE 0x2000, TRIANGLE 0x1000.
+-     * Legit input simulation on the same footing as PAD_AUTOPRESS/PAD_STICK. */
++     * A third field holds the button that many seconds: "124:0x0200:60" is R2
++     * for a minute. Legit input simulation on the same footing as PAD_AUTOPRESS/PAD_STICK. */
+     { static int s_sc = -1;
+-      static struct { double t; unsigned mask; } ev[256]; static int n_ev = 0;
++      static struct { double t, hold; unsigned mask; } ev[256]; static int n_ev = 0;
+       static unsigned long long t0 = 0;   /* not ULONGLONG: this builds on POSIX too */
+       if (s_sc < 0) {
+           s_sc = 0;
+@@ -1026,6 +1027,8 @@ skip_inject: ;
+                   double t = strtod(p, (char**)&p);
+                   if (*p == ':') p++;
+                   unsigned m = (unsigned)strtoul(p, (char**)&p, 0);
++                  ev[n_ev].hold = 0;
++                  if (*p == ':') { p++; ev[n_ev].hold = strtod(p, (char**)&p); }
+                   ev[n_ev].t = t; ev[n_ev].mask = m; n_ev++;
+                   while (*p == ',' || *p == ' ') p++;
+               }
+@@ -1044,8 +1047,8 @@ skip_inject: ;
+           static int fired[256], held[256];
+           for (int i = 0; i < n_ev; i++) {
+               if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = 40; }
+-              if (held[i] > 0) {
+-                  held[i]--;
++              if (held[i] > 0 || (fired[i] && now < ev[i].t + ev[i].hold)) {
++                  if (held[i] > 0) held[i]--;
+                   data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ev[i].mask & 0xFF);
+                   data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
+                   static int said[256];
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index e59db94e..373f299e 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -189,7 +189,7 @@ typedef struct {
+ /* ... and the depth of a D24S8 surface, for a unit that reads it as depth, | 2. */
+ #define RT_KEY_XY16F 1u
+ #define RT_KEY_DEPTH 2u
+-#define MAX_OFF_RTS  128 /* titles with bloom pyramids and cubemap RTT passes allocate 20+ surfaces */
++#define MAX_OFF_RTS  256 /* bloom pyramids and cubemap faces: a MotorStorm race uses 121 */
+ 
+ /* Depth surface, one per guest zeta offset. The pass chain keeps several
+  * (God of War HD: the scene's 2x-AA depth at 0x17F0000 and the resolved depth
+@@ -205,12 +205,13 @@ typedef struct {
+     u32                   zcopy_gen;   /* same for the depth copy (ds_copy_depth) */
+     u64                   last_frame;  /* frame_count of the last pass that bound it */
+ } OffDS;
+-#define MAX_OFF_DS   6
+-#define RT_SRV_BASE  5   /* SRV heap slots 5..132 hold offscreen-RT SRVs */
+-#define DS_SRV_BASE  135 /* SRV heap slots 135..146 hold depth + stencil SRVs (2 per OffDS) */
++#define MAX_OFF_DS   16
++#define RT_SRV_BASE  5   /* SRV heap: the offscreen-RT SRVs, */
++#define DS_SRV_BASE  (RT_SRV_BASE + MAX_OFF_RTS)   /* then depth + stencil SRVs (2 per OffDS) */
+ /* Per-draw SRV windows: each VP draw gets 16 consecutive descriptors (t0-t15)
+  * so multi-unit fragment programs see all their textures. */
+-#define DRAW_SRV_BASE 256
++#define DRAW_SRV_BASE 512
++_Static_assert(DS_SRV_BASE + MAX_OFF_DS * 2 <= DRAW_SRV_BASE, "SRV heap ranges overlap");
+ #define DRAW_SRV_STRIDE 16
+ #define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * DRAW_SRV_STRIDE)
+ 
+@@ -5121,7 +5122,11 @@ static void render_frame(void)
+         for (int _m = 0; _m < 3; _m++)
+             if (dr->is_vp && dr->rt_mrt[_m])
+                 off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_dma);
+-        if (dr->is_vp && dr->zeta_off && (dr->rt_off || dr->no_color))
++        /* A pass that neither tests nor clears depth names a depth surface out of
++         * habit (MotorStorm: its colour address, for 90 reflection faces a frame);
++         * given one each they push the scene's own out of the pool. */
++        if (dr->is_vp && dr->zeta_off && (dr->rt_off || dr->no_color) &&
++            (dr->is_clear ? (dr->clear_mask & 3u) != 0 : dr->zs_key != 0))
+             off_ds_get(dr->zeta_off, dr->rt_w, dr->rt_h);
+         for (int _u = 0; _u < 16; _u++) dr->tex_ds[_u] = dr->tex_xy[_u] = -1;   /* set below for draws */
+     }
+@@ -5147,7 +5152,7 @@ static void render_frame(void)
+      * texture it had bound at submit time into a slot (plasma animates, so
+      * contents re-upload every frame) and pre-build its FP PSO.
+      * A texture whose offset matches an offscreen RT samples the RT directly
+-     * (tex_slot 1000+idx) -- no guest-memory upload. */
++     * -- no guest-memory upload. */
+     double _pre0 = perf_on() ? perf_now() : 0.0;
+     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
+     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+@@ -5658,7 +5663,7 @@ static void render_frame(void)
+                             s_d3d.off_ds[wantz].cleared = 1;
+                             s_d3d.off_ds[wantz].gen++;
+                         }
+-                    } else if (!force_rebind) {
++                    } else if (!force_rebind && (dr->is_clear || dr->zs_key)) {
+                         s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(s_d3d.cmd_list, dsv_handle,
+                             D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, NULL);
+                     }
+-- 
+2.56.1.windows.1
+
