@@ -1,0 +1,82 @@
+From b70bff827e4dc12ae67adc9c44e81470638b5f16 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:36:52 +0100
+Subject: [PATCH 17/19] cellPad: PAD_KEYS remaps the keyboard, PAD_LIVE takes
+ input from a program outside
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/input/cellPad.c | 40 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index a95dcb0f..7965cd63 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -318,7 +318,7 @@ static void pad_poll_keyboard(void)
+         return;
+     }
+ 
+-    static const struct { int vk; u16 btn; } map[] = {
++    static struct { int vk; u16 btn; } map[] = {
+         { PADKEY_UP,     CELL_PAD_CTRL_UP },      { PADKEY_DOWN,  CELL_PAD_CTRL_DOWN },
+         { PADKEY_LEFT,   CELL_PAD_CTRL_LEFT },    { PADKEY_RIGHT, CELL_PAD_CTRL_RIGHT },
+         { PADKEY_Z,      CELL_PAD_CTRL_CROSS },   { PADKEY_X,     CELL_PAD_CTRL_CIRCLE },
+@@ -327,10 +327,29 @@ static void pad_poll_keyboard(void)
+         { PADKEY_1,      CELL_PAD_CTRL_L2 },      { PADKEY_2,     CELL_PAD_CTRL_R2 },
+         { PADKEY_RETURN, CELL_PAD_CTRL_START },   { PADKEY_TAB,   CELL_PAD_CTRL_SELECT },
+     };
++#if PAD_BACKEND_XINPUT
++    /* PAD_KEYS="cross=0x20,cross=0x0D,r2=0x57": other keys, as Windows virtual key codes. The first one for a button
++     * replaces the key above, the second is an extra one; 0 is no key. */
++    static int keys_read, extra[sizeof map / sizeof map[0]];
++    if (!keys_read) {
++        static const char* const btn[] = { "up", "down", "left", "right", "cross", "circle", "square", "triangle",
++                                           "l1", "r1", "l2", "r2", "start", "select" };
++        char seen[sizeof btn / sizeof *btn] = { 0 }, name[16];
++        int vk, n;
++        keys_read = 1;
++        for (const char* e = getenv("PAD_KEYS"); e && sscanf(e, "%15[a-z0-9]=%i%n", name, &vk, &n) == 2; e += e[n] ? n + 1 : n)
++            for (size_t i = 0; i < sizeof btn / sizeof *btn; i++)
++                if (!strcmp(name, btn[i])) {
++                    if (seen[i]++) extra[i] = vk; else map[i].vk = vk;
++                }
++    }
++#else
++    static const int extra[sizeof map / sizeof map[0]];
++#endif
+ 
+     u16 btns = 0;
+     for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
+-        if (pad_key_down(map[i].vk)) btns |= map[i].btn;
++        if (pad_key_down(map[i].vk) || (extra[i] && pad_key_down(extra[i]))) btns |= map[i].btn;
+ 
+     hs->buttons   = btns;
+     hs->connected = 1;
+@@ -1098,6 +1117,23 @@ skip_inject: ;
+               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+       } }
+ 
++    /* PAD_LIVE=<path>: a program outside drives. The file holds "mask lx ly rx ry" (buttons as in PAD_SCRIPT, sticks
++     * 0-255) and is read on every poll, for as long as it stays there; the driver rewrites it in place. */
++    { static int s_live = -1; static char path[512]; static unsigned v[5] = { 0, 128, 128, 128, 128 };
++      if (s_live < 0) { const char* e = getenv("PAD_LIVE"); s_live = e && *e; if (s_live) snprintf(path, sizeof path, "%s", e); }
++      if (s_live && port_no == 0) {
++          FILE* f = fopen(path, "rb");
++          unsigned n[5];
++          if (f) {
++              if (fscanf(f, "%i %u %u %u %u .", (int*)&n[0], &n[1], &n[2], &n[3], &n[4]) == 5) memcpy(v, n, sizeof v);
++              fclose(f);
++              data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(v[0] & 0xFF);
++              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((v[0] >> 8) & 0xFF);
++              hs->analog_lx = (u8)v[1]; hs->analog_ly = (u8)v[2]; hs->analog_rx = (u8)v[3]; hs->analog_ry = (u8)v[4];
++              hs->connected = 1;
++          }
++      } }
++
+     /* Analog sticks */
+     /* PAD_STICK="lx,ly,rx,ry" (0-255, 128 = centred): hold the analog sticks at
+      * fixed positions. Rubber Ducky drives its camera from the sticks and never
+-- 
+2.56.1.windows.1
+

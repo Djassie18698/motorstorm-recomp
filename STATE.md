@@ -14,7 +14,7 @@ Not done or not checked:
   0x400400 and 0x40044C.
 - Dynamic resolution is switched off by reporting no GPU time (PS3RECOMP_GCM_REPORT_BUSY_SCALE=0, set in
   port/main.cpp). With it on, a shrunken picture is not scaled back up.
-- No launcher window, controller settings or About page.
+- F11 / Alt+Enter full screen, F1 About (links recomp.fyi), data/settings.ini with the keys, the same settings in RecompLauncher.
 
 ## Build and run
 

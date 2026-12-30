@@ -10,8 +10,15 @@
       "help": "Other versions of the game do not work yet. A folder on the same drive takes no extra space; an .iso or another drive takes about 15 GB.",
       "role": "game",
       "formats": [
-        { "type": "file", "extensions": ["iso"] },
-        { "type": "folder" }
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
       ]
     },
     {
@@ -20,30 +27,200 @@
       "help": "Make it with RPCS3: Utilities, Decrypt PS3 Binaries, and choose EBOOT.BIN from PS3_GAME\\USRDIR. It writes EBOOT.elf beside it.",
       "role": "other",
       "formats": [
-        { "type": "file", "extensions": ["elf"] }
+        {
+          "type": "file",
+          "extensions": [
+            "elf"
+          ]
+        }
       ]
     }
   ],
   "prepare": {
-    "program": ["MotorStorm.exe"],
-    "args": ["--prepare", "--game={input:game}", "--program={input:program}"],
+    "program": [
+      "MotorStorm.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}",
+      "--program={input:program}"
+    ],
     "label": "Building the game from your copy",
-    "done": ["{install}/game/ready.txt", "{install}/game/bin/MotorStorm-game.exe"],
+    "done": [
+      "{install}/game/ready.txt",
+      "{install}/game/bin/MotorStorm-game.exe"
+    ],
     "keeps_copy": true
   },
   "start": {
-    "program": ["MotorStorm.exe"],
+    "program": [
+      "MotorStorm.exe"
+    ],
     "opens": "game"
   },
-  "saves": ["{data}/saves"],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/settings.ini" }],
+      "new": {
+        "fullscreen": "0",
+        "key.up": "Up",
+        "key.down": "Down",
+        "key.left": "Left",
+        "key.right": "Right",
+        "key.cross": "Z",
+        "key.circle": "X",
+        "key.square": "A",
+        "key.triangle": "S",
+        "key.l1": "Q",
+        "key.r1": "W",
+        "key.l2": "1",
+        "key.r2": "2",
+        "key.start": "Return",
+        "key.select": "Tab"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Full Screen",
+      "help": "F11 or Alt+Enter also switches it while you play.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "fullscreen": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "fullscreen": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "fullscreen": "0"
+      }
+    },
+    {
+      "id": "keys",
+      "label": "Keyboard",
+      "help": "An Xbox controller works without settings.",
+      "group": "Controls",
+      "bindings": {
+        "separator": "|",
+        "max": 2,
+        "actions": [
+          {
+            "label": "Up",
+            "key": "key.up"
+          },
+          {
+            "label": "Down",
+            "key": "key.down"
+          },
+          {
+            "label": "Steer Left",
+            "key": "key.left"
+          },
+          {
+            "label": "Steer Right",
+            "key": "key.right"
+          },
+          {
+            "label": "Cross",
+            "key": "key.cross"
+          },
+          {
+            "label": "Circle",
+            "key": "key.circle"
+          },
+          {
+            "label": "Square",
+            "key": "key.square"
+          },
+          {
+            "label": "Triangle",
+            "key": "key.triangle"
+          },
+          {
+            "label": "L1",
+            "key": "key.l1"
+          },
+          {
+            "label": "R1",
+            "key": "key.r1"
+          },
+          {
+            "label": "L2 (Brake)",
+            "key": "key.l2"
+          },
+          {
+            "label": "R2 (Gas)",
+            "key": "key.r2"
+          },
+          {
+            "label": "Start",
+            "key": "key.start"
+          },
+          {
+            "label": "Select",
+            "key": "key.select"
+          }
+        ]
+      },
+      "defaults": {
+        "key.up": "Up",
+        "key.down": "Down",
+        "key.left": "Left",
+        "key.right": "Right",
+        "key.cross": "Z",
+        "key.circle": "X",
+        "key.square": "A",
+        "key.triangle": "S",
+        "key.l1": "Q",
+        "key.r1": "W",
+        "key.l2": "1",
+        "key.r2": "2",
+        "key.start": "Return",
+        "key.select": "Tab"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/saves"
+  ],
   "folders": {
-    "game": [{ "path": "{install}/game" }],
-    "saves": [{ "path": "{data}/saves" }],
-    "logs": [{ "path": "{data}/logs" }]
+    "game": [
+      {
+        "path": "{install}/game"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/saves"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ]
   },
   "actions": [
-    { "id": "saves", "label": "Open Saves Folder", "open": "saves" },
-    { "id": "logs", "label": "Open Logs Folder", "open": "logs" }
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "open": "logs"
+    }
   ],
   "exit_codes": {
     "20": "The game is not set up yet, or its files are gone. Press Set Up Again on the game's page."
@@ -51,7 +228,9 @@
   "system": {
     "windows": {
       "version": "10",
-      "graphics": { "d3d12": "11_0" }
+      "graphics": {
+        "d3d12": "11_0"
+      }
     }
   }
 }

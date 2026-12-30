@@ -1,0 +1,140 @@
+From e5a431c607d467bf08b398bf0ae6d1b00f2829c1 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:36:52 +0100
+Subject: [PATCH 18/19] d3d12: borderless full screen (F11, Alt+Enter,
+ PS3RECOMP_FULLSCREEN), and the picture keeps its shape
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 71 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 4 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index be3e8761..80ddc185 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -316,6 +316,10 @@ typedef struct {
+     u32  width;
+     u32  height;
+     int  window_closed;
++    HWND view;                  /* child of hwnd with the picture: the largest area of the frame's shape */
++    u32  view_w, view_h;        /* that shape */
++    int  fullscreen;            /* borderless, F11 or Alt+Enter */
++    WINDOWPLACEMENT restore;
+ 
+     /* D3D12 core */
+     ID3D12Device*              device;
+@@ -691,9 +695,55 @@ static u32    s_lock_n  = 0;
+  * Win32 window
+  * -----------------------------------------------------------------------*/
+ 
++/* The picture keeps its shape; the rest of the window stays black. */
++static void d3d12_place_view(HWND hwnd)
++{
++    RECT r;
++    if (!s_d3d.view || !s_d3d.view_w || !s_d3d.view_h || !GetClientRect(hwnd, &r) || r.right <= 0 || r.bottom <= 0) return;
++    LONG w = r.right, h = (LONG)((LONGLONG)w * s_d3d.view_h / s_d3d.view_w);
++    if (h > r.bottom) { h = r.bottom; w = (LONG)((LONGLONG)h * s_d3d.view_w / s_d3d.view_h); }
++    SetWindowPos(s_d3d.view, NULL, (r.right - w) / 2, (r.bottom - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
++}
++
++/* Borderless fullscreen on the window's monitor, and back to the placement the window had. */
++static void d3d12_set_fullscreen(HWND hwnd, int on)
++{
++    if (on == s_d3d.fullscreen) return;
++    if (on) {
++        MONITORINFO mi = { sizeof mi };
++        s_d3d.restore.length = sizeof s_d3d.restore;
++        if (!GetWindowPlacement(hwnd, &s_d3d.restore) ||
++            !GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
++            return;
++        s_d3d.fullscreen = 1;
++        SetWindowLongPtrA(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN);
++        SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
++                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
++                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
++    } else {
++        s_d3d.fullscreen = 0;
++        SetWindowLongPtrA(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN);
++        SetWindowPlacement(hwnd, &s_d3d.restore);
++        SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
++                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
++    }
++}
++
+ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
+     switch (msg) {
++    case WM_SIZE:
++        d3d12_place_view(hwnd);
++        return 0;
++    case WM_SETCURSOR:          /* also reached from the picture's child window */
++        if (s_d3d.fullscreen) { SetCursor(NULL); return TRUE; }
++        break;
++    case WM_SYSKEYDOWN:         /* Alt+Enter */
++        if (wp == VK_RETURN && !(lp & (1 << 30))) { d3d12_set_fullscreen(hwnd, !s_d3d.fullscreen); return 0; }
++        break;
++    case WM_SYSCHAR:            /* no beep for it */
++        if (wp == VK_RETURN) return 0;
++        break;
+     case WM_CLOSE:
+         s_d3d.window_closed = 1;
+         DestroyWindow(hwnd);
+@@ -702,7 +752,9 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         PostQuitMessage(0);
+         return 0;
+     case WM_KEYDOWN:
+-        if (wp == VK_ESCAPE) {
++        if (wp == VK_F11 && !(lp & (1 << 30))) { d3d12_set_fullscreen(hwnd, !s_d3d.fullscreen); return 0; }
++        if (wp == VK_ESCAPE && s_d3d.fullscreen) { d3d12_set_fullscreen(hwnd, 0); return 0; }   /* a second one closes */
++        if (wp == VK_ESCAPE && !(lp & (1 << 30))) {
+             s_d3d.window_closed = 1;
+             DestroyWindow(hwnd);
+         }
+@@ -719,6 +771,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
+     wc.lpfnWndProc = d3d12_wndproc;
+     wc.hInstance = GetModuleHandle(NULL);
+     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
++    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+     wc.lpszClassName = "ps3recomp_d3d12";
+     RegisterClassExA(&wc);
+ 
+@@ -730,14 +783,24 @@ static HWND create_window(u32 width, u32 height, const char* title)
+     /* PS3_WINDOW_QUIET=1: for unattended test runs. The window opens past the
+      * edge of the desktop and never takes the focus; PrintWindow still sees it. */
+     const int quiet = getenv("PS3_WINDOW_QUIET") != NULL;
+-    return CreateWindowExA(
++    HWND hwnd = CreateWindowExA(
+         quiet ? WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW : 0, "ps3recomp_d3d12",
+         title ? title : "ps3recomp (D3D12)",
+-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
++        WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
+         quiet ? GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 50 : CW_USEDEFAULT,
+         quiet ? 0 : CW_USEDEFAULT,
+         wr.right - wr.left, wr.bottom - wr.top,
+         NULL, NULL, GetModuleHandle(NULL), NULL);
++    if (!hwnd) return NULL;
++    s_d3d.view_w = width;
++    s_d3d.view_h = height;
++    s_d3d.view = CreateWindowExA(WS_EX_NOPARENTNOTIFY, "STATIC", "", WS_CHILD | WS_VISIBLE | WS_DISABLED,
++                                 0, 0, (int)width, (int)height, hwnd, NULL, GetModuleHandle(NULL), NULL);
++    d3d12_place_view(hwnd);
++    /* PS3RECOMP_FULLSCREEN=1: the same switch as the Vulkan backend's */
++    const char* full = getenv("PS3RECOMP_FULLSCREEN");
++    if (full && *full && *full != '0' && !quiet) d3d12_set_fullscreen(hwnd, 1);
++    return hwnd;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -843,7 +906,7 @@ static int init_d3d12(u32 width, u32 height)
+     IDXGISwapChain1* swap_chain1 = NULL;
+     hr = factory->lpVtbl->CreateSwapChainForHwnd(
+         factory, (IUnknown*)s_d3d.cmd_queue,
+-        s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
++        s_d3d.view ? s_d3d.view : s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
+     if (FAILED(hr)) {
+         printf("[D3D12] ERROR: CreateSwapChainForHwnd failed (0x%08lX)\n", hr);
+         factory->lpVtbl->Release(factory);
+-- 
+2.56.1.windows.1
+

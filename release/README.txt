@@ -20,8 +20,12 @@ WHAT WORKS AND WHAT DOES NOT
   Works: menus, films, saving, the first race with 15 vehicles.
   Not tried yet: races after the first one, and driving a race to the finish. Expect faults and crashes there. Speed is about 40
   frames a second on the PC it was made on.
-  No settings, no key list and no full screen switch yet. An Xbox controller is the way to play.
-  Keyboard: arrows steer, 2 gas, 1 brake, Z cross, X circle, A square, S triangle, Q and W L1 and R1, Enter Start, Tab Select.
+
+CONTROLS AND SETTINGS
+  An Xbox controller works as it is. Keyboard: arrows steer, 2 gas, 1 brake, Z cross, X circle, A square, S triangle, Q and W L1
+  and R1, Enter Start, Tab Select.
+  F11 or Alt+Enter: full screen. Esc leaves full screen; in a window it closes the game. F1: about.
+  data\settings.ini has full screen and the keys. It appears after the first start. In RecompLauncher they are on the game's page.
 
 Saves and logs are in the folder "data". When you report a fault, add data\logs\motorstorm.log.
 

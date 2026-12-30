@@ -1,0 +1,63 @@
+From 18e6717e0934dae8bd43ec26475d6203bb1c9ec0 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:38:14 +0100
+Subject: [PATCH 19/19] d3d12: an About box on F1 for ports that set
+ PS3RECOMP_ABOUT
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 80ddc185..0ce3b2ae 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -729,6 +729,23 @@ static void d3d12_set_fullscreen(HWND hwnd, int on)
+     }
+ }
+ 
++/* F1: PS3RECOMP_ABOUT is the text of the port's About box, PS3RECOMP_ABOUT_URL the page its Yes button opens.
++ * On a thread of its own, so the game goes on. */
++static LONG s_about_open;
++static DWORD WINAPI d3d12_about(LPVOID hwnd)
++{
++    const char* text = getenv("PS3RECOMP_ABOUT");
++    const char* url = getenv("PS3RECOMP_ABOUT_URL");
++    if (MessageBoxA((HWND)hwnd, text, "About", url ? MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2 : MB_ICONINFORMATION) == IDYES && url) {
++        typedef HINSTANCE (WINAPI* open_fn)(HWND, LPCSTR, LPCSTR, LPCSTR, LPCSTR, INT);
++        HMODULE shell = LoadLibraryA("shell32.dll");
++        open_fn open = shell ? (open_fn)(void*)GetProcAddress(shell, "ShellExecuteA") : NULL;
++        if (open) open(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
++    }
++    InterlockedExchange(&s_about_open, 0);
++    return 0;
++}
++
+ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
+     switch (msg) {
+@@ -736,7 +753,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         d3d12_place_view(hwnd);
+         return 0;
+     case WM_SETCURSOR:          /* also reached from the picture's child window */
+-        if (s_d3d.fullscreen) { SetCursor(NULL); return TRUE; }
++        if (s_d3d.fullscreen && !s_about_open) { SetCursor(NULL); return TRUE; }
+         break;
+     case WM_SYSKEYDOWN:         /* Alt+Enter */
+         if (wp == VK_RETURN && !(lp & (1 << 30))) { d3d12_set_fullscreen(hwnd, !s_d3d.fullscreen); return 0; }
+@@ -752,6 +769,11 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         PostQuitMessage(0);
+         return 0;
+     case WM_KEYDOWN:
++        if (wp == VK_F1 && !(lp & (1 << 30)) && getenv("PS3RECOMP_ABOUT") && !InterlockedExchange(&s_about_open, 1)) {
++            HANDLE t = CreateThread(NULL, 0, d3d12_about, hwnd, 0, NULL);
++            if (t) CloseHandle(t); else s_about_open = 0;
++            return 0;
++        }
+         if (wp == VK_F11 && !(lp & (1 << 30))) { d3d12_set_fullscreen(hwnd, !s_d3d.fullscreen); return 0; }
+         if (wp == VK_ESCAPE && s_d3d.fullscreen) { d3d12_set_fullscreen(hwnd, 0); return 0; }   /* a second one closes */
+         if (wp == VK_ESCAPE && !(lp & (1 << 30))) {
+-- 
+2.56.1.windows.1
+
