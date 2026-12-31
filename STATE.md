@@ -76,7 +76,12 @@ Not done or not checked:
   | The Tenderizer | 29.7 / 26.0 | 29.9 / 26.0 |
   | Sidewinder Gulch | 29.1 / 21.4 | race too short to say |
 
-  The list now has the pipelines of all eight (173); the other races of a track can still need a few new ones.
+  The list now has the pipelines of all eight (173); the other races of a track can still need a few new ones. With it, on a quieter PC:
+  Coyote Rage 29.9 / 28.5 and 30.0 / 29.9, Rain God Mesa 30.0 / 29.9 and 29.9 / 22.2, no reading under 28 because of new effects. What
+  is left are single waits for the game of up to half a second, cause not looked into.
+- The 0.5.0 zip itself: setup 184 s on 16 threads, first and second start of The Grizzly 29.8 to 30.0 fps per 5 s, no lost sound; it starts
+  with a damaged list and without one. The graphics driver keeps its own cache here, so a first start on another PC can still stutter.
+- Not tried with 0.5.0: sound by ear, an AMD or Intel graphics card, a PC without AVX2, setup from an .iso, RecompLauncher.
 - The Mudpool (15 vehicles, the heaviest), frames per second in the first 40 s / later: 22.1 / 28.9 in the morning, 29.9 / 30.0 with a
   filled shader cache now. Lost sound there: up to 33% before, 0% now.
 - What made it faster: x86-64-v3 and one address check instead of up to six in the PPU code (PPU_MM_FLAT); guest registers in C
