@@ -1,4 +1,4 @@
-"""Packs the download: python release/make_release.py VERSION. Leaves build/release/MotorStorm and the zip.
+"""Packs the download: python release/make_release.py VERSION [--no-zip]. Leaves build/release/MotorStorm and the zip.
 
 Needs a finished build/mingw (the runtime library comes from there) and these folders:
   RECOMP_TOOLS  the folder with ps3recomp (branch motorstorm); MS_TOOLKIT names another folder in there
@@ -126,6 +126,8 @@ for f in OUT.rglob("*"):
 if bad:
     sys.exit("must not be in the download (the game, this PC's names, or keys):\n" + "\n".join(map(str, bad)))
 
+if "--no-zip" in sys.argv:
+    sys.exit()
 z = P / f"build/release/MotorStorm-v{V}-Windows-x64.zip"
 with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as o:
     for f in sorted(OUT.rglob("*")):

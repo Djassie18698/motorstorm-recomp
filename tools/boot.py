@@ -17,6 +17,7 @@ ENV = {
     "PS3_GAMEDATA_ROOT": str(P / "saves"),
     "PS3_DEV_FLASH": os.environ.get("PS3_DEV_FLASH", r"I:\Emulators\RPCS3\dev_flash"),
     "SPU_INTERP_UNLIFTED": "1",
+    "SPU_MFC_LOOKUP_CACHE": "1",
     "PS3RECOMP_SPURS_WORKER_WAKE": "1",
     "PS3RECOMP_SPURS_STORE_WAKE": "1",
     "PS3RECOMP_GCM_PPU_PUT_KICK": "1",

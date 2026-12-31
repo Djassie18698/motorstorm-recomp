@@ -153,6 +153,7 @@ static DWORD play(void)
     CreateDirectoryW(data, NULL);
     _snwprintf(p, N, L"%ls\\saves", data);   CreateDirectoryW(p, NULL); def(L"PS3_GAMEDATA_ROOT", p);
     _snwprintf(p, N, L"%ls\\shaders", data); CreateDirectoryW(p, NULL); def(L"RSX_SHADER_CACHE_DIR", p);
+    _snwprintf(p, N, L"%ls\\shaders\\list.txt", dir); def(L"RSX_SHADER_LIST", p);     /* not there: nothing changes */
     _snwprintf(p, N, L"%ls\\logs", data);    CreateDirectoryW(p, NULL);
     static const wchar_t* const set[][2] = {
         { L"PS3_TITLE", L"MotorStorm" },
@@ -172,6 +173,7 @@ static DWORD play(void)
         { L"PS3RECOMP_SPU_TASK_POOL", L"1" },
         { L"PS3RECOMP_SPU_LIVE_HOLDERS", L"1" },
         { L"SPU_DMA_REPEAT_SECS", L"86400" },
+        { L"SPU_MFC_LOOKUP_CACHE", L"1" },
         { L"GCM_SEMA_ACQUIRE", L"1" },           /* the graphics queue waits for its commands, as on the console */
         { L"GCM_SEMA_ACQUIRE_MS", L"10000" },
     };
