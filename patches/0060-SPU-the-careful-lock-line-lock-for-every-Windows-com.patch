@@ -1,0 +1,148 @@
+From 75fa95f0eda4752971d4dc199a331bd95f9a93ad Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:30:55 +0100
+Subject: [PATCH 60/63] SPU: the careful lock-line lock for every Windows
+ compiler
+
+The lock that waits with pause, SwitchToThread and at last Sleep(1) was only
+compiled for _MSC_VER. MinGW builds, the player's package among them, got a
+bare test-and-set loop: with every core busy, a waiter of higher priority can
+sit on the core that the lock's holder needs.
+
+tools/test_lockline_holder.py: one core, a holder of the lowest priority, a
+waiter of normal priority. Built with llvm-mingw, the longest wait was 515 ms
+and 15.2 s in two runs of the old code, and 0.3 ms with this one. A clang build
+for the MSVC target already had the careful lock and passes on both.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ runtime/spu/spu_coherency.c              | 12 +----
+ runtime/spu/tests/test_lockline_holder.c | 60 ++++++++++++++++++++++++
+ tools/test_lockline_holder.py            | 16 +++++++
+ 3 files changed, 78 insertions(+), 10 deletions(-)
+ create mode 100644 runtime/spu/tests/test_lockline_holder.c
+ create mode 100644 tools/test_lockline_holder.py
+
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 392ae25d..b97cfd38 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -29,10 +29,10 @@ extern "C" {
+  * Moved here from spu_channels.c, where it was a file-static and so could
+  * serialize SPU against SPU but not SPU against PPU -- which left the PPU free
+  * to write a line in the middle of a PUTLLC's compare-and-commit. Same
+- * exclusion semantics, now shared. MSVC uses a bounded polite spin loop;
++ * exclusion semantics, now shared. Windows uses a bounded polite spin loop;
+  * POSIX spins briefly and then parks on a mutex (see below).
+  * ===========================================================================*/
+-#if defined(_MSC_VER)
++#if defined(_WIN32)        /* every Windows compiler: MinGW had a bare spin here, without pause, yield or sleep */
+ #include <intrin.h>
+ #include <windows.h>   /* SwitchToThread */
+ static volatile long g_lockline = 0;
+@@ -80,14 +80,6 @@ void spu_lockline_lock(void)
+     if (timed) { QueryPerformanceCounter(&t1); s_timed_ticks += t1.QuadPart - t0.QuadPart; s_timed_n++; }
+ }
+ void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+-#elif defined(_WIN32)
+-/* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
+-#include <stdatomic.h>
+-static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
+-void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
+-void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
+-void spu_lockline_time_this_thread(void) {}
+-double spu_lockline_waited(unsigned* times) { *times = 0; return 0.0; }
+ #else
+ #include <pthread.h>
+ #include <time.h>
+diff --git a/runtime/spu/tests/test_lockline_holder.c b/runtime/spu/tests/test_lockline_holder.c
+new file mode 100644
+index 00000000..1a9653c3
+--- /dev/null
++++ b/runtime/spu/tests/test_lockline_holder.c
+@@ -0,0 +1,60 @@
++/*
++ * The lock-line lock when its holder has no core (spu_coherency.c).
++ *
++ * One core, a holder of low priority and a waiter of normal priority. A waiter
++ * that only spins keeps the core, so the holder cannot let go until Windows
++ * lifts a starved thread: half a second in one run, 15 seconds in another. The waiter has to give the core
++ * away. Then: eight threads count under the lock and lose nothing.
++ *
++ * Built and run by tools/test_lockline_holder.py. Exit code 0: all passed.
++ */
++#include <windows.h>
++#include <process.h>
++#include <stdint.h>
++#include <stdio.h>
++#include "spu_coherency.h"
++
++void spu_ch_wake(spu_context* c) { (void)c; }
++
++static volatile LONG s_held, s_waiting;
++static long long s_count;
++static double ms(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return 1e3 * t.QuadPart / f.QuadPart; }
++
++static unsigned __stdcall holder(void* a)
++{
++    (void)a;
++    spu_lockline_lock();
++    InterlockedExchange(&s_held, 1);
++    while (!s_waiting) Sleep(0);
++    volatile unsigned n = 0; while (n < 200000u) n++;       /* still some work to do, for which it needs the core */
++    spu_lockline_unlock();
++    return 0;
++}
++static unsigned __stdcall count(void* a)
++{
++    (void)a;
++    for (int i = 0; i < 200000; i++) { spu_lockline_lock(); s_count++; spu_lockline_unlock(); }
++    return 0;
++}
++int main(void)
++{
++    int bad = 0; double worst = 0;
++    DWORD_PTR all, sys; GetProcessAffinityMask(GetCurrentProcess(), &all, &sys);
++    if (!SetProcessAffinityMask(GetCurrentProcess(), all & (~all + 1))) { printf("FAIL: no single core\n"); return 1; }
++    for (int i = 0; i < 5; i++) {
++        s_held = s_waiting = 0;
++        HANDLE h = (HANDLE)_beginthreadex(0, 0, holder, 0, CREATE_SUSPENDED, 0);
++        SetThreadPriority(h, THREAD_PRIORITY_LOWEST); ResumeThread(h);
++        while (!s_held) Sleep(1);
++        InterlockedExchange(&s_waiting, 1);
++        const double t0 = ms(); spu_lockline_lock(); const double d = ms() - t0; spu_lockline_unlock();
++        if (d > worst) worst = d;
++        WaitForSingleObject(h, INFINITE); CloseHandle(h);
++    }
++    printf("holder without a core: longest wait %.1f ms\n", worst); bad |= worst > 100;
++    SetProcessAffinityMask(GetCurrentProcess(), all);
++    HANDLE t[8]; for (int i = 0; i < 8; i++) t[i] = (HANDLE)_beginthreadex(0, 0, count, 0, 0, 0);
++    WaitForMultipleObjects(8, t, TRUE, INFINITE);
++    printf("counted %lld of 1600000\n", s_count); bad |= s_count != 1600000;
++    printf(bad ? "FAIL\n" : "PASS\n"); return bad;
++}
+diff --git a/tools/test_lockline_holder.py b/tools/test_lockline_holder.py
+new file mode 100644
+index 00000000..d14536a0
+--- /dev/null
++++ b/tools/test_lockline_holder.py
+@@ -0,0 +1,16 @@
++#!/usr/bin/env python3
++"""Build and run runtime/spu/tests/test_lockline_holder.c (Windows): a lock-line holder without a core gets one.
++   With CC, and with PS3RECOMP_MINGW_CC when set: the two kinds of Windows compiler took different code here once."""
++import os, subprocess, sys, tempfile
++from pathlib import Path
++if os.name != 'nt':
++    print('SKIP: thread priorities of Windows'); raise SystemExit(0)
++root = Path(__file__).resolve().parents[1]; spu = root / 'runtime/spu'; bad = 0
++for cc in dict.fromkeys(filter(None, (os.environ.get('CC', 'clang'), os.environ.get('PS3RECOMP_MINGW_CC')))):
++    with tempfile.TemporaryDirectory(prefix='lockline-') as tmp:
++        exe = Path(tmp) / 't.exe'
++        subprocess.run([cc, '-std=gnu17', '-O2', '-w', '-I' + str(root / 'include'), '-I' + str(spu), '-I' + str(root / 'runtime/platform'),
++                        str(spu / 'tests/test_lockline_holder.c'), str(spu / 'spu_coherency.c'), '-o', str(exe)], check=True)
++        r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
++        print(cc, 'exit', r.returncode); print(r.stdout + r.stderr[-400:]); bad |= r.returncode != 0
++raise SystemExit(bad)
+-- 
+2.56.1.windows.1
+

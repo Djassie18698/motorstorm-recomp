@@ -1,7 +1,7 @@
 From 8fd6ad8e31ebcc2f9bc6f6e4411f2fbc029d2813 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 09:53:18 +0100
-Subject: [PATCH 38/59] ppu_vmx: slow cases no longer take the address of the
+Subject: [PATCH 38/63] ppu_vmx: slow cases no longer take the address of the
  register operands
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

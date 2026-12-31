@@ -1,7 +1,7 @@
 From bfb3b6d32d27911b2a1dc22759f3bd9a72b7005b Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 14:57:39 +0100
-Subject: [PATCH 49/59] test_d3d12_drop_stats: link the pipeline helpers and
+Subject: [PATCH 49/63] test_d3d12_drop_stats: link the pipeline helpers and
  the shader store
 
 The backend now uses rsx_d3d12_pipes.c and rsx_shader_store.c, so the fixture

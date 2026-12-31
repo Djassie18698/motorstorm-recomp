@@ -1,7 +1,7 @@
 From acf1fc06c85c1c3cfc29c1e633d2a8941ceb224a Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 10:03:16 +0100
-Subject: [PATCH 01/59] ppu_lifter: accept TOCs past the data segment and
+Subject: [PATCH 01/63] ppu_lifter: accept TOCs past the data segment and
  tables right behind the bctr
 
 A TOC value is its table's start + 0x8000, so it can lie past the segment.

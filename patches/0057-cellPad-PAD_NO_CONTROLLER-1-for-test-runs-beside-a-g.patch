@@ -1,7 +1,7 @@
 From dc01f18df847cd012205eb4f8b999928c7ff21ae Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 16:13:32 +0100
-Subject: [PATCH 57/59] cellPad: PAD_NO_CONTROLLER=1 for test runs beside a
+Subject: [PATCH 57/63] cellPad: PAD_NO_CONTROLLER=1 for test runs beside a
  game somebody plays
 
 XInput reads a pad and drives its motors whichever window is in front, so a

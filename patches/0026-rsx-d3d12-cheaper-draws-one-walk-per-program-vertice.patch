@@ -1,7 +1,7 @@
 From 26fe4e1f925c87af684e9901a80547288a37db16 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 23:33:57 +0100
-Subject: [PATCH 26/59] rsx d3d12: cheaper draws: one walk per program,
+Subject: [PATCH 26/63] rsx d3d12: cheaper draws: one walk per program,
  vertices with SSE, no rewritten null views
 
 Per draw the backend read the fragment program twice and hashed it and the

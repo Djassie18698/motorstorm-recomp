@@ -266,13 +266,14 @@ def build():
           "This processor has no AVX2 or FMA: building for any processor, the game will be slower.", flush=True)
     cxx, cc = ["-std=gnu++20", *base], ["-std=gnu17", "-DSPU_USE_DISPATCH_MT", *base]
     # As in port/CMakeLists.txt (PPU_V3, PPU_FLAT). Never without -ffp-contract=off: with FMA there clang would round differently.
+    order = ["-fms-volatile"]   # volatile accesses keep the ones around them in order, as the runtime expects; not needed in the translated PPU code, which has its own fences
     ppu = cxx + ["-ffp-contract=off", "-DPPU_MM_FLAT"] + (["-march=x86-64-v3"] if fast else [])
     todo = [(p, ppu) for p in (gen / "ppu").glob("*.cpp")]
-    todo += [(p, cxx + (["-DMS_V3"] if fast else [])) for p in port.glob("*.cpp")]
-    todo += [(sdk / f"runtime/ppu/{x}.cpp", cxx) for x in ("ppu_loader", "ppu_hle", "ppu_fs", "ppu_sysprx")]
+    todo += [(p, cxx + order + (["-DMS_V3"] if fast else [])) for p in port.glob("*.cpp")]
+    todo += [(sdk / f"runtime/ppu/{x}.cpp", cxx + order) for x in ("ppu_loader", "ppu_hle", "ppu_fs", "ppu_sysprx")]
     # The SPU code, with AVX2 where there is: the sound mixer has a deadline. The interpreter runs the sound plugins, so it is
     # built here too; the linker then leaves the runtime library's copy out.
-    spu = cc + ["-ffp-contract=off"] + (["-mavx2"] if avx2() else [])
+    spu = cc + order + ["-ffp-contract=off"] + (["-mavx2"] if avx2() else [])
     todo += [(p, spu) for p in [*(gen / "spu").rglob("*.c"), *(sdk / f"runtime/spu/{x}.c" for x in ("spu_dispatch_mt", "spu_interp"))]]
     todo.sort(key=lambda t: -t[0].stat().st_size)       # the big ones first
     clang, objs = TOOLS / "llvm/bin", []

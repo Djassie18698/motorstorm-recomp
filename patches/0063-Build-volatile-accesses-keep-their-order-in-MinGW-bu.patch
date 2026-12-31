@@ -1,0 +1,110 @@
+From da1647d7b483518b673f72181344555ef8f18732 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:36:27 +0100
+Subject: [PATCH 63/63] Build: volatile accesses keep their order in MinGW
+ builds of the runtime
+
+clang-cl gives volatile reads and writes acquire and release order on x64. A
+MinGW clang does not, and may use what it read before a flag instead of reading
+it again after the flag. The runtime publishes data through volatile flags.
+-fms-volatile gives the library the same rule; on x86 it adds no instructions,
+it only limits what the compiler may move. PRIVATE, because lifted PPU code
+makes every guest access a volatile move and has fences of its own.
+
+test_volatile_order: without the flag llvm-mingw returned data older than its
+flag in about 250,000 of 300,000 rounds, with it in none. No place in the
+runtime is known where this went wrong.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                          | 18 +++++++++++
+ runtime/spu/tests/test_volatile_order.c | 41 +++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+)
+ create mode 100644 runtime/spu/tests/test_volatile_order.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 487a4fef..fb636f6a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -434,6 +434,18 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+         # the runtime's existing ISA requirement so their fast path agrees.
+         target_compile_options(ps3recomp_runtime PUBLIC -msse4.1)
+     endif()
++    # Volatile accesses with acquire/release order, as clang-cl has them on x64.
++    # The runtime publishes data through volatile flags; without this a MinGW
++    # clang may use what it read before the flag instead of reading it again.
++    # PRIVATE: lifted PPU code makes every guest access a volatile move and
++    # carries its own fences.
++    if(WIN32 AND NOT MSVC)
++        check_c_compiler_flag(-fms-volatile PS3RECOMP_HAS_MS_VOLATILE)
++        if(PS3RECOMP_HAS_MS_VOLATILE)
++            set(PS3RECOMP_VOLATILE_ORDER -fms-volatile)
++            target_compile_options(ps3recomp_runtime PRIVATE ${PS3RECOMP_VOLATILE_ORDER})
++        endif()
++    endif()
+ elseif(MSVC)
+     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
+     #
+@@ -475,6 +487,12 @@ endif()
+ # ---------------------------------------------------------------------------
+ if(PS3RECOMP_BUILD_TESTS)
+     include(CTest)
++    if(MSVC OR PS3RECOMP_VOLATILE_ORDER)
++        add_executable(test_volatile_order runtime/spu/tests/test_volatile_order.c)
++        target_compile_options(test_volatile_order PRIVATE -O2 ${PS3RECOMP_VOLATILE_ORDER})
++        add_test(NAME volatile_order COMMAND test_volatile_order)
++        set_tests_properties(volatile_order PROPERTIES TIMEOUT 120)
++    endif()
+     # sync_stress is written directly against the Win32 threading API
+     # (WaitForMultipleObjects, joinable HANDLEs, Interlocked*, CRITICAL_SECTION).
+     # Off Windows all of that comes from runtime/platform/win32_compat.h, so
+diff --git a/runtime/spu/tests/test_volatile_order.c b/runtime/spu/tests/test_volatile_order.c
+new file mode 100644
+index 00000000..2b21af14
+--- /dev/null
++++ b/runtime/spu/tests/test_volatile_order.c
+@@ -0,0 +1,41 @@
++/*
++ * A volatile flag that publishes plain data. The runtime relies on the order
++ * that clang-cl gives volatile accesses on x64 (acquire and release); MinGW
++ * compilers give none unless told (-fms-volatile, see CMakeLists.txt), and clang
++ * then answers from the read before the flag instead of reading again after it.
++ *
++ * Built with the runtime library's own options. Exit code 0: passed.
++ */
++#include <windows.h>
++#include <process.h>
++#include <stdio.h>
++#define ROUNDS 300000
++
++static int s_data, s_filler[4]; static volatile int s_flag, s_done;
++/* The data once the flag says `want`, else -1. The first read is only a hint, as in "look, and look again when ready". */
++__attribute__((noinline)) static int take(int want)
++{
++    const int hint = s_data;
++    for (int i = 0; i < 40; i++) (void)*(volatile int*)&s_filler[i & 3];      /* time for the writer to come in between */
++    if (s_flag != want) return hint < 0 ? hint : -1;
++    return s_data;
++}
++static unsigned __stdcall writer(void* a)
++{
++    (void)a;
++    for (int i = 1; i <= ROUNDS; i++) {
++        while (s_done != i - 1) YieldProcessor();
++        s_data = i; s_flag = i;
++    }
++    return 0;
++}
++int main(void)
++{
++    int stale = 0; HANDLE h = (HANDLE)_beginthreadex(0, 0, writer, 0, 0, 0);
++    for (int i = 1; i <= ROUNDS; i++) {
++        int v; while ((v = take(i)) == -1) { }
++        stale += v != i; s_done = i;
++    }
++    WaitForSingleObject(h, INFINITE);
++    printf("%d of %d reads were older than their flag\n%s\n", stale, ROUNDS, stale ? "FAIL" : "PASS"); return stale != 0;
++}
+-- 
+2.56.1.windows.1
+

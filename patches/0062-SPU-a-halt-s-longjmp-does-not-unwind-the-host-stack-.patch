@@ -1,0 +1,115 @@
+From 7f530dd505ab577a74f1fbd8abc63473e8408ae1 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:36:27 +0100
+Subject: [PATCH 62/63] SPU: a halt's longjmp does not unwind the host stack in
+ MinGW builds either
+
+spu_jmp_no_unwind clears the frame in the jump buffer, so that longjmp restores
+the registers and leaves the stack alone. It was only compiled for _MSC_VER and
+an empty function in MinGW builds. MinGW's x86-64 setjmp fills the same field.
+
+tools/test_spu_jmp_no_unwind.py: a jump over 21 frames took 1126 ns with
+llvm-mingw and takes 43 ns now, and values kept across the jump survive.
+SPU_LONGJMP_UNWIND=1 keeps the unwinding jump, as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ runtime/spu/spu_channels.c                 |  2 +-
+ runtime/spu/tests/test_spu_jmp_no_unwind.c | 46 ++++++++++++++++++++++
+ tools/test_spu_jmp_no_unwind.py            | 18 +++++++++
+ 3 files changed, 65 insertions(+), 1 deletion(-)
+ create mode 100644 runtime/spu/tests/test_spu_jmp_no_unwind.c
+ create mode 100644 tools/test_spu_jmp_no_unwind.py
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 871b45be..543a14d0 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -152,7 +152,7 @@ static SPU_TLS int     s_spu_halt_armed = 0;
+  * keeps the unwinding jump. */
+ void spu_jmp_no_unwind(void* env)
+ {
+-#if defined(_WIN64) && defined(_MSC_VER)
++#if defined(_WIN64) && (defined(_MSC_VER) || (defined(__MINGW32__) && defined(__x86_64__)))
+     static int s_unwind = -1;
+     if (s_unwind < 0) s_unwind = getenv("SPU_LONGJMP_UNWIND") ? 1 : 0;
+     if (!s_unwind) ((_JUMP_BUFFER*)env)->Frame = 0;
+diff --git a/runtime/spu/tests/test_spu_jmp_no_unwind.c b/runtime/spu/tests/test_spu_jmp_no_unwind.c
+new file mode 100644
+index 00000000..0b395bd6
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_jmp_no_unwind.c
+@@ -0,0 +1,46 @@
++/*
++ * spu_jmp_no_unwind (spu_channels.c): a halt's or an iret's longjmp restores
++ * the registers and does not unwind the host stack frame by frame.
++ *
++ * Built and run by tools/test_spu_jmp_no_unwind.py, which takes the function out
++ * of spu_channels.c as it is (no_unwind.inc). Exit code 0: passed.
++ */
++#include <setjmp.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <windows.h>
++#include "no_unwind.inc"
++
++static jmp_buf s_env;
++static volatile int s_sink;
++__attribute__((noinline)) static void deep(int n)
++{
++    volatile char frame[64]; frame[n & 63] = (char)n;
++    if (!n) longjmp(s_env, 7);
++    deep(n - 1); s_sink += frame[n & 63];
++}
++/* Values that live across the jump, in integer and in vector registers. */
++__attribute__((noinline)) static int once(uint64_t a, uint64_t b, double x, double y)
++{
++    const uint64_t c = a * 3 + b; const double z = x * 1.5 + y;
++    const int r = setjmp(s_env);
++    if (!r) { spu_jmp_no_unwind(s_env); deep(20); return 1; }
++    return r != 7 || c != a * 3 + b || z != x * 1.5 + y;
++}
++int main(int argc, char** argv)
++{
++    int bad = 0; const int n = 100000;
++    if (!setjmp(s_env)) {
++        spu_jmp_no_unwind(s_env);
++        const int cleared = ((_JUMP_BUFFER*)s_env)->Frame == 0, want = argc < 2;
++        printf("frame in the buffer %s\n", cleared ? "cleared" : "kept"); bad |= cleared != want;
++    }
++    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
++    for (int i = 0; i < n; i++) bad |= once((uint64_t)i * 0x9E3779B97F4A7C15ull, (uint64_t)i, i * 0.25, i - 0.5) << 1;
++    QueryPerformanceCounter(&t1);
++    printf("a jump over 21 frames: %.0f ns\n", 1e9 * (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart / n);
++    if (bad & 2) printf("values were lost across a jump\n");
++    printf(bad ? "FAIL\n" : "PASS\n"); return bad != 0;
++}
+diff --git a/tools/test_spu_jmp_no_unwind.py b/tools/test_spu_jmp_no_unwind.py
+new file mode 100644
+index 00000000..84fbcd2f
+--- /dev/null
++++ b/tools/test_spu_jmp_no_unwind.py
+@@ -0,0 +1,18 @@
++#!/usr/bin/env python3
++"""Build and run runtime/spu/tests/test_spu_jmp_no_unwind.c (Windows x64): a halt's longjmp does not unwind the host stack.
++   With CC, and with PS3RECOMP_MINGW_CC when set: MinGW builds had an empty function here once."""
++import os, re, subprocess, tempfile
++from pathlib import Path
++if os.name != 'nt':
++    print('SKIP: only 64-bit Windows unwinds in longjmp'); raise SystemExit(0)
++root = Path(__file__).resolve().parents[1]; spu = root / 'runtime/spu'; bad = 0
++code = re.search(r'^void spu_jmp_no_unwind\(void\* env\)\n\{\n.*?^\}\n', (spu / 'spu_channels.c').read_text(encoding='utf-8'), re.S | re.M)[0]
++for cc in dict.fromkeys(filter(None, (os.environ.get('CC', 'clang'), os.environ.get('PS3RECOMP_MINGW_CC')))):
++    with tempfile.TemporaryDirectory(prefix='nounwind-') as tmp:
++        exe = Path(tmp) / 't.exe'; (Path(tmp) / 'no_unwind.inc').write_text(code, encoding='utf-8')
++        subprocess.run([cc, '-std=gnu17', '-O2', '-w', '-I' + tmp, str(spu / 'tests/test_spu_jmp_no_unwind.c'), '-o', str(exe)], check=True)
++        env = {k: v for k, v in os.environ.items() if k != 'SPU_LONGJMP_UNWIND'}
++        for args, extra in (([], {}), (['unwind'], {'SPU_LONGJMP_UNWIND': '1'})):      # as it runs; with the switch
++            r = subprocess.run([str(exe), *args], env={**env, **extra}, capture_output=True, text=True, timeout=120)
++            print(cc, 'SPU_LONGJMP_UNWIND=1' if extra else '', 'exit', r.returncode); print(r.stdout + r.stderr[-400:]); bad |= r.returncode != 0
++raise SystemExit(bad)
+-- 
+2.56.1.windows.1
+

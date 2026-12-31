@@ -87,7 +87,8 @@ Not done or not checked:
 
 SPU threads that spin on a cache line nobody writes now give their core away (runtime/spu/spu_line_spin.h; SPU_LINE_SPIN=0 turns it off).
 Havok's helpers wait for each other that way; on a small processor they held the cores the thread with the work needed. 15 vehicles,
-this PC limited to so many threads (each faster than one of an older PC), one race each; first 40 s / rest, off -> on:
+this PC limited to so many threads (each faster than one of an older PC), one race each; first 40 s / rest, off -> on. **Development
+build (clang-cl), not what a player gets:**
 
 | Race | fps | sound missing | Havok wait a picture | longest |
 |---|---|---|---|---|
@@ -97,6 +98,13 @@ this PC limited to so many threads (each faster than one of an older PC), one ra
 
 An earlier Mudpool pair on 6 threads gave the same (27.4 / 28.4 -> 29.7 / 29.9). 16 threads: no difference, 58.2 / 58.9 fps without the
 frame lock. Not tried: a real PC with 4 or 6 threads.
+
+**A player's build (llvm-mingw) was worse than ours up to 0.5.0.** Its lock for shared SPU lines (runtime/spu/spu_coherency.c) was a bare
+spin without pause, yield or sleep, because the careful one stood behind `_MSC_VER`; its volatile accesses did not keep others in order
+(now `-fms-volatile`, in the library and in release/setup.py); an SPU's halt unwound the host stack. All fixed in 0.5.1, as is a
+stwcx. that could be lost under an SPU's first PUTLLC (both builds). Figures for players come from the package from now on, with
+the package's compiler. The package with only the spin change, The Grizzly, 6 threads, three races each: 25.2, 26.9, 27.4 fps without
+it, 29.3, 29.6, 29.4 with it; 2.0 to 3.8% of the sound was still missing, and one more race, at low priority, froze for 1.9 s.
 - The Mudpool (15 vehicles, the heaviest), frames per second in the first 40 s / later: 22.1 / 28.9 in the morning, 29.9 / 30.0 with a
   filled shader cache now. Lost sound there: up to 33% before, 0% now.
 - What made it faster: x86-64-v3 and one address check instead of up to six in the PPU code (PPU_MM_FLAT); guest registers in C
