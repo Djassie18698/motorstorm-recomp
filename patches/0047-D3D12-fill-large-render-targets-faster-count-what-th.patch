@@ -1,0 +1,107 @@
+From dbca0a17464f38bb7c88c19264d5441e8f67841a Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:57:50 +0100
+Subject: [PATCH 47/58] D3D12: fill large render targets faster; count what the
+ drawing thread makes itself
+
+The byte order loop for a new A8R8G8B8 target is a rotation the compiler
+vectorizes: 11 to 4 ms for 4096x4096, the same bytes. [PERF-P] tells how many
+shaders and pipelines the drawing thread had to make itself.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 19 ++++++++++---------
+ libs/video/rsx_d3d12_pipes.c   |  3 +++
+ libs/video/rsx_d3d12_pipes.h   |  1 +
+ 3 files changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 3967882d..323198bb 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -665,7 +665,7 @@ static double perf_since(double now, double* last) { const double d = now >= *la
+ static void perf_picture(void)
+ {
+     static double prev, q[RSX_PERF_N], um, uc, ub, tg, tex, srv, pso, dec, cs, ps;
+-    static int nup; static u32 nc, np, nd;
++    static int nup; static u32 nc, np, nd, os, op;
+     static unsigned pic;
+     double ms[RSX_PERF_N];
+     rsx_pipes_stats st;
+@@ -681,11 +681,11 @@ static void perf_picture(void)
+     if (whole > 40.0 || ms[RSX_PERF_RECORD] > 8.0)
+         fprintf(stderr, "[PERF-P] picture %u at %.1f s: %.1f ms | walk %.1f empty %.1f semaphore %.1f park %.1f other %.1f gpu %.1f | record %.1f"
+                         " (textures %.1f, %d copied: make %.1f, convert %.1f, %.1f MB; srv %.1f; pso %.1f, of it to HLSL %.1f; targets %.1f) submit %.1f present %.1f |"
+-                        " all threads: %u compiled %.1f ms, %u from disk, %u pipelines %.1f ms, %u left to make early%c",
++                        " all threads: %u compiled %.1f ms, %u from disk, %u pipelines %.1f ms, %u left to make early; on this thread: %u shaders, %u pipelines%c",
+                 pic, now, whole, ms[RSX_PERF_WALK], ms[RSX_PERF_WAIT_EMPTY], ms[RSX_PERF_WAIT_SEMA], ms[RSX_PERF_WAIT_PARK], ms[RSX_PERF_WAIT_OTHER],
+                 ms[RSX_PERF_GPU], ms[RSX_PERF_RECORD], t, up, a, b, mb, v, p, d, targets, ms[RSX_PERF_SUBMIT], ms[RSX_PERF_PRESENT],
+-                st.compiled - nc, c, st.from_disk - nd, st.pipes - np, m, st.warm_left, 10);
+-    nup = s_perf_nup; nc = st.compiled; np = st.pipes; nd = st.from_disk;
++                st.compiled - nc, c, st.from_disk - nd, st.pipes - np, m, st.warm_left, st.own_shaders - os, st.own_pipes - op, 10);
++    nup = s_perf_nup; nc = st.compiled; np = st.pipes; nd = st.from_disk; os = st.own_shaders; op = st.own_pipes;
+ }
+ /* Debug switches read on every draw, quad or bind go through this: getenv
+  * takes the CRT environment lock and scans every variable, and a dozen of
+@@ -4329,12 +4329,13 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+                         const u8* srow = sp + (u64)y * w * bpp;
+                         u8* drow = (u8*)mp + (u64)y * pitch;
+                         if (want_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+-                            /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
++                            /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A: a rotation the compiler
++                             * vectorizes. MotorStorm makes a 4096x4096 one during a race. */
+                             for (u32 x = 0; x < w; x++) {
+-                                drow[x*4+0] = srow[x*4+1];
+-                                drow[x*4+1] = srow[x*4+2];
+-                                drow[x*4+2] = srow[x*4+3];
+-                                drow[x*4+3] = srow[x*4+0];
++                                u32 v;
++                                memcpy(&v, srow + (size_t)x * 4u, 4);
++                                v = (v >> 8) | (v << 24);
++                                memcpy(drow + (size_t)x * 4u, &v, 4);
+                             }
+                         } else if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                             /* u16 halves, BE. An all-ones exponent (NaN, Inf)
+diff --git a/libs/video/rsx_d3d12_pipes.c b/libs/video/rsx_d3d12_pipes.c
+index c1cbe565..9197e29f 100644
+--- a/libs/video/rsx_d3d12_pipes.c
++++ b/libs/video/rsx_d3d12_pipes.c
+@@ -45,6 +45,7 @@ static struct {
+     Queue now, warm;
+     Job *shaders[TABLE], *pipes[TABLE];
+     u32 kept;                           /* pipelines held here */
++    u32 own_shaders, own_pipes;         /* made by the asking thread itself */
+     int quit, warm_running, warm_max, nthreads, check;
+     u32 n_checked, n_differ;
+     HANDLE thread[MAX_THREADS];
+@@ -158,6 +159,7 @@ static _Thread_local HANDLE t_self;     /* a helper's own handle */
+ static void execute(Job* j)
+ {
+     j->state = RUNNING; j->runner = t_self;
++    if (!t_self) { if (j->is_pipe) g.own_pipes++; else g.own_shaders++; }
+     ReleaseSRWLockExclusive(&g.lock);
+     if (j->is_pipe) run_pipe((rsx_pipe*)j); else run_shader((rsx_shader*)j);
+     AcquireSRWLockExclusive(&g.lock);
+@@ -426,6 +428,7 @@ void rsx_pipes_get_stats(rsx_pipes_stats* o)
+     o->compiled = (u32)g.n_compiled; o->from_disk = (u32)g.n_disk; o->pipes = (u32)g.n_pipes;
+     o->compile_s = (double)g.t_compile * k; o->pipe_s = (double)g.t_pipe * k; o->wait_s = (double)g.t_wait * k;
+     AcquireSRWLockShared(&g.lock);
++    o->own_shaders = g.own_shaders; o->own_pipes = g.own_pipes;
+     o->warm_left = g.warm.n - g.warm.at + (u32)g.warm_running;
+     ReleaseSRWLockShared(&g.lock);
+ }
+diff --git a/libs/video/rsx_d3d12_pipes.h b/libs/video/rsx_d3d12_pipes.h
+index 11418916..59c8edf9 100644
+--- a/libs/video/rsx_d3d12_pipes.h
++++ b/libs/video/rsx_d3d12_pipes.h
+@@ -51,6 +51,7 @@ void rsx_pipe_shaders(rsx_pipe* p, rsx_shader** vs, rsx_shader** ps);
+ 
+ typedef struct {
+     u32 compiled, from_disk, pipes, warm_left;      /* so far */
++    u32 own_shaders, own_pipes;                     /* of these, made by the asking (drawing) thread itself */
+     double compile_s, pipe_s;                       /* summed over all threads */
+     double wait_s;                                  /* the drawing thread, waiting or doing it itself */
+ } rsx_pipes_stats;
+-- 
+2.56.1.windows.1
+

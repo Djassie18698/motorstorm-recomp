@@ -1,0 +1,215 @@
+From 4c51da4e1e20dbb89a1e18f3dd4dbf2357faf8ce Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:08:26 +0100
+Subject: [PATCH 30/58] rsx: PERF=1 also says where the drawing thread's time
+ goes
+
+A [PERF-T] line next to [PERF]: milliseconds a frame in the FIFO walk, in the
+joins with the vertex helpers, in the idle wait by what stopped the walk (ring
+empty, semaphore acquire, self-jump park), and in the GPU wait, recording,
+submit and present.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/cellGcmSys.c        | 18 ++++++++++++++++
+ libs/video/rsx_d3d12_backend.c | 25 ++++++++++++++++++++--
+ libs/video/rsx_perf.h          | 38 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 79 insertions(+), 2 deletions(-)
+ create mode 100644 libs/video/rsx_perf.h
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index f75905ee..af278c38 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -12,6 +12,7 @@
+ #include "rsx_draw_engine.h"
+ #include "rsx_tiling.h"
+ #include "gcm_report_clock.h"
++#include "rsx_perf.h"
+ #include "ps3emu/ps3_env_once.h"
+ #include "cellGcmSys.h"
+ #include "../../runtime/platform/win32_compat.h"
+@@ -2096,6 +2097,17 @@ static HANDLE s_gcm_kick_ev = NULL;
+  * then needs nothing new. */
+ static void gcm_walker_wake_event(void) { SetEvent(s_gcm_kick_ev); }
+ static void (*s_gcm_walker_wake_fn)(void);
++/* rsx_perf.h: what the idle wait below is charged to. */
++rsx_perf_times g_rsx_perf;
++static int s_perf_stop = RSX_PERF_WAIT_EMPTY;
++int rsx_perf_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PERF"); on = e ? atoi(e) != 0 : 0; }
++    return on;
++}
++double rsx_perf_now(void) { return (double)get_timestamp_ns() * 1e-9; }
++
+ void* cellGcm_fifo_kick_event(void)
+ {
+     if (!s_gcm_kick_ev) {
+@@ -2142,8 +2154,10 @@ void cellGcm_fifo_kick_wait(unsigned ms)
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
+     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
++    const double t0 = rsx_perf_begin();
+     if (ev) WaitForSingleObject(ev, ms);
+     else    Sleep(ms);
++    rsx_perf_end(s_perf_stop, t0);
+ }
+ 
+ 
+@@ -2310,7 +2324,9 @@ void cellGcm_rsx_process_fifo(void)
+     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+     gcm_report_clock* rc = gcm_report_clock_get();
+     if (rc->scale < 1.0) gcm_report_clock_drain_begin(rc, get_timestamp_ns());
++    const double p_t0 = rsx_perf_begin();
+     gcm_rsx_process_fifo_unlocked();
++    rsx_perf_end(RSX_PERF_WALK, p_t0);
+     if (rc->scale < 1.0) gcm_report_clock_drain_end(rc, get_timestamp_ns());
+     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+     if (ft_t0) {
+@@ -3174,6 +3190,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+      * ring start, and the resync dropped them: inFAMOUS 2 stopped presenting
+      * for good that way in about one New Marais run in five ("stuck-get" at a
+      * self-jump with no "jump-park" before it). */
++    s_perf_stop = s_sema_blocked_pass || s_report_hold_pass ? RSX_PERF_WAIT_SEMA : s_park_pass ? RSX_PERF_WAIT_PARK
++                : s_fifo_getoff == put ? RSX_PERF_WAIT_EMPTY : RSX_PERF_WAIT_OTHER;
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
+       if (s_sema_blocked_pass || s_park_pass || s_report_hold_pass) {
+           stuck = 0; last = s_fifo_getoff;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index ac65dc0c..9bebdef0 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -27,6 +27,7 @@
+ #include "rsx_index_assembly.h"
+ #include "rsx_vertex_fetch.h"
+ #include "rsx_vertex_jobs.h"
++#include "rsx_perf.h"
+ #include "rsx_texture_layout.h"
+ #include "cellGcmSys.h"   /* cellGcmGetDisplayBufferByFlipIndex: the flipped buffer, for the drop counters */
+ #include "rsx_present_thread.h"
+@@ -5108,7 +5109,8 @@ static void render_frame(void)
+      * (gcm/cube: triangles mixing stale and new vertices -> missing/sliver
+      * polygons). These workloads are a few draws/frame, so full serialisation
+      * costs little. */
+-    wait_for_gpu();
++    { const double t0 = rsx_perf_begin(); wait_for_gpu(); rsx_perf_end(RSX_PERF_GPU, t0); }
++    const double t_rec = rsx_perf_begin();
+     rsx_vertex_jobs_finish();
+     release_retired();
+     land_store();
+@@ -6236,6 +6238,14 @@ static void render_frame(void)
+             s_perf_gpu = 0.0; s_perf_pre = 0.0; s_perf_srv = 0.0; s_perf_pso = 0.0;
+             s_perf_pso_calls = 0; s_perf_pso_miss = 0; s_perf_pso_hashbytes = 0;
+             s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0;
++            { const double k = 1000.0 / 20; const double* q = g_rsx_perf.s; const unsigned* c = g_rsx_perf.n;
++              fprintf(stderr, "[PERF-T] ms a frame: walk %.2f (joins %.2f) | wait: empty %.2f x%.1f, semaphore %.2f x%.1f,"
++                              " park %.2f x%.1f, other %.2f | gpu %.2f | record %.2f submit %.2f present %.2f%c",
++                      q[RSX_PERF_WALK] * k, q[RSX_PERF_JOIN] * k,
++                      q[RSX_PERF_WAIT_EMPTY] * k, c[RSX_PERF_WAIT_EMPTY] / 20.0, q[RSX_PERF_WAIT_SEMA] * k, c[RSX_PERF_WAIT_SEMA] / 20.0,
++                      q[RSX_PERF_WAIT_PARK] * k, c[RSX_PERF_WAIT_PARK] / 20.0, q[RSX_PERF_WAIT_OTHER] * k,
++                      q[RSX_PERF_GPU] * k, q[RSX_PERF_RECORD] * k, q[RSX_PERF_SUBMIT] * k, q[RSX_PERF_PRESENT] * k, 10);
++              memset(&g_rsx_perf, 0, sizeof g_rsx_perf); }
+         }
+     }
+     { static int dt = -1;
+@@ -6405,10 +6415,13 @@ skip_dump_consider: ;
+ 
+     land_queue();
+ 
++    rsx_perf_end(RSX_PERF_RECORD, t_rec);
++    const double t_sub = rsx_perf_begin();
+     /* Close and execute */
+     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
++    rsx_perf_end(RSX_PERF_SUBMIT, t_sub);
+ 
+     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
+      * frame. The legacy (is_vp=0) DrawInstanced path silently produced ZERO
+@@ -6562,6 +6575,7 @@ skip_dump_consider: ;
+ 
+     /* Present, on the vblank unless D3D12_VSYNC=0: that one is for measuring a
+      * title past the display's rate. Skipped for an offscreen-only batch. */
++    const double t_pres = rsx_perf_begin();
+     if (s_present_this_frame) {
+         if (!d3d12_vsync_off())
+             s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
+@@ -6572,6 +6586,7 @@ skip_dump_consider: ;
+     rdoc_frame_end();
+ 
+     move_to_next_frame();
++    rsx_perf_end(RSX_PERF_PRESENT, t_pres);
+ 
+     s_d3d.frame_count++;
+ 
+@@ -7077,6 +7092,12 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
+  * vertices of one draw. VTX_PLAN_CHECK=1 compares every vertex with the
+  * per-attribute walk above. */
+ static rsx_fetch16_plan s_vplan;
++static void vtx_join(void)
++{
++    const double t0 = rsx_perf_begin();
++    rsx_vertex_jobs_finish();
++    rsx_perf_end(RSX_PERF_JOIN, t0);
++}
+ /* Convert on the helper threads? Not while a debug switch looks at vertices. */
+ static int vtx_jobs_on(void)
+ {
+@@ -7084,7 +7105,7 @@ static int vtx_jobs_on(void)
+     if (on < 0) {
+         extern void (*g_gcm_reads_finish)(void);
+         on = !getenv("VTX_PLAN_CHECK") && rsx_vertex_jobs_threads() > 0;
+-        if (on) g_gcm_reads_finish = rsx_vertex_jobs_finish;
++        if (on) g_gcm_reads_finish = vtx_join;
+     }
+     return on && s_vs_on <= 0;
+ }
+diff --git a/libs/video/rsx_perf.h b/libs/video/rsx_perf.h
+new file mode 100644
+index 00000000..621d5957
+--- /dev/null
++++ b/libs/video/rsx_perf.h
+@@ -0,0 +1,38 @@
++/* PERF=1: where the thread that walks the FIFO and draws spends its time.
++ *
++ * Seconds since the last report, by what the thread was doing. The idle wait
++ * is split by what stopped the walk before it, because "the drawing thread
++ * waits" has very different causes: the title has written nothing more, a
++ * semaphore it acquires is not released yet, or a part of the command buffer
++ * is still being filled. The backend prints and clears them (render_frame). */
++#ifndef PS3RECOMP_RSX_PERF_H
++#define PS3RECOMP_RSX_PERF_H
++#ifdef __cplusplus
++extern "C" {
++#endif
++enum {
++    RSX_PERF_WAIT_EMPTY,    /* idle wait: get == put                          */
++    RSX_PERF_WAIT_SEMA,     /* idle wait: stopped on a semaphore acquire      */
++    RSX_PERF_WAIT_PARK,     /* idle wait: stopped on a jump to itself         */
++    RSX_PERF_WAIT_OTHER,    /* idle wait: after a flip, or anything else      */
++    RSX_PERF_WALK,          /* in cellGcm_rsx_process_fifo                    */
++    RSX_PERF_JOIN,          /* of that: waiting for the vertex helpers        */
++    RSX_PERF_GPU,           /* waiting for the GPU before a frame is recorded */
++    RSX_PERF_RECORD,        /* the pre-pass and the command list              */
++    RSX_PERF_SUBMIT,        /* closing and executing it                       */
++    RSX_PERF_PRESENT,       /* Present and the wait for the next back buffer  */
++    RSX_PERF_N
++};
++typedef struct { double s[RSX_PERF_N]; unsigned n[RSX_PERF_N]; } rsx_perf_times;
++extern rsx_perf_times g_rsx_perf;
++int    rsx_perf_on(void);           /* PERF is set and not 0 */
++double rsx_perf_now(void);          /* seconds               */
++static inline double rsx_perf_begin(void) { return rsx_perf_on() ? rsx_perf_now() : 0.0; }
++static inline void rsx_perf_end(int what, double t0)
++{
++    if (t0 != 0.0) { g_rsx_perf.s[what] += rsx_perf_now() - t0; g_rsx_perf.n[what]++; }
++}
++#ifdef __cplusplus
++}
++#endif
++#endif
+-- 
+2.56.1.windows.1
+

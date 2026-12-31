@@ -1,0 +1,115 @@
+From f34f87856dc5d081da174624ee99da8b99a11937 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 05:16:56 +0100
+Subject: [PATCH 34/58] rsx: fragment programs are read once while their bytes
+ stay the same
+
+Every draw walked its fragment program twice, for the program's identity and
+for its inline constants. Both are now kept by the program's address with a
+copy of its bytes, and a draw compares those. RSX_FP_KEEP=0 reads it anew each
+time as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 56 ++++++++++++++++++++++++++++------
+ 1 file changed, 47 insertions(+), 9 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index ecc774f7..abecfac0 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2579,13 +2579,10 @@ typedef struct { u32 hash, size, units; u8* code; } FPProg;
+ #define FP_PROGS 8192   /* power of two */
+ static FPProg s_fp_prog[FP_PROGS];
+ 
+-static int fp_prog(u32 fp_addr)
++static int fp_prog_of(const u8* code, u32 max_bytes)
+ {
+-    extern uint8_t* vm_base;
+-    const u32 ea = dr_fp_ea(fp_addr);
+-    if (!ea) return -1;
+     u32 hash;
+-    const u32 size = rsx_fp_scan(vm_base + ea, VP_FP_MAX_BYTES, &hash);
++    const u32 size = rsx_fp_scan(code, max_bytes, &hash);
+     if (!size) return -1;
+     s_perf_pso_hashbytes += (int)size;
+     for (u32 n = 0, i = hash & (FP_PROGS - 1); n < FP_PROGS; n++, i = (i + 1) & (FP_PROGS - 1)) {
+@@ -2594,13 +2591,49 @@ static int fp_prog(u32 fp_addr)
+         if (p->code) continue;
+         p->code = (u8*)malloc(size);
+         if (!p->code) return -1;
+-        memcpy(p->code, vm_base + ea, size);
++        memcpy(p->code, code, size);
+         p->hash = hash; p->size = size;
+         p->units = rsx_fp_texture_units(p->code, size);
+         return (int)i;
+     }
+     return -1;
+ }
++static int fp_prog(u32 fp_addr)
++{
++    extern uint8_t* vm_base;
++    const u32 ea = dr_fp_ea(fp_addr);
++    return ea ? fp_prog_of(vm_base + ea, VP_FP_MAX_BYTES) : -1;
++}
++
++/* What a draw takes from its fragment program, by the program's place in guest
++ * memory: the entry above and the inline constants. Good for as long as the
++ * program's bytes there are the same, constants included (titles patch them in
++ * place); compared, not hashed, at every draw. */
++typedef struct { u32 ea, size, cap; int prog, n; u8* code; float (*k)[4]; } FPSeen;
++#define FP_SEEN 4096
++static FPSeen s_fp_seen[FP_SEEN];
++/* NULL when there is no whole program at `ea`. */
++static const FPSeen* fp_seen(u32 ea)
++{
++    extern uint8_t* vm_base;
++    FPSeen* p = &s_fp_seen[(ea * 0x9E3779B1u) >> 20];
++    if (p->ea == ea && p->size && !memcmp(p->code, vm_base + ea, p->size)) return p;
++    u32 hash;
++    const u32 size = rsx_fp_scan(vm_base + ea, VP_FP_MAX_BYTES, &hash);
++    p->size = 0;
++    if (!size) return NULL;
++    if (size > p->cap) {
++        free(p->code); free(p->k);
++        p->code = (u8*)malloc(size); p->k = malloc(size); p->cap = p->code && p->k ? size : 0;
++        if (!p->cap) { free(p->code); free(p->k); p->code = NULL; p->k = NULL; return NULL; }
++    }
++    memcpy(p->code, vm_base + ea, size);       /* everything below is about this copy */
++    p->prog = fp_prog_of(p->code, size);
++    if (p->prog < 0) return NULL;
++    p->n = rsx_fp_extract_consts(p->code, size, &p->k[0][0], VP_FP_MAX_CONSTS);
++    p->ea = ea; p->size = size;
++    return p;
++}
+ 
+ static void dr_fp_variant(const D3D12DrawRecord* dr, FPVariant* v)
+ {
+@@ -3815,7 +3848,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+ {
+     const rsx_state* st = s_d3d.current_rsx_state;
+-    if (dr) { dr->fp_prog = fp_prog(dr->fp_addr); dr->vpc_slot = slot; }
++    /* RSX_FP_KEEP=0: read the program anew for every draw. */
++    static int keep = -1;
++    if (keep < 0) { const char* e = getenv("RSX_FP_KEEP"); keep = e ? atoi(e) != 0 : 1; }
++    const u32 fea = dr ? dr_fp_ea(dr->fp_addr) : 0;
++    const FPSeen* fp = keep && fea ? fp_seen(fea) : NULL;
++    if (dr) { dr->fp_prog = fp ? fp->prog : fp_prog(dr->fp_addr); dr->vpc_slot = slot; }
+     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
+     /* b1: the program's inline constants, then fp_alpha (alpha reference, window
+      * height when WPOS counts from the bottom, pixel centre bias). Read from the
+@@ -3824,8 +3862,8 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+         extern uint8_t* vm_base;
+         float* fk = (float*)((char*)s_d3d.vp_fpcb_mapped
+             + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_FPCB_STRIDE);
+-        const u32 foff = dr_fp_ea(dr->fp_addr);
+-        int n = foff ? rsx_fp_extract_consts(vm_base + foff, VP_FP_MAX_BYTES, fk, VP_FP_MAX_CONSTS) : 0;
++        int n = fp ? fp->n : fea ? rsx_fp_extract_consts(vm_base + fea, VP_FP_MAX_BYTES, fk, VP_FP_MAX_CONSTS) : 0;
++        if (fp && n) memcpy(fk, fp->k, (size_t)n * 16);
+         float* alpha = fk + (n ? n : 1) * 4;
+         alpha[0] = rsx_fp_alpha_ref(st->alpha_ref, st->surface_format & 0x1Fu);
+         alpha[1] = ((st->shader_window >> 12) & 0xFu) ? (float)(st->shader_window & 0xFFFu) : 0.0f;
+-- 
+2.56.1.windows.1
+

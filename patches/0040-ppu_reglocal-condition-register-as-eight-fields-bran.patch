@@ -1,0 +1,366 @@
+From a3345be13ec2d2e5d7bcb74f3a56743b6ac78494 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:53:19 +0100
+Subject: [PATCH 40/58] ppu_reglocal: condition register as eight fields,
+ branches test the compare itself
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/ppu_reglocal.py      | 111 ++++++++++++++++++++++++++++++++++---
+ tools/test_ppu_reglocal.py |  98 ++++++++++++++++++++++++++++++--
+ 2 files changed, 195 insertions(+), 14 deletions(-)
+
+diff --git a/tools/ppu_reglocal.py b/tools/ppu_reglocal.py
+index 3d669d55..f3bcd12a 100644
+--- a/tools/ppu_reglocal.py
++++ b/tools/ppu_reglocal.py
+@@ -13,6 +13,12 @@ _v2, _cr ...), and *ctx holds them only where somebody else can look:
+           its first use, or on the way into a block that expects it in its
+           local (for a loop without calls that is the way in, not each pass).
+ 
++The condition register is kept as its eight 4-bit fields (_k0 .. _k7): a compare
++then replaces a local instead of merging four bits into a word that all of the
++function shares, and one whose result nobody reads costs nothing. A branch right
++after a compare tests the compare's operands (crsplit). Function bodies with a
++use of the register that crsplit does not know keep it whole, as _cr.
++
+ What does not change: guest memory accesses, their order, fences, lwarx/stwcx.
+ state, lr, fpscr. While a function runs, *ctx may lag behind; only diagnostics
+ that dump registers from inside a load or store can see that.
+@@ -22,7 +28,7 @@ is not known makes the function stay as it was (localize returns None).
+ """
+ import re
+ 
+-_REG = re.compile(r"ctx->(gpr|fpr|vr)\[(\d+)\]|ctx->(cr|ctr|xer|vscr)\b")
++_REG = re.compile(r"ctx->(gpr|fpr|vr|crf)\[(\d+)\]|ctx->(cr|ctr|xer|vscr)\b")
+ # A register picked at run time (lswi, stswi), or any other use of a register file.
+ _ANYREG = re.compile(r"\bctx->(?:gpr|fpr|vr)\b(?!\[\d+\])")
+ _BARE = re.compile(r"\bctx\b(?!->)")
+@@ -31,7 +37,8 @@ _GOTO = re.compile(r"\bgoto (loc_\w+);")
+ _ASSIGN = re.compile(r"\s*(?:[-+*/|&^%]|<<|>>)?=(?!=)")
+ _COND = re.compile(r"\b(?:if|for|while|switch|case|else)\b|\?|&&|\|\|")
+ _COMMENT = re.compile(r"/\*.*?\*/")
+-_TYPE = {"g": "uint64_t", "f": "double", "v": "ppu_vr", "cr": "uint32_t", "ctr": "uint64_t",
++_CTL = re.compile(r"\b(?:if|for|while|switch|case|else)\b")
++_TYPE = {"k": "uint32_t", "g": "uint64_t", "f": "double", "v": "ppu_vr", "cr": "uint32_t", "ctr": "uint64_t",
+          "xer": "uint32_t", "vscr": "uint32_t"}
+ # Helpers whose first argument is the only one written.
+ _DEST_FIRST = re.compile(r"\b(?:vmx_\w+|memcpy|vm_raw_ld16)\(\s*(?:\([^()]*\)\s*)?&?$")
+@@ -40,7 +47,7 @@ _PTR_DECL = re.compile(r"\bu?int\d+_t\s*\*\s*(\w+)\s*=\s*\(\s*u?int\d+_t\s*\*\s*
+ 
+ 
+ def _key(m):
+-    return ({"gpr": "g", "fpr": "f", "vr": "v"}[m[1]] + m[2]) if m[1] else m[3]
++    return ({"gpr": "g", "fpr": "f", "vr": "v", "crf": "k"}[m[1]] + m[2]) if m[1] else m[3]
+ 
+ 
+ def _mem(k):
+@@ -59,6 +66,85 @@ def _sub(s):
+     return _REG.sub(lambda m: _loc(_key(m)), s)
+ 
+ 
++def _sh(k):
++    """Where a condition field sits in ctx->cr."""
++    return 28 - 4 * int(k[1:])
++
++
++_CR_FIELD = re.compile(r"ctx->cr = \(ctx->cr & (?:~\(0xFu << (\d+)\)|~0x(F0*)u|0x(F*0F*)u)\) \| \((cr_val|field|_c6?) << (\d+)\);")
++_CR_BITOP = re.compile(r"ctx->cr = \(ctx->cr & ~\(1u << \((\d+) - (\d+)\)\)\) \| \((\([ab10~&|^ ()]+\)) << \(\1 - \2\)\);")
++_CR_MTCRF = re.compile(r"ctx->cr = \(ctx->cr & 0x([0F]{8})u\) \| \(\(uint32_t\)(ctx->gpr\[\d+\]) & 0x([0F]{8})u\);")
++_CR_STCX = "ctx->cr = (ctx->cr & ~(0xFu << 28)) | (_sc ? (2u << 28) : 0u) | ((ctx->xer >> 31) << 28);"
++_CR_BIT = re.compile(r"\(ctx->cr >> (?:\((\d+) - (\d+)\)|(\d+))\) & 1\b")
++_CR_CMP = re.compile(r"^\{ (u?int64_t|double) a = ([^;]*); \1 b = ([^;]*); uint32_t cr_val = (?:\(a != a \|\| b != b\) \? 1 : \(a < b\) \? 8 : "
++                     r"\(a > b\) \? 4 : 2|\(\(a < b\) \? 8 : \(a > b\) \? 4 : 2\) \| \(\(ctx->xer >> 31\) & 1u\)); ctx->crf\[(\d)\] = cr_val; \}$")
++_CR_REC = re.compile(r"\{ int64_t _r = \(int64_t\)(ctx->gpr\[\d+\]); uint32_t _c = \(_r < 0\) \? 8u : \(_r > 0\) \? 4u : 2u; "
++                     r"_c \|= \(uint32_t\)\(\(ctx->xer >> 31\) & 1u\); ctx->crf\[0\] = _c; \}$")
++_CR_TEST = re.compile(r"\(\(ctx->crf\[(\d)\] >> ([123])\) & 1\)")
++_CR_PASS = re.compile(r"^if \(.*\) (?:goto loc_\w+;|return;|\{ g_trampoline_fn = [^;{}]*; return; \})$")
++
++
++def _cr_word(mask):
++    return "(" + " | ".join(f"(ctx->crf[{k}] << {28 - 4 * k})" for k in range(8) if mask >> (28 - 4 * k) & 15) + ")"
++
++
++def crsplit(lines):
++    """The lines with ctx->cr as its fields ctx->crf[0..7] (a name for this pass
++    only), or None if one uses the register in a form that is not known."""
++    def field(m):
++        s = int(m[5])
++        clear = 15 << int(m[1]) if m[1] else int(m[2], 16) if m[2] else 0xFFFFFFFF & ~int(m[3].rjust(8, "0"), 16)
++        return f"ctx->crf[{7 - s // 4}] = {m[4]};" if s % 4 == 0 and clear == 15 << s else m[0]
++
++    def bitop(m):
++        s = int(m[1]) - int(m[2])
++        k = f"ctx->crf[{7 - s // 4}]"
++        return f"{k} = ({k} & ~(1u << {s % 4})) | ({m[3]} << {s % 4});" if m[1] == "31" and 0 <= s else m[0]
++
++    def mtcrf(m):
++        keep, new = int(m[1], 16), int(m[3], 16)
++        if keep ^ new != 0xFFFFFFFF:
++            return m[0]
++        return " ".join(f"ctx->crf[{k}] = ((uint32_t){m[2]} >> {28 - 4 * k}) & 15u;" for k in range(8) if new >> (28 - 4 * k) & 15)
++
++    def bit(m):
++        s = int(m[3]) if m[3] else int(m[1]) - int(m[2])
++        return f"(ctx->crf[{7 - s // 4}] >> {s % 4}) & 1" if 0 <= s < 32 else m[0]
++    out, last = [], None                              # last: (field, type, a, b) of a compare that still stands
++    for raw in lines:
++        if "ctx->cr" not in raw:
++            t = _COMMENT.sub("", raw).strip()
++            if t:
++                last = None
++            out.append(raw)
++            continue
++        s = _CR_FIELD.sub(field, raw)
++        s = _CR_BITOP.sub(bitop, s)
++        s = _CR_MTCRF.sub(mtcrf, s)
++        s = s.replace(_CR_STCX, "ctx->crf[0] = (_sc ? 2u : 0u) | (ctx->xer >> 31);")
++        s = re.sub(r"ctx->cr = \(uint32_t\)(ctx->gpr\[\d+\]);", lambda m: mtcrf([0, "00000000", m[1], "FFFFFFFF"]), s)
++        s = _CR_BIT.sub(bit, s)
++        s = re.sub(r"\(ctx->cr >> (0|4|8|12|16|20|24|28)\) & 0xF\b", lambda m: f"ctx->crf[{7 - int(m[1]) // 4}]", s)
++        s = re.sub(r"= ctx->cr & 0x([0F]*F[0F]*)u;", lambda m: f"= {_cr_word(int(m[1], 16))};", s)
++        s = re.sub(r"= ctx->cr;", f"= {_cr_word(0xFFFFFFFF)};", s)
++        if re.search(r"ctx->cr\b", s):
++            return None
++        t = _COMMENT.sub("", s).strip()
++        if _CR_PASS.match(t):
++            if last:
++                def test(m):
++                    if m[1] != last[0]:
++                        return m[0]
++                    op = {"3": "<", "2": ">", "1": "=="}[m[2]]
++                    return f"(({last[1]})({last[2]}) {op} ({last[1]})({last[3]}))"
++                s = _CR_TEST.sub(test, s)
++        else:
++            m, r = _CR_CMP.match(t), _CR_REC.search(t)
++            last = (m[4], m[1], m[2], m[3]) if m else ("0", "int64_t", f"(int64_t){r[1]}", "0") if r else None
++        out.append(s)
++    return out
++
++
+ def _order(ks):
+     return sorted(ks, key=lambda k: (k[0], int(k[1:])) if k[-1].isdigit() else ("~" + k, 0))
+ 
+@@ -67,7 +153,7 @@ def _access(s):
+     """(used, written, killed) of plain code. `killed`: overwritten in full
+     before any read, whichever way the line runs."""
+     used, written, seen = set(), set(), {}
+-    cond = _COND.search(s)
++    cond, ctl = _COND.search(s), _CTL.search(s)
+     for m in _REG.finditer(s):
+         k, before, after = _key(m), s[:m.start()], s[m.end():]
+         full = False
+@@ -94,7 +180,8 @@ def _access(s):
+             else:
+                 written.add(k)
+         if k not in seen:
+-            seen[k] = full and not cond
++            # a condition field is only ever assigned by a statement of its own
++            seen[k] = full and not (ctl if k[0] == "k" else cond)
+         if not seen[k]:
+             used.add(k)
+     # `used` holds a register from its first mention on, unless that one kills it
+@@ -179,7 +266,7 @@ def localize(lines):
+     the closing one, PPU_MM_SNAP included). Returns the new lines, or None when
+     the function has a form this pass does not know."""
+     P = []
+-    for raw in lines:
++    for raw in crsplit(lines) or lines:
+         if not raw.strip() or raw.strip() == "PPU_MM_SNAP":
+             continue
+         if raw.lstrip().startswith("#") or raw.count("{") != raw.count("}"):
+@@ -285,8 +372,16 @@ def localize(lines):
+         return r
+     fix(range(n), dirt)
+ 
+-    load = lambda v: " ".join(f"{_loc(k)} = {_mem(k)};" for k in names(v))
+-    store = lambda v: " ".join(f"{_mem(k)} = {_loc(k)};" for k in names(v))
++    def load(v):
++        return " ".join(f"{_loc(k)} = {_mem(k)};" if k[0] != "k" else f"{_loc(k)} = (ctx->cr >> {_sh(k)}) & 15u;" for k in names(v))
++
++    def store(v):
++        crf = [k for k in names(v) if k[0] == "k"]
++        r = [f"{_mem(k)} = {_loc(k)};" for k in names(v) if k[0] != "k"]
++        if crf:
++            old = f"(ctx->cr & 0x{0xFFFFFFFF & ~sum(15 << _sh(k) for k in crf):08X}u) | " if len(crf) < 8 else ""
++            r.append(f"ctx->cr = {old}" + " | ".join(f"({_loc(k)} << {_sh(k)})" for k in crf) + ";")
++        return " ".join(r)
+ 
+     def edge(i, js):                                 # what the ways from i to js have to do
+         a = b = 0
+diff --git a/tools/test_ppu_reglocal.py b/tools/test_ppu_reglocal.py
+index fd647662..e1798c85 100644
+--- a/tools/test_ppu_reglocal.py
++++ b/tools/test_ppu_reglocal.py
+@@ -13,6 +13,12 @@ REGLOCAL_LIFT=<file.cpp of a lift without --reg-locals> does the same with the
+ functions of a real title: each is run against its rewritten form, all calls,
+ transfers and guest memory accesses replaced by ones that record what they see,
+ from random registers and memory, until it returns or has taken 4000 steps.
++REGLOCAL_FLAGS replaces the default compiler flags of that test ("-O1
++-march=x86-64-v3"), to build it the way a port does.
++
++V3_LIFT=<file.cpp of a lift> compares compiler flags instead: the functions as
++they are, built for SSE4.1 and for x86-64-v3 (V3_FLAGS: other flags for the
++second build), must leave the same traces.
+ 
+ The rewritten C is also compiled with -Wconditional-uninitialized (clang), so
+ a local that some path reads before it holds its register is an error.
+@@ -84,8 +90,43 @@ def body(rng):
+         n = rng.randrange(8) * 4
+         return (f"{{ int64_t a = (int32_t){g()}; int64_t b = (int64_t){rng.choice([g(), '3'])}; uint32_t cr_val = ((a < b) ? 8 : (a > b) ? 4 : 2)"
+                 f" | ((ctx->xer >> 31) & 1u); ctx->cr = (ctx->cr & ~(0xFu << {n})) | (cr_val << {n}); }}")
++
++    def fcmp():
++        n = rng.randrange(8) * 4
++        return (f"{{ double a = {f()}; double b = {f()}; uint32_t cr_val = (a != a || b != b) ? 1 : (a < b) ? 8 : (a > b) ? 4 : 2; "
++                f"ctx->cr = (ctx->cr & ~(0xFu << {n})) | (cr_val << {n}); }}")
++
++    def rec():
++        x = rng.choice([g(), "ctx->gpr[3]"])
++        return (f"{x} = {g()} | {g()}; {{ int64_t _r = (int64_t){x}; uint32_t _c = (_r < 0) ? 8u : (_r > 0) ? 4u : 2u; _c |= (uint32_t)((ctx->xer >> 31) & 1u); "
++                "ctx->cr = (ctx->cr & 0x0FFFFFFFu) | (_c << 28); }")
++
++    def crop():
++        d, a, b = (rng.randrange(32) for _ in range(3))
++        x = rng.choice(["(~(a | b) & 1)", "(a | b)", "(a & b)", "(a ^ b)", "(a & (~b & 1))"])
++        return (f"{{ uint32_t a = (ctx->cr >> (31 - {a})) & 1; uint32_t b = (ctx->cr >> (31 - {b})) & 1; "
++                f"ctx->cr = (ctx->cr & ~(1u << (31 - {d}))) | ({x} << (31 - {d})); }}")
++
++    def mtcrf():
++        m = sum(15 << 4 * k for k in range(8) if rng.random() < .3)
++        return f"ctx->cr = (ctx->cr & 0x{m ^ 0xFFFFFFFF:08X}u) | ((uint32_t){g()} & 0x{m:08X}u);"
++
++    def mcrf():
++        a, b = rng.randrange(8) * 4, rng.randrange(8) * 4
++        return f"{{ uint32_t field = (ctx->cr >> {a}) & 0xF; ctx->cr = (ctx->cr & ~(0xFu << {b})) | (field << {b}); }}"
++
++    def cmpbr(i):
++        """A compare and the branches on its field, as compilers emit them."""
++        c = rng.choice([cmp, fcmp, rec])()
++        n = int(re.search(r"(?:cr_val|_c) << (\d+)\);", c)[1])
++        b = lambda: (lambda t: rng.choice([t, f"(!{t})"]))(f"((ctx->cr >> {n + rng.randrange(4)}) & 1)")
++        return "\n".join([c] + [f"if ({b()}) " + (rng.choice([f"goto {rng.choice(labels[i:])};", "return;"]) if i < nl else "return;") for _ in range(rng.randint(1, 2))])
+     r = lambda: rng.randrange(5)
+     plain = [
++        fcmp, rec, crop, crop, mtcrf, mcrf, lambda: f"{g()} = ctx->cr;", lambda: f"{g()} = ctx->cr & 0x{15 << 4 * rng.randrange(8):08X}u;",
++        lambda: f"ctx->cr = (uint32_t){g()};",
++        lambda: f"{{ uint32_t _c6 = vmx_vcmpeqfp(&{v()}, &{v()}, &{v()}); ctx->cr = (ctx->cr & ~0xF0u) | (_c6 << 4); }}",
++        lambda: f"{{ uint64_t ea = {g()}; int _sc = (ctx->gpr[5] == (uint32_t)ea) && (ea & 1); ctx->cr = (ctx->cr & ~(0xFu << 28)) | (_sc ? (2u << 28) : 0u) | ((ctx->xer >> 31) << 28); }}",
+         lambda: f"{g()} = {g()} + {g()};", lambda: f"{g()} = {g()} + (int64_t)({rng.randrange(-99, 99)});",
+         lambda: f"{g()} = (int64_t)(int32_t)({rng.randrange(999)});", lambda: f"{g()} = vm_read32({ea()});",
+         lambda: f"{g()} = vm_read64({ea()});", lambda: f"vm_write32({ea()}, {g()});", lambda: f"vm_write64({ea()}, {g()});",
+@@ -112,6 +153,7 @@ def body(rng):
+         lambda: f"if ({bit()}) {g()} = {g()};", lambda: f"{g()} = {bit()} ? {g()} : 7;",
+     ]
+     flow = [
++        cmpbr, cmpbr, cmpbr, cmpbr,
+         lambda i: call(), lambda i: call(), lambda i: "lv2_syscall(ctx);",
+         lambda i: f"if ({bit()}) goto {rng.choice(labels[i:] or labels[-1:])};" if i < nl else "/* nop */;",
+         lambda i: f"if ({bit()} && go()) goto {rng.choice(labels)};",
+@@ -128,7 +170,7 @@ def body(rng):
+             s = rng.choice(plain)() if rng.random() < .75 else rng.choice(flow)(i)
+             if "_cs_" in s and i:            # a declaration may not be jumped over
+                 continue
+-            out.append("        " + s)
++            out += ["        " + x for x in s.split("\n")]
+         k = rng.random()
+         if i < nl:
+             if k < .08:
+@@ -287,15 +329,24 @@ int main(void) {
+     printf("%d functions, %d differ; runs to the end %ld, stopped %ld\n", n, bad, done / 2, cut / 2); return bad != 0; }
+ """
+ 
++TRACE_MAIN = r"""
++int main(void) {
++    static ppu_context c; const int n = sizeof refT / sizeof *refT;
++    for (int i = 0; i < n; i++) for (int k = 1; k <= 16; k++) {
++        run(refT[i], &c, 77ull * i + k); printf("%s seed %d %016llx\n", nameT[i], k, (unsigned long long)trace); }
++    printf("%d functions; runs to the end %ld, stopped %ld\n", n, done, cut); return 0; }
++"""
++
+ 
+-def build_lift(path):
+-    """One C++ file with every function of a lifted source in both forms."""
++def build_lift(path, both=True):
++    """One C++ file with every function of a lifted source in both forms, or
++    (both=False) as it is, in a program that prints the traces."""
+     text = Path(path).read_text(encoding="latin-1")
+     head = text[:re.search(r"^void func_", text, re.M).start()]
+     a, b, names, refused = [], [], [], 0
+     for m in re.finditer(r"^void (func_[0-9A-F]+)\(ppu_context\* ctx\) \{\n(.*?)^\}$", text, re.M | re.S):
+         x = m[2].rstrip("\n").split("\n")
+-        y = R.localize(x)
++        y = R.localize(x) if both else []
+         if y is None:
+             refused += bool(R._REG.search(m[2]))
+             continue
+@@ -312,7 +363,8 @@ def build_lift(path):
+     print(f"  {Path(path).name}: {len(names)} functions, {refused} refused by the pass")
+     # the switches of --insn-patches, which the port defines
+     guards = "".join(f"static int {g} = 1;\n" for g in sorted(set(re.findall(r"^extern int (\w+);", text, re.M)) & set(re.findall(r"if \((\w+)\)", text))))
+-    return head + LIFT + guards + "\n".join(a) + "\n" + "\n".join(b) + "\n" + tab + LIFT_RUN
++    run = LIFT_RUN if both else LIFT_RUN[:LIFT_RUN.index("int main")] + TRACE_MAIN
++    return head + LIFT + guards + "\n".join(a) + "\n" + "\n".join(b) + "\n" + tab + run
+ 
+ 
+ def test_lifted_file():
+@@ -325,7 +377,8 @@ def test_lifted_file():
+     with tempfile.TemporaryDirectory() as td:
+         c, exe = Path(td) / "t.cpp", Path(td) / ("t.exe" if os.name == "nt" else "t")
+         c.write_text(build_lift(path), encoding="latin-1")
+-        r = subprocess.run([cc, "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-march=x86-64-v3", "-I" + str(Path(path).parent),
++        r = subprocess.run([cc, "-w", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off",
++                            *os.environ.get("REGLOCAL_FLAGS", "-O1 -march=x86-64-v3").split(), "-I" + str(Path(path).parent),
+                             "-I" + str(ROOT / "runtime" / "ppu"), "-o", str(exe), str(c)], capture_output=True, text=True)
+         assert r.returncode == 0, "does not build: " + (r.stderr + r.stdout)[:2500]
+         r = subprocess.run([str(exe)], capture_output=True, text=True)
+@@ -333,6 +386,30 @@ def test_lifted_file():
+         assert r.returncode == 0, f"exit {r.returncode}"
+ 
+ 
++def test_lifted_file_v3():
++    path = os.environ.get("V3_LIFT")
++    if not path:
++        print("skip test_lifted_file_v3: V3_LIFT not set")
++        return
++    cc = shutil.which(os.environ.get("CXX", "clang++"))
++    assert cc, "needs clang++"
++    out = []
++    with tempfile.TemporaryDirectory() as td:
++        c = Path(td) / "t.cpp"
++        c.write_text(build_lift(path, both=False), encoding="latin-1")
++        for i, flags in enumerate(("-O2 -msse4.1", os.environ.get("V3_FLAGS", "-O2 -march=x86-64-v3 -DPPU_MM_FLAT"))):
++            exe = Path(td) / f"t{i}.exe"
++            r = subprocess.run([cc, "-w", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", *flags.split(), "-I" + str(Path(path).parent),
++                                "-I" + str(ROOT / "runtime" / "ppu"), "-o", str(exe), str(c)], capture_output=True, text=True)
++            assert r.returncode == 0, "does not build: " + (r.stderr + r.stdout)[:2500]
++            r = subprocess.run([str(exe)], capture_output=True, text=True)
++            assert r.returncode == 0, f"exit {r.returncode}"
++            out.append(r.stdout.splitlines())
++    diff = sorted({a.split()[0] for a, b in zip(*out) if a != b})
++    print(f"  {Path(path).name}: {out[0][-1]}; {len(diff)} functions differ")
++    assert len(out[0]) == len(out[1]) and not diff, f"differ: {diff[:12]}"
++
++
+ def _f(*lines):
+     return R.localize(["    PPU_MM_SNAP"] + ["        " + x if not x.endswith(":") else x for x in lines])
+ 
+@@ -354,6 +431,15 @@ def test_call_sees_every_write():
+     assert re.search(r"_g4 = ctx->gpr\[4\];\s+_g6 = _g4;", after), out
+ 
+ 
++def test_compare_and_branch():
++    """The branch tests the operands; the field is a local of its own, merged into the register when it is needed there."""
++    out = "\n".join(_f("{ int64_t a = (int32_t)ctx->gpr[3]; int64_t b = (int64_t)0; uint32_t cr_val = ((a < b) ? 8 : (a > b) ? 4 : 2) | "
++                       "((ctx->xer >> 31) & 1u); ctx->cr = (ctx->cr & ~(0xFu << 0)) | (cr_val << 0); }",
++                       "if (((ctx->cr >> 1) & 1)) goto loc_00000010;", "ctx->gpr[4] = 1;", "loc_00000010:", "return;"))
++    assert "if (((int64_t)((int32_t)_g3) == (int64_t)((int64_t)0)))" in out and "_k7 = cr_val;" in out, out
++    assert "ctx->cr = (ctx->cr & 0xFFFFFFF0u) | (_k7 << 0);" in out, out
++
++
+ def test_unknown_forms_are_left_alone():
+     for bad in ("for (;;) {", "switch (_nonlocal_pc) {", "throw ppu_nonlocal_jump{ctx, (uint32_t)ctx->lr, ctx->gpr[1]};",
+                 "if (x) { if (ctx->gpr[3]) func_00000001(ctx); }", "goto loc_00000099;", "#ifdef X",
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,193 @@
+From e5978b3a452f266492311255519fa62ab8ca032d Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:20:43 +0100
+Subject: [PATCH 42/58] test_ppu_mm_flat: lifted stores against the real
+ GETLLAR/PUTLLC on another thread
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/test_ppu_flat_vs_putllc.c |  48 ++++++++++++++
+ tools/test_ppu_mm_flat.py       | 112 ++++++++++++++++++++++++++++++++
+ 2 files changed, 160 insertions(+)
+ create mode 100644 tests/test_ppu_flat_vs_putllc.c
+
+diff --git a/tests/test_ppu_flat_vs_putllc.c b/tests/test_ppu_flat_vs_putllc.c
+new file mode 100644
+index 00000000..24a38f33
+--- /dev/null
++++ b/tests/test_ppu_flat_vs_putllc.c
+@@ -0,0 +1,48 @@
++/* The SPU half of tools/test_ppu_mm_flat.py's two-thread check: the real
++ * GETLLAR and PUTLLC (spu_channels.c, spu_coherency.c) on one 128-byte line,
++ * the way an SPU program takes them. */
++#include <stdint.h>
++#include <string.h>
++#include <stdlib.h>
++#include "spu_context.h"
++
++uint32_t g_ww_lo, g_ww_hi, g_barrier_sync_watch;
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
++int g_resv_store_active;
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ppu_resv_break_line(uint32_t ea) { (void)ea; }
++void sys_event_queue_cancel_by_id(uint32_t id) { (void)id; }
++void sys_event_queue_uncancel_by_id(uint32_t id) { (void)id; }
++void spu_thread_publish_ctx(uint32_t tid, void* ctx) { (void)tid; (void)ctx; abort(); }
++unsigned long long ps3_ms_now(void) { return 0; }
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
++void ydkj_wake_all_event_flags(void) { abort(); }
++uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{ (void)ls; (void)a; (void)b; (void)c; (void)d; abort(); }
++
++void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
++
++static spu_context* s_c;
++
++static void wr(uint32_t ch, uint32_t v) { u128 x; memset(&x, 0, sizeof x); x._u32[0] = v; spu_wrch(s_c, ch, x); }
++
++void spu_side_init(void)
++{
++    s_c = (spu_context*)calloc(1, sizeof *s_c);
++    spu_context_init(s_c, 0);
++}
++
++/* GETLLAR `ea`, add one to the big-endian word at `at`, PUTLLC. 1 if it was committed. */
++int spu_side_add(uint32_t ea, uint32_t at)
++{
++    uint8_t* p = s_c->ls + 0x1000;
++    uint32_t v;
++    wr(MFC_LSA, 0x1000); wr(MFC_EAH, 0); wr(MFC_EAL, ea); wr(MFC_Size, 128); wr(MFC_TagID, 0);
++    wr(MFC_Cmd, 0xD0);
++    memcpy(&v, p + at, 4); v = __builtin_bswap32(__builtin_bswap32(v) + 1); memcpy(p + at, &v, 4);
++    wr(MFC_LSA, 0x1000); wr(MFC_EAH, 0); wr(MFC_EAL, ea); wr(MFC_Size, 128); wr(MFC_TagID, 0);
++    wr(MFC_Cmd, 0xB4);
++    return s_c->atomic_stat == 0;
++}
+diff --git a/tools/test_ppu_mm_flat.py b/tools/test_ppu_mm_flat.py
+index 318c0fcf..3e5fe02a 100644
+--- a/tools/test_ppu_mm_flat.py
++++ b/tools/test_ppu_mm_flat.py
+@@ -114,6 +114,118 @@ def test_flat_model_matches():
+     print(f"  {len(out[0]) - 1} accesses, {slow} out of line, same in both")
+ 
+ 
++
++THREADS = r"""
++#include <stdio.h>
++#include <stdlib.h>
++#include <thread>
++#include <atomic>
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <sys/mman.h>
++#endif
++#include "ppu_recomp.h"
++#undef vm_read8
++#undef vm_read16
++#undef vm_read32
++#undef vm_read64
++#undef vm_write8
++#undef vm_write16
++#undef vm_write32
++#undef vm_write64
++extern "C" {
++uint8_t* vm_base; int vm_inline_ok = 1, vm_inline_st_ok = 1; uint32_t ppu_vm_size = 0, ppu_hle_inject_base = 0x20000000u;
++uint32_t g_null_sweep_hi = 0;
++void spu_lockline_lock(void); void spu_lockline_unlock(void); void spu_coh_notify_write(uint32_t); int spu_coh_is_reserved(uint32_t);
++void spu_side_init(void); int spu_side_add(uint32_t ea, uint32_t at);
++/* VM_WRITE_COH of ppu_loader.cpp */
++static void put(uint32_t a, const void* s, size_t n) {
++    if (spu_coh_is_reserved(a)) { spu_lockline_lock(); memcpy(vm_base + a, s, n); spu_coh_notify_write(a); spu_lockline_unlock(); }
++    else memcpy(vm_base + a, s, n); }
++#define OUT(b, T, sw) T vm_read##b(uint64_t a) { T v; memcpy(&v, vm_base + (uint32_t)a, sizeof v); return sw(v); } \
++    void vm_write##b(uint64_t a, T v) { v = sw(v); put((uint32_t)a, &v, sizeof v); }
++OUT(8, uint8_t, ) OUT(16, uint16_t, __builtin_bswap16) OUT(32, uint32_t, __builtin_bswap32) OUT(64, uint64_t, __builtin_bswap64)
++}
++/* One thread adds to its word of a line with GETLLAR and PUTLLC, the other
++ * writes its own words of that line with lifted stores of every width. Each is
++ * the only writer of its words: a word that ever reads back as something else
++ * than its last store was overwritten by a commit that did not see the store,
++ * and a sum that is not the number of commits is the same the other way. */
++int main(int argc, char** argv) {
++    const uint32_t L = 0x30000080u; const unsigned COMMITS = 200000;
++#ifdef _WIN32
++    vm_base = (uint8_t*)VirtualAlloc(0, (1ull << 32) + 65536, MEM_RESERVE, PAGE_NOACCESS);
++    VirtualAlloc(vm_base + (L & ~0xFFFFu), 0x20000, MEM_COMMIT, PAGE_READWRITE);
++#else
++    vm_base = (uint8_t*)mmap(0, (1ull << 32) + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++#endif
++    if (!vm_base) return 2;
++    spu_side_init();
++    unsigned done = spu_side_add(L, 64), tries = 1;      /* the line is marked from here on */
++    if (argc > 1) g_vm_st_slow[L >> 7] = 0;              /* planted fault: the flat stores no longer see the mark */
++    std::atomic<int> stop{0}, go{0};
++    std::thread spu([&] { go = 1; while (done < COMMITS) { done += spu_side_add(L, 64); tries++; } stop = 1; });
++    while (!go) { }
++    const ppu_mm m = ppu_mm_take(); unsigned long long lost = 0, stores = 0; uint32_t i = 0;
++    do {
++        i++;
++        vm_write32_mm(&m, L, i); vm_write64_mm(&m, L + 8, i * 0x100000001ull); vm_write16_mm(&m, L + 100, (uint16_t)i); vm_write8_mm(&m, L + 127, (uint8_t)i);
++        stores += 4;
++        for (int k = 0; k < (int)(i & 63); k++)
++            lost += (vm_read32_mm(&m, L) != i) + (vm_read64_mm(&m, L + 8) != i * 0x100000001ull) + (vm_read16_mm(&m, L + 100) != (uint16_t)i) + (vm_read8_mm(&m, L + 127) != (uint8_t)i);
++    } while (!stop);
++    spu.join();
++    lost += (vm_read32_mm(&m, L) != i) + (vm_read64_mm(&m, L + 8) != i * 0x100000001ull) + (vm_read16_mm(&m, L + 100) != (uint16_t)i) + (vm_read8_mm(&m, L + 127) != (uint8_t)i);
++    printf("commits %u, SPU word %u, lost stores %s\n", done, vm_read32_mm(&m, L + 64), lost ? "yes" : "no");
++    fprintf(stderr, "%u of %u tries committed, %llu stores, %llu wrong reads\n", done, tries, stores, lost);
++    return 0; }
++"""
++
++
++def test_stores_against_putllc():
++    """Lifted stores on one thread, the real GETLLAR/PUTLLC of the SPU runtime on
++    another, the same line: nothing is lost, flat model or not. The first
++    reservation of a line is made before the threads start: a store on its way
++    while a line gets its first mark is outside both models."""
++    cxx = shutil.which(os.environ.get("CXX", "clang++"))
++    cc = shutil.which(os.environ.get("CC", "clang"))
++    if cxx is None or cc is None:
++        if os.environ.get("CI"):
++            raise SystemExit("FAIL: no clang found")
++        print("skip test_stores_against_putllc: no clang")
++        return
++    root = ROOT
++    spu = root / "runtime" / "spu"
++    units = [root / "tests" / "test_ppu_flat_vs_putllc.c", root / "runtime" / "platform" / "win32_compat.c"] + [spu / f"{n}.c" for n in (
++        "spu_channels spu_drain spu_lockstep spu_coherency spu_workload spurs_policy spurs_job spu_tsp_weak spu_vm_pagemap spurs_policy_blob_weak spu_interp".split())]
++    inc = [f"-I{root / d}" for d in ("include", "runtime/spu", "runtime/platform", "runtime/ppu", "runtime/memory", "runtime/syscalls")]
++    flags = os.environ.get("PPU_TEST_FLAGS", "-msse4.1").split()
++    want = "commits 200000, SPU word 200000, lost stores no"
++    env = {k: v for k, v in os.environ.items() if not k.startswith(("SPU_", "SPURS_", "PS3"))}
++    with tempfile.TemporaryDirectory() as td:
++        td = Path(td)
++        (td / "ppu_recomp.h").write_text(L.PPULifter().emit_header())
++        (td / "t.cpp").write_text(THREADS)
++        objs = []
++        for u in units:
++            objs.append(str(td / (u.stem + ".o")))
++            r = subprocess.run([cc, "-std=gnu17", "-O2", "-w", "-fno-strict-aliasing", "-msse4.1", *inc, "-c", str(u), "-o", objs[-1]], capture_output=True, text=True)
++            assert r.returncode == 0, r.stderr[:2000]
++        for name, extra in (("full", []), ("flat", ["-DPPU_MM_FLAT"])):
++            exe = td / f"{name}.exe"
++            r = subprocess.run([cxx, "-std=gnu++20", "-O2", "-w", "-fno-strict-aliasing", *flags, *extra, *inc, "-o", str(exe), str(td / "t.cpp"), *objs,
++                                *([] if os.name == "nt" else ["-pthread", "-lm"])], capture_output=True, text=True)
++            assert r.returncode == 0, (r.stderr + r.stdout)[:4000]
++            r = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=120)
++            assert r.returncode == 0 and r.stdout.strip() == want, f"{name}: exit {r.returncode} {r.stdout.strip()}"
++            print(f"  {name}: {r.stdout.strip()}; {r.stderr.strip().splitlines()[-1]}")
++            if name == "flat":                            # the check can fail: without the line's mark stores do get lost
++                r = subprocess.run([str(exe), "unmarked"], capture_output=True, text=True, env=env, timeout=120)
++                print(f"  flat without the mark: {r.stdout.strip()}; {r.stderr.strip().splitlines()[-1]}")
++                assert "lost stores yes" in r.stdout, "the planted fault was not seen"
++
++
+ if __name__ == "__main__":
+     for name, fn in list(globals().items()):
+         if name.startswith("test_") and callable(fn):
+-- 
+2.56.1.windows.1
+

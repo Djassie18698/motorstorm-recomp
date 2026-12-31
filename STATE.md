@@ -1,8 +1,8 @@
-# State, 30 December 2026
+# State, 31 December 2026
 
 The game boots, runs its menus and races. A driven race (throttle held by a script) shows the right picture at
-1280x720, and the race clock keeps real time. Speed in a race on the development PC (Ryzen 7 9800X3D): 20 fps on the crowded
-start line, about 31 fps after it. The same stretch gave about 11 fps before the changes under "Speed and sound".
+1280x720, and the race clock keeps real time. Races are locked to 30 fps and keep that nearly all the time on the development PC
+(Ryzen 7 9800X3D, 16 threads); with 6 threads they do not yet. Figures under "Speed on 31 December".
 
 Works: menus, save data, bike screen, loading screen, race with 15 vehicles, sunlight and shadows, dust, motion blur,
 auto exposure, HUD, crash camera. No Direct3D error in the last runs.
@@ -35,7 +35,7 @@ Not done or not checked:
 
 - Disc: BCUS-98137 v01.00, in game/disc. EBOOT.elf SHA-256
   8e0abf4f611752f74f0f726f77f25e7bfef043c964451b96cffe5cf2089f3886.
-- Toolkit: ps3recomp e85647a3 plus patches/ (`git am patches/*.patch`).
+- Toolkit: ps3recomp e85647a3 plus patches/ (`git am --keep-cr patches/*.patch`).
 - `tools/lift.py` translates into generated/ (never published), `tools\build.bat 14` builds the port.
 - `sh tools/race.sh NAME 185 --shot 160` drives the menus into the first race and saves pictures in build/runs/NAME.
   `DRIVE="118:0x0200:80"` in front holds the throttle.
@@ -59,6 +59,37 @@ Not done or not checked:
   `sh tools/race.sh NAME 130 --set PERF=1 --set AUDIO_RATE=1` prints frames per second and the share of empty blocks ("silent").
   Loading screens count as silent. A sampling profiler on the sound thread makes gaps of its own: never read both from one run.
 - Checks: VTX_PLAN_CHECK=1 compares every vertex with the old way, SPU_DISPATCH_CACHE=shadow every function lookup.
+
+## Speed on 31 December (version 0.5.0)
+
+- The first race of every track as a very first start (empty shader cache, list of the first two tracks), normal 30 fps lock, test driver,
+  frames per second over 20 pictures. Start = the first 300 pictures. Other programs used 3 to 6 cores, at Coyote Rage 10.
+
+  | Track | start, mean / lowest | later, mean / lowest |
+  |---|---|---|
+  | The Grizzly | 29.8 / 28.9 | 30.0 / 28.5 |
+  | Coyote Rage | 29.1 / 23.5 | 29.9 / 24.5 |
+  | Rain God Mesa | 29.5 / 24.4 | 29.8 / 21.1 |
+  | The Mudpool | 30.0 / 29.9 | 29.5 / 16.6 |
+  | Rockhopper | 29.7 / 27.8 | 29.8 / 20.0 |
+  | Dust Devil | 29.4 / 24.0 | 29.8 / 20.7 |
+  | The Tenderizer | 29.7 / 26.0 | 29.9 / 26.0 |
+  | Sidewinder Gulch | 29.1 / 21.4 | race too short to say |
+
+  The list now has the pipelines of all eight (173); the other races of a track can still need a few new ones.
+- The Mudpool (15 vehicles, the heaviest), frames per second in the first 40 s / later: 22.1 / 28.9 in the morning, 29.9 / 30.0 with a
+  filled shader cache now. Lost sound there: up to 33% before, 0% now.
+- What made it faster: x86-64-v3 and one address check instead of up to six in the PPU code (PPU_MM_FLAT); guest registers in C
+  locals (`--reg-locals`); SPU floats truncated by the processor (SPU_FLOAT_RZ, needs AVX2 and FMA; the log says "on"); a pool of SPU
+  threads; SPU_MFC_LOOKUP_CACHE=1; the main thread sleeps until a flip is done instead of polling.
+- First start of a track: shaders, pipelines, texture heaps and upload buffers are made in the menus and the loading screen, from
+  shaders/list.txt: checksums, lengths and drawing states, nothing of the game. RSX_SHADER_LIST_OUT=file records such a list,
+  tools/check_shader_list.py checks and joins them. Pictures over 35 ms because of drawing or loading: first race 24 -> 1, The
+  Mudpool 45 -> 0. Later starts read data/shaders.
+- 6 threads (affinity 0x555 on the development PC), The Mudpool: 16.5 / 19.2 -> 26.3 / 27.9 fps. That test still had two vertex helpers
+  that a real 6-thread PC does not get (fixed since, not raced again), so expect less there.
+- Merged chunks and register locals for the SPU code gave no gain and are not used.
+- Two runs of the same program differ by up to 6 fps without the lock. Compare only races with about the same load from other programs.
 
 ## Stretched shapes on crowded start lines (fixed in 0.4.0)
 
@@ -84,7 +115,8 @@ fails, on the Direct3D libraries, which setup.py adds).
 - H and R registers are one storage: the motion vector is left in H0.xy and unpacked from R0.x.
 - Depth: 0xB0 textures compare; a pass with depth off must not take a depth surface (90 reflection faces a frame did).
 - The PPU reads the 64x64 exposure surface back (RSX_LAND_TARGETS=02A30480).
-- Tests: 43 of 43 toolkit CTests, 123 of 123 shader checks. The shader checks were not rerun after patches 0026 and 0027, the Python tests not after earlier changes.
+- Tests: 57 of 57 toolkit CTests; 187 of 192 Python tests (the other five failed before too: three need `cc`, test_ppu_ctr64 wants its own
+  Visual Studio environment, test_spu_program_pipeline fails on the starting commit as well). About 40 of them skip on Windows.
 
 ## Test driver
 

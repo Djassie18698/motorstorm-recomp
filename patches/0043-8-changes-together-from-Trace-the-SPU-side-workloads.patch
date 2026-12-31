@@ -1,0 +1,1946 @@
+From 9f4cca70d2f3bfa773b8f1991d09c8be6e01b74b Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:30:45 +0100
+Subject: [PATCH 43/58] 8 changes together, from: Trace the SPU side:
+ workloads, jobs, tasks and guest polls in PS3_FTRACE
+
+- Trace the SPU side: workloads, jobs, tasks and guest polls in PS3_FTRACE
+- SPU task pool on Windows too (PS3RECOMP_SPU_TASK_POOL=1)
+- spu_lifter: --reg-locals keeps guest registers in C locals inside a function
+- SPU MFC: a fence at the tag wait, and the lookup cache's test on Windows
+- spu_reglocal: a register chosen at run time sees all of the context
+- SPU single precision on x86-64: let the CPU truncate (SPU_FLOAT_RZ)
+- PS3_FLOAT_MODE_CHECK=1: does host or PPU code run in the SPU's rounding mode?
+- SPU_FLOAT_RZ on x86-64: enter the mode from a runtime built without AVX2
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/ps3emu/ps3_float_mode.h            |  68 ++++++
+ include/ps3emu/ps3_ftrace.h                |  12 +-
+ libs/spurs/cellSpurs.c                     |   9 +
+ runtime/ppu/ppu_hle.cpp                    |   2 +
+ runtime/ppu/ppu_loader.cpp                 |   4 +
+ runtime/spu/spu_channels.c                 |  74 ++++++-
+ runtime/spu/spu_dma.h                      |   5 +
+ runtime/spu/spu_helpers.h                  |  85 ++++++-
+ runtime/spu/spu_task_pool.h                |  96 ++++++--
+ runtime/spu/spu_workload.c                 |  89 +++++---
+ runtime/spu/tests/test_spu_float_est.c     |  15 +-
+ runtime/spu/tests/test_spu_float_exact.c   |  41 +++-
+ runtime/spu/tests/test_spu_float_rz_mode.c |  83 ++++++-
+ runtime/spu/tests/win32/pthread.h          |  35 +++
+ runtime/spu/tests/win32/sys/mman.h         |  11 +
+ tests/test_spu_task_pool.c                 |  34 ++-
+ tools/build_spu_workloads.py               |   5 +
+ tools/lift_jobmods.py                      |  12 +-
+ tools/ppu_reglocal.py                      |  11 +-
+ tools/spu_lifter.py                        |  17 ++
+ tools/spu_reglocal.py                      |  96 ++++++++
+ tools/test_spu_float_rz_mode.py            |  70 ++++--
+ tools/test_spu_mfc_lookup_cache.py         |   9 +-
+ tools/test_spu_reglocal.py                 | 246 +++++++++++++++++++++
+ tools/test_spu_task_pool.py                |  10 +-
+ 25 files changed, 1026 insertions(+), 113 deletions(-)
+ create mode 100644 include/ps3emu/ps3_float_mode.h
+ create mode 100644 runtime/spu/tests/win32/pthread.h
+ create mode 100644 runtime/spu/tests/win32/sys/mman.h
+ create mode 100644 tools/spu_reglocal.py
+ create mode 100644 tools/test_spu_reglocal.py
+
+diff --git a/include/ps3emu/ps3_float_mode.h b/include/ps3emu/ps3_float_mode.h
+new file mode 100644
+index 00000000..f5127399
+--- /dev/null
++++ b/include/ps3emu/ps3_float_mode.h
+@@ -0,0 +1,68 @@
++/*
++ * ps3recomp - does host or PPU code ever run in the SPU's rounding mode?
++ *
++ * With SPU_FLOAT_RZ an SPU run has the thread's MXCSR at round toward zero with
++ * denormals flushed. Everything else expects round to nearest. With
++ * PS3_FLOAT_MODE_CHECK=1 the entries into PPU code, HLE and system calls, the
++ * calls out of an SPU run, and the start and end of runs and of SPU tasks look at
++ * MXCSR and record each place where it is not what belongs there. Unset, a place
++ * costs one load and a branch. x86-64 only; elsewhere it does nothing.
++ *
++ *   PS3_FMODE_HOST("where")   the default mode belongs here
++ *   PS3_FMODE_SPU("where")    the SPU's mode belongs here
++ */
++#ifndef PS3EMU_FLOAT_MODE_H
++#define PS3EMU_FLOAT_MODE_H
++#if defined(__x86_64__) && defined(__clang__)
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define PS3_FMODE_SITES 32
++typedef struct { const char* where; uint64_t seen, wrong; } ps3_fmode_site;
++#if defined(_WIN32)
++#define PS3_FMODE_DEF __declspec(selectany)
++#else
++#define PS3_FMODE_DEF __attribute__((weak))
++#endif
++PS3_FMODE_DEF int g_ps3_fmode_on = -1;
++PS3_FMODE_DEF ps3_fmode_site g_ps3_fmode[PS3_FMODE_SITES] = {{0}};
++static inline __attribute__((noinline, cold, unused)) void ps3_fmode_look(const char* where, int spu)
++{
++    int on = __atomic_load_n(&g_ps3_fmode_on, __ATOMIC_RELAXED);
++    if (on < 0) {
++        const char* e = getenv("PS3_FLOAT_MODE_CHECK");
++        on = e && e[0] == '1';
++        __atomic_store_n(&g_ps3_fmode_on, on, __ATOMIC_RELAXED);
++    }
++    if (!on) return;
++    uint32_t v;
++    __asm__ volatile("stmxcsr %0" : "=m"(v));
++    const int bad = spu ? (v & 0xE040u) != 0xE040u : (v & 0xE040u) != 0;
++    ps3_fmode_site* s = 0;
++    for (int i = 0; i < PS3_FMODE_SITES; i++) {
++        const char* w = __atomic_load_n(&g_ps3_fmode[i].where, __ATOMIC_ACQUIRE);
++        if (!w && __atomic_compare_exchange_n(&g_ps3_fmode[i].where, &w, where, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) w = where;
++        if (w == where || !strcmp(w, where)) { s = &g_ps3_fmode[i]; break; }
++    }
++    if (!s) { fprintf(stderr, "[float-mode] table full, not recorded: %s\n", where); return; }
++    const uint64_t n = __atomic_add_fetch(&s->seen, 1, __ATOMIC_RELAXED);
++    const uint64_t b = bad ? __atomic_add_fetch(&s->wrong, 1, __ATOMIC_RELAXED) : __atomic_load_n(&s->wrong, __ATOMIC_RELAXED);
++    /* Every wrong one up to 8, then a count at powers of two, which also shows that the place is reached. */
++    if ((bad && b <= 8) || !(n & (n - 1)))
++        fprintf(stderr, "[float-mode] %s: %s, looked %llu times, wrong %llu (MXCSR %04X, caller %p)\n", bad ? "WRONG" : "ok", where,
++                (unsigned long long)n, (unsigned long long)b, v, __builtin_return_address(0));
++}
++#define PS3_FMODE_HOST(where) do { if (__builtin_expect(g_ps3_fmode_on != 0, 0)) ps3_fmode_look((where), 0); } while (0)
++#define PS3_FMODE_SPU(where)  do { if (__builtin_expect(g_ps3_fmode_on != 0, 0)) ps3_fmode_look((where), 1); } while (0)
++#ifdef __cplusplus
++}
++#endif
++#else
++#define PS3_FMODE_HOST(where) ((void)0)
++#define PS3_FMODE_SPU(where)  ((void)0)
++#endif
++#endif
+diff --git a/include/ps3emu/ps3_ftrace.h b/include/ps3emu/ps3_ftrace.h
+index b975293d..6eca436b 100644
+--- a/include/ps3emu/ps3_ftrace.h
++++ b/include/ps3emu/ps3_ftrace.h
+@@ -58,6 +58,14 @@ enum ps3_ft_kind {
+                               * complete; who = render passes, a = depth resolves | colour copies << 16,
+                               * b = 1 present / 0 flush */
+     PS3_FT_HLE         = 15, /* who = PPU tid, a = NID, b = guest lr: an HLE import call */
++    PS3_FT_WKL_QUEUE   = 16, /* who = SPU, a = wid, b = 1 requested / 0 idle probe: admitted -> its worker runs */
++    PS3_FT_WKL_RUN     = 17, /* who = SPU, a = wid, b = polls: one run of a policy module */
++    PS3_FT_JOB         = 18, /* who = SPU, a = lifted image, b = LS entry: one job inside a policy module
++                              * (PS3_FTRACE_JOB_LINK) */
++    PS3_FT_TASK_QUEUE  = 19, /* who = task id, a = taskset, b = image: dispatched -> its thread runs */
++    PS3_FT_TASK_RUN    = 20, /* who = task id, a = taskset, b = image */
++    PS3_FT_WKL_KICK    = 21, /* instant: the request line was written, a = its first word */
++    PS3_FT_GUEST_WAIT  = 22, /* who = PPU tid, a, b = the port's own: a guest function that polls memory */
+ };
+ 
+ /* selectany (a COMDAT "any": one definition kept, every object sees the same
+@@ -93,7 +101,9 @@ static inline uint64_t ps3_ft_now(void)
+ #ifdef _WIN32
+     LARGE_INTEGER c, f;
+     QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
+-    return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
++    /* whole numbers: an SPU run calls this in the SPU's rounding mode */
++    const uint64_t n = (uint64_t)c.QuadPart, q = (uint64_t)f.QuadPart;
++    return n / q * 1000000000ull + n % q * 1000000000ull / q;
+ #else
+     struct timespec ts;
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 1d3c7272..b465c2ae 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -16,6 +16,7 @@
+ #include "spu_coherency.h"  /* spu_coh_watch: the request-line store wake */
+ #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
++#include "ps3emu/ps3_ftrace.h"
+ #include "ps3emu/ps3_tprof.h"    /* PS3_TPROF: in-process samples of the SPU workers */
+ #include <stdio.h>
+ #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
+@@ -475,6 +476,7 @@ struct SpursPmSlot {
+     /* PS3RECOMP_SPURS_WORKER_WAKE=1: this worker's own wake, so a dispatch
+      * wakes only the slot it filled (spurs_worker_cv). */
+     CONDITION_VARIABLE wake;
++    uint64_t ft_admit; u32 ft_kicked;   /* PS3_FTRACE: when and why it was filled */
+ };
+ static struct SpursInst {
+     u32 ea, nspus;
+@@ -544,6 +546,8 @@ static void spurs_request_line_written(void* opaque)
+ {
+     struct SpursInst* si = (struct SpursInst*)opaque;
+     if (t_spurs_scheduler_write) return;
++    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
++                       ps3_ft_span(PS3_FT_WKL_KICK, 0, vm_read32(si->ea), vm_read32(si->ea + 4), t, t); }
+     /* A pending kick has its wake already: the coordinator either sleeps with
+      * that wake on its way or checks the kick before it sleeps again. */
+     if (!__atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL))
+@@ -2154,10 +2158,14 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+         if (si->stopping && !slot->busy) break;
+         t_spurs_scheduler_write = 0;   /* the module's own writes are requests */
+         ReleaseSRWLockExclusive(&si->lock);
++        const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
++        const u32 ft_wid = slot->wid;
++        if (ft_t0) ps3_ft_span(PS3_FT_WKL_QUEUE, slot->spu_num, ft_wid, slot->ft_kicked, slot->ft_admit, ft_t0);
+         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
+                               slot->data, slot->wid, slot->ea, slot->spu_num);
+         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
+         unsigned polls = g_spurs_pm_polls;
++        if (ft_t0) ps3_ft_span(PS3_FT_WKL_RUN, slot->spu_num, ft_wid, polls, ft_t0, ps3_ft_now());
+         AcquireSRWLockExclusive(&si->lock);
+         t_spurs_scheduler_write = 1;   /* the bookkeeping below */
+         u32 wid = slot->wid;
+@@ -2248,6 +2256,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 slot->pm_size = s_workloads[wid].sizePm;
+                 slot->data = vm_read64(ea + wkl_info_off(wid) + 8);
+                 slot->wid = wid; slot->ea = ea;
++                if (PS3_FT_ON()) { slot->ft_admit = ps3_ft_now(); slot->ft_kicked = (u32)kicked; }
+                 si->active[wid]++;
+                 spu_lockline_lock();
+                 wkl_count_set(ea, SPURS_WKL_CURCONT, wid, si->is2, si->active[wid]);
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 14e411eb..6ec74422 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -21,6 +21,7 @@
+ #include "ppu_recomp.h"   /* ppu_context */
+ #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
+ #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
++#include "ps3emu/ps3_float_mode.h"
+ #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: spans of HLE import calls */
+ #include <stdlib.h>       /* getenv */
+ #include <stdint.h>
+@@ -320,6 +321,7 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
+ extern "C" uint32_t ppu_prof_resolve_host(void* ra);
+ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+ {
++    PS3_FMODE_HOST("HLE call");
+     if (const hle_fast_fn f = hle_fast(nid)) {
+         /* The lifted import stub does not save r2, but its caller still runs
+          * ld r2,0x28(r1) after the call. The full path's _TocGuard writes the
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 1987c24a..7ed7cdbb 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -36,6 +36,7 @@
+ #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
+ #include "ppu_recomp.h"
+ #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
++#include "ps3emu/ps3_float_mode.h"
+ #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
+ #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
+ #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
+@@ -2801,6 +2802,7 @@ static inline int icall_plain(ppu_context* ctx)
+ 
+ extern "C" void ps3_indirect_call(ppu_context* ctx)
+ {
++    PS3_FMODE_HOST("PPU indirect call");
+     if (icall_plain(ctx)) return;
+     static int on = -1;
+     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
+@@ -3434,6 +3436,7 @@ static uint64_t s_gpio_dev[8] = { 0 };
+ 
+ extern "C" void lv2_syscall(ppu_context* ctx)
+ {
++    PS3_FMODE_HOST("lv2 syscall");
+     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
+      * waiting for a store watch to fire. Armed here because lv2_syscall runs
+      * early and unconditionally; used to measure how far a guest block clear
+@@ -4234,6 +4237,7 @@ extern "C" int ppu_guest_call_ct_checked(uint32_t code, uint32_t toc,
+                                       uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
+                                       uint64_t* result)
+ {
++    PS3_FMODE_HOST("host calls a PPU function");
+     if (!result) return 0;
+     *result = 0;
+     if (!code) return 0;
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index fcbd5061..269a2b92 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -14,7 +14,12 @@
+ 
+ #include "spu_dma.h"
+ #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
+-#include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
++#include "ps3emu/ps3_float_mode.h"
++#define SPU_HELPERS_NO_FLOAT          /* this file enters the mode and does no SPU arithmetic itself */
++#include "spu_helpers.h"
++#if defined(__GNUC__) || defined(__clang__)
++#pragma GCC poison spu_fa spu_fs spu_fm spu_fma spu_fms spu_fnms
++#endif   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
+ #include "spu_lockstep.h"
+ #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
+ #include "ps3emu/ps3_ftrace.h"
+@@ -22,6 +27,7 @@
+ #include <stdint.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <stdlib.h>
+ #include <setjmp.h>
+ /* setjmp/longjmp also save and restore the signal mask on POSIX: one
+@@ -237,12 +243,25 @@ void spu_stop(spu_context* ctx)
+     if (s_halt) spu_halt(ctx);
+ }
+ 
++#if defined(SPU_MXCSR_RZFZ)
++/* The helpers' native form uses FMA3 and is encoded with AVX. SPU_FLOAT_RZ_FMA=0: as on a CPU without it. */
++static int spu_host_has_fma(void)
++{
++    const char* e = getenv("SPU_FLOAT_RZ_FMA");
++    if (e && e[0] == '0' && !e[1]) return 0;
++    uint32_t a = 1, b = 0, c = 0, d = 0;
++    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
++    return (c >> 12) & 1u;
++}
++#endif
+ /* SPU_FLOAT_RZ=1: SPU code runs with FPCR at round toward zero with flush-to-zero, so the
+  * single-precision helpers take their native form (spu_helpers.h, spu__nv_rz). The mode is set
+  * on entry to spu_run_with_halt and the caller's FPCR is put back on the way out: a run can
+  * happen synchronously on a PPU thread (a workload dispatched from the PPU caller), whose
+  * lifted floating point must keep round to nearest with denormals. Double precision restores
+- * the default around itself inside a run. arm64 only; elsewhere the exact forms always run.
++ * the default around itself inside a run. On x86-64, for SPU code built with AVX2, the same is done with MXCSR
++ * when the CPU has FMA3, and there it is on unless SPU_FLOAT_RZ=0: the results are the same, and
++ * the exact forms are only a called fallback in that build. Elsewhere the exact forms always run.
+  * Returns the FPCR to restore, or ~0 when nothing was changed. */
+ static uint64_t spu_float_mode_enter(void)
+ {
+@@ -260,6 +279,25 @@ static uint64_t spu_float_mode_enter(void)
+     if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
+     __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
+     return v;
++#elif defined(SPU_MXCSR_RZFZ)
++    static int s_on = -1;
++    int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
++    if (on < 0) {
++        const char* e = getenv("SPU_FLOAT_RZ");
++        const char* why = !g_spu_float_rz_built ? "off, the SPU code was built without AVX2"
++                        : g_spu_float_plain_built ? "off, part of the SPU code or its interpreter was built without AVX2"
++                        : (e && e[0] == '0' && !e[1]) ? "off, SPU_FLOAT_RZ=0"
++                        : !spu_host_has_fma() ? "off, no FMA3 on this CPU" : "on";
++        on = !strcmp(why, "on");
++        if (__atomic_exchange_n(&s_on, on, __ATOMIC_RELAXED) < 0)
++            fprintf(stderr, "[SPU] single precision by the CPU's own truncation (SPU_FLOAT_RZ): %s\n", why);
++    }
++    if (!on) return ~0ull;
++    __atomic_store_n(&g_spu_float_rz, 1, __ATOMIC_RELAXED);
++    const uint32_t v = spu__mxcsr_now();
++    if ((v & ~0x3Fu) == SPU_MXCSR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
++    spu__mxcsr_put(SPU_MXCSR_RZFZ);
++    return v;
+ #else
+     return ~0ull;
+ #endif
+@@ -268,6 +306,8 @@ static void spu_float_mode_leave(uint64_t outer)
+ {
+ #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+     if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
++#elif defined(SPU_MXCSR_RZFZ)
++    if (outer != ~0ull) spu__mxcsr_put((uint32_t)outer);
+ #else
+     (void)outer;
+ #endif
+@@ -289,6 +329,8 @@ static void spu_honour_stop_request(spu_context* ctx)
+ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+ {
+     const uint64_t fpcr_outer = spu_float_mode_enter();   /* not modified after setjmp */
++    const int fpcr_set = fpcr_outer != ~0ull;
++    if (fpcr_set) PS3_FMODE_SPU("SPU run starts");
+     int halted = 0;
+     /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
+      * with r3/r4 zeroed in SOME runs while the jm2 runner sets them -- count
+@@ -372,7 +414,9 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
+     s_spu_halt_armed = outer_armed;
+     if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(jmp_buf));
++    if (fpcr_set) PS3_FMODE_SPU(halted ? "SPU run ends by a halt" : "SPU run ends");   /* nothing it called changed it */
+     spu_float_mode_leave(fpcr_outer);
++    if (fpcr_set) PS3_FMODE_HOST("after an SPU run");
+     return halted;
+ }
+ 
+@@ -2553,6 +2597,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+               if (!again) { if (seen_n < 8) seen[seen_n++] = wobj; }
+               else {
+                   extern void spurs_ef_set_from_spu(uint32_t, uint16_t);
++                  PS3_FMODE_HOST("SPU run calls spurs_ef_set_from_spu");
+                   spurs_ef_set_from_spu(wobj + 0x100u, 1);
+                   static int _n = 0;
+                   if (PS3_LOG_FIRST(_n, 8))
+@@ -2816,8 +2861,33 @@ static int spu_smc_microstep(spu_context* ctx)
+     return 0;
+ }
+ 
++/* PS3_FTRACE_JOB_LINK=<LS address>: the return address of the call with which a
++ * policy module enters a job (0x3098 in MotorStorm's WWS job manager). The job
++ * ends at the module's next transfer below that address with the stack back
++ * where it was. Only called while PS3_FTRACE records. */
++void spu_ft_job(spu_context* ctx, uint32_t pc)
++{
++    static int s_link = -1;
++    if (s_link < 0) { const char* e = getenv("PS3_FTRACE_JOB_LINK"); s_link = e ? (int)strtoul(e, 0, 16) : 0; }
++    if (!s_link || !ctx->policy_mode) return;
++    static SPU_THREAD_LOCAL uint64_t t0;
++    static SPU_THREAD_LOCAL uint32_t sp, entry, image;
++    const uint32_t link = ctx->gpr[0]._u32[0] & SPU_LS_MASK, r1 = ctx->gpr[1]._u32[0];
++    if (t0 && r1 == sp && pc < (uint32_t)s_link + 0x400u) {
++        ps3_ft_span(PS3_FT_JOB, ctx->ls[0x1CB], image, entry, t0, ps3_ft_now());
++        t0 = 0;
++    }
++    if (!t0 && link == (uint32_t)s_link && pc >= (uint32_t)s_link + 0x400u) {
++        t0 = ps3_ft_now(); sp = r1; entry = pc; image = 0;
++        for (int i = 0; i < 4; i++)
++            if (ctx->resident_code[i].image_id && pc - ctx->resident_code[i].lsa < ctx->resident_code[i].size)
++                image = (uint32_t)ctx->resident_code[i].image_id;
++    }
++}
++
+ void spu_indirect_branch(spu_context* ctx)
+ {
++    if (PS3_FT_ON()) spu_ft_job(ctx, ctx->pc & SPU_LS_MASK);
+     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
+      * of a computed pointer (e.g. a packed handle like 0x7a028803) are ignored.
+      * Without this, any indirect branch through such a value fails the lookup
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index b68b18e8..2a9ffd13 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -1797,6 +1797,11 @@ static inline void mfc_channel_write(mfc_engine* mfc, spu_context* spu,
+         break;
+     case MFC_WrTagUpdate:
+         spu->mfc_tag_status = mfc_tag_wait(mfc, spu->mfc_tag_mask, value);
++        /* The puts waited for are performed before anything this SPU reads next.
++         * The host may let a later load pass an earlier store, and not every put
++         * path ends in a fence of its own; until now the lock in mfc_for()
++         * supplied one by accident, which SPU_MFC_LOOKUP_CACHE=1 skips. */
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         /* WWS Run-promotion gate probe: after kCommandsExecuted the job manager
+          * only calls ChangeLoadToRunJob if `ceq(RdTagStat, tagMask)` holds, i.e.
+          * RdTagStat must equal the mask EXACTLY (mask 2 = tag 1 =
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index c87eb79e..bd45f5e0 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -17,6 +17,18 @@
+ #include <string.h>
+ #include <math.h>
+ 
++/* x86-64: the rounding mode of SPU code (SPU_FLOAT_RZ, see the AVX2 single-precision forms). */
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#if defined(_WIN32)
++__declspec(selectany) int g_spu_float_rz = 0, g_spu_float_rz_built = 0, g_spu_float_plain_built = 0;
++#else
++__attribute__((weak)) int g_spu_float_rz = 0, g_spu_float_rz_built = 0, g_spu_float_plain_built = 0;
++#endif
++#define SPU_MXCSR_RZFZ 0xFFC0u        /* FZ, RC = 11 toward zero, all exceptions masked, DAZ */
++static inline uint32_t spu__mxcsr_now(void) { uint32_t v; __asm__ volatile("stmxcsr %0" : "=m"(v)); return v; }
++static inline void spu__mxcsr_put(uint32_t v) { __asm__ volatile("ldmxcsr %0" :: "m"(v)); }
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -1111,9 +1123,7 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
+     ok = _mm_and_si128(ok, pre);
+     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb);
+ }
+-SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
+-SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
+-SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
++SPU__X8_INLINE u128 spu__x8_fm(u128 a, u128 b) {
+     const __m128i x = spu__x8_daz(spu__x8_ld(a)), y = spu__x8_daz(spu__x8_ld(b));
+     __m128i ok, zm;
+     const __m128i r = spu__x8_trunc0(_mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, &zm, NULL);
+@@ -1132,9 +1142,52 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
+     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
+ }
+-SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
+-SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
+-SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__x8_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
++/* SPU_FLOAT_RZ, on by default here (needs FMA3): SPU code runs with MXCSR at round toward zero, flush-to-zero and
++ * denormals-are-zero (spu_float_mode_enter, runtime/spu/spu_channels.c). One host instruction then
++ * truncates like the SPU, reads a denormal as zero and flushes a result below 2^-126, so what is
++ * left is the +0 rule and the range check. A lane whose result is not below FLT_MAX in magnitude
++ * -- extended-range operand (Inf/NaN here), or a result at or above the single range, which this
++ * rounding turns into FLT_MAX -- fails that check and takes the exact path, like above. An
++ * extended-range word times zero is NaN and goes there too. The exact forms above stay right under
++ * this mode as well: a double sum cut at 53 bits and then at 24 is the sum cut at 24.
++ * The operation is an asm statement so that the compiler, which assumes round to nearest, can
++ * neither fold it for constants nor rewrite it.
++ * g_spu_float_rz is set by the first run's entry, before any of its code, and never cleared; all
++ * lifted code runs inside spu_run_with_halt. A program has the mode only when a file of it was
++ * built with this form, which says so at start-up; the entry itself is usually built without AVX2,
++ * often in a ready-made library. Any file built with the plain forms keeps the mode off. */
++static __attribute__((constructor)) void spu__rz_built(void) { g_spu_float_rz_built = 1; }
++SPU__X8_INLINE __m128 spu__rz_ld(u128 a) { return _mm_castsi128_ps(spu__x8_ld(a)); }
++/* The checked result, or 0 when a lane needs the exact path. */
++SPU__X8_INLINE int spu__rz_ok(__m128 s, u128* out) {
++    const __m128 mag = _mm_andnot_ps(_mm_set1_ps(-0.0f), s);
++    *out = spu__x8_st(_mm_castps_si128(_mm_and_ps(s, _mm_cmpneq_ps(s, _mm_setzero_ps()))));
++    return __builtin_expect(_mm_movemask_ps(_mm_cmplt_ps(mag, _mm_set1_ps(0x1.fffffep127f))) == 0xF, 1);
++}
++#define SPU__RZ_OP2(name, insn, slow) \
++    SPU__X8_SLOW u128 name##_x(u128 a, u128 b) { return slow; } \
++    SPU__X8_INLINE u128 name(u128 a, u128 b) { \
++        if (__builtin_expect(g_spu_float_rz, 1)) { \
++            __m128 s; u128 r; \
++            __asm__(insn " %2, %1, %0" : "=x"(s) : "x"(spu__rz_ld(a)), "x"(spu__rz_ld(b))); \
++            if (spu__rz_ok(s, &r)) return r; \
++        } \
++        return name##_x(a, b); }
++#define SPU__RZ_OP3(name, insn, slow) \
++    SPU__X8_SLOW u128 name##_x(u128 a, u128 b, u128 c) { return slow; } \
++    SPU__X8_INLINE u128 name(u128 a, u128 b, u128 c) { \
++        if (__builtin_expect(g_spu_float_rz, 1)) { \
++            __m128 s = spu__rz_ld(c); u128 r; \
++            __asm__(insn " %2, %1, %0" : "+x"(s) : "x"(spu__rz_ld(a)), "x"(spu__rz_ld(b))); \
++            if (spu__rz_ok(s, &r)) return r; \
++        } \
++        return name##_x(a, b, c); }
++SPU__RZ_OP2(spu_fa, "vaddps", spu__x8_fa(a, b, 0))
++SPU__RZ_OP2(spu_fs, "vsubps", spu__x8_fa(a, b, 0x80000000u))
++SPU__RZ_OP2(spu_fm, "vmulps", spu__x8_fm(a, b))
++SPU__RZ_OP3(spu_fma,  "vfmadd231ps",  spu__x8_fma(a, b, c, 0, 0))             /* a*b + c */
++SPU__RZ_OP3(spu_fms,  "vfmsub231ps",  spu__x8_fma(a, b, c, 0, 0x80000000u))   /* a*b - c */
++SPU__RZ_OP3(spu_fnms, "vfnmadd231ps", spu__x8_fma(a, b, c, 0x80000000u, 0))   /* c - a*b */
+ #elif defined(__SSE4_1__) && !defined(SPU_SCALAR_HELPERS)
+ /* The AVX2 form above with SSE4.1 only (the default x86-64 build), each f64x4 step done as two
+  * f64x2 halves: lanes 0-1 and lanes 2-3 widened exactly, the same operation, the 29 low
+@@ -1259,6 +1312,11 @@ static inline u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__fma_s(a, b, c)
+ static inline u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__fms_s(a, b, c); }
+ static inline u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__fnms_s(a, b, c); }
+ #endif
++#if defined(SPU_MXCSR_RZFZ) && !defined(SPU_HELPERS_NO_FLOAT) && (!defined(__AVX2__) || defined(SPU_SCALAR_HELPERS))
++/* SPU code or an interpreter with the plain forms, which were written for round to nearest: no
++ * SPU_FLOAT_RZ in this program, whatever its other files were built with. */
++static __attribute__((constructor)) void spu__plain_built(void) { g_spu_float_plain_built = 1; }
++#endif
+ /* The exact path alone, for tests that check the fast path against it. */
+ SPU__SF_V2(spu_fa_ref, spu__fa_lane(x, y))
+ SPU__SF_V2(spu_fs_ref, spu__fa_lane(x, y ^ 0x80000000u))
+@@ -1519,6 +1577,21 @@ static inline void spu__fpcr_put(uint64_t v) { __asm__ volatile("msr fpcr, %0" :
+     if (__builtin_expect(m == 0, 1)) return f##_h_(a, b, c); \
+     spu__fpcr_put(0); __asm__ volatile("" : "+m"(a), "+m"(b), "+m"(c)); u128 r = f##_h_(a, b, c); \
+     __asm__ volatile("" : "+m"(r)); spu__fpcr_put(m); return r; }
++#elif defined(SPU_MXCSR_RZFZ)
++/* The same with MXCSR, in every x86-64 file: the interpreter is often built without AVX2 and runs
++ * inside the same runs. The status bits (0-5) are left as they are found. */
++#define SPU__DP_RN(call, inputs) \
++    if (__builtin_expect(!g_spu_float_rz, 0)) return call; \
++    const uint32_t m = spu__mxcsr_now(); \
++    if ((m & 0xE040u) == 0) return call; \
++    spu__mxcsr_put(0x1F80u); inputs; u128 r = call; \
++    __asm__ volatile("" : "+m"(r)); spu__mxcsr_put(m); return r;
++#define SPU__DP_RN1(f) static __attribute__((noinline, unused)) u128 f(u128 a) { \
++    SPU__DP_RN(f##_h_(a), __asm__ volatile("" : "+m"(a))) }
++#define SPU__DP_RN2(f) static __attribute__((noinline, unused)) u128 f(u128 a, u128 b) { \
++    SPU__DP_RN(f##_h_(a, b), __asm__ volatile("" : "+m"(a), "+m"(b))) }
++#define SPU__DP_RN3(f) static __attribute__((noinline, unused)) u128 f(u128 a, u128 b, u128 c) { \
++    SPU__DP_RN(f##_h_(a, b, c), __asm__ volatile("" : "+m"(a), "+m"(b), "+m"(c))) }
+ #else
+ #define SPU__DP_RN1(f) static inline u128 f(u128 a) { return f##_h_(a); }
+ #define SPU__DP_RN2(f) static inline u128 f(u128 a, u128 b) { return f##_h_(a, b); }
+diff --git a/runtime/spu/spu_task_pool.h b/runtime/spu/spu_task_pool.h
+index 54c3633e..db73fd86 100644
+--- a/runtime/spu/spu_task_pool.h
++++ b/runtime/spu/spu_task_pool.h
+@@ -1,5 +1,5 @@
+ /*
+- * ps3recomp - a host thread pool for async SPU tasks (POSIX)
++ * ps3recomp - a host thread pool for async SPU tasks
+  *
+  * spu_workload_dispatch_async_owned runs each SPU task on its own detached host
+  * thread, and a title can start several per frame. Each new thread pays the
+@@ -19,16 +19,29 @@
+  * task starts running, and the run function may free it.
+  *
+  * Header-only so the synthetic test (tests/test_spu_task_pool.c) can drive it
+- * directly. POSIX only: Windows keeps one thread per task.
++ * directly. pthreads, or an SRWLOCK and a condition variable on Windows.
+  */
+ #ifndef PS3RECOMP_SPU_TASK_POOL_H
+ #define PS3RECOMP_SPU_TASK_POOL_H
+ 
+-#if !defined(_WIN32)
++#include <stddef.h>
++#if defined(_WIN32)
++#include <windows.h>
++#define SPU_TASK_POOL_LOCK(p)   AcquireSRWLockExclusive(&(p)->mu)
++#define SPU_TASK_POOL_UNLOCK(p) ReleaseSRWLockExclusive(&(p)->mu)
++#define SPU_TASK_POOL_SIGNAL(p) WakeConditionVariable(&(p)->cv)
++#define SPU_TASK_POOL_THREAD    static DWORD WINAPI
++#define SPU_TASK_POOL_END       0
++#else
+ #include <errno.h>
+ #include <pthread.h>
+-#include <stddef.h>
+ #include <time.h>
++#define SPU_TASK_POOL_LOCK(p)   pthread_mutex_lock(&(p)->mu)
++#define SPU_TASK_POOL_UNLOCK(p) pthread_mutex_unlock(&(p)->mu)
++#define SPU_TASK_POOL_SIGNAL(p) pthread_cond_signal(&(p)->cv)
++#define SPU_TASK_POOL_THREAD    static inline void*
++#define SPU_TASK_POOL_END       NULL
++#endif
+ 
+ struct spu_task_pool;
+ 
+@@ -40,8 +53,13 @@ typedef struct spu_task_pool_item {
+ } spu_task_pool_item;
+ 
+ typedef struct spu_task_pool {
++#if defined(_WIN32)
++    SRWLOCK            mu;
++    CONDITION_VARIABLE cv;
++#else
+     pthread_mutex_t mu;
+     pthread_cond_t  cv;
++#endif
+     spu_task_pool_item* head;
+     spu_task_pool_item* tail;
+     unsigned queued;               /* handed off, not yet picked up */
+@@ -54,11 +72,39 @@ typedef struct spu_task_pool {
+     size_t   stack_size;           /* per-thread stack reservation; 0 = default */
+ } spu_task_pool;
+ 
++#if defined(_WIN32)
++#define SPU_TASK_POOL_INIT(idle_ms, stack_size)                          \
++    { SRWLOCK_INIT, CONDITION_VARIABLE_INIT, NULL, NULL,                 \
++      0, 0, 0, 0, 0, 0, (idle_ms), (stack_size) }
++#else
+ #define SPU_TASK_POOL_INIT(idle_ms, stack_size)                          \
+     { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL,   \
+       0, 0, 0, 0, 0, 0, (idle_ms), (stack_size) }
++#endif
++
++/* Park until a task is queued or idle_ms have gone by. Called with the lock. */
++static inline void spu_task_pool_park(spu_task_pool* pool)
++{
++#if defined(_WIN32)
++    const ULONGLONG until = GetTickCount64() + pool->idle_ms;
++    while (!pool->head) {
++        const ULONGLONG now = GetTickCount64();
++        if (now >= until) return;
++        SleepConditionVariableSRW(&pool->cv, &pool->mu, (DWORD)(until - now), 0);
++    }
++#else
++    struct timespec until;
++    clock_gettime(CLOCK_REALTIME, &until);
++    until.tv_sec  += (time_t)(pool->idle_ms / 1000u);
++    until.tv_nsec += (long)(pool->idle_ms % 1000u) * 1000000L;
++    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
++    int timed_out = 0;
++    while (!pool->head && !timed_out)
++        timed_out = pthread_cond_timedwait(&pool->cv, &pool->mu, &until) == ETIMEDOUT;
++#endif
++}
+ 
+-static inline void* spu_task_pool_thread(void* p)
++SPU_TASK_POOL_THREAD spu_task_pool_thread(void* p)
+ {
+     spu_task_pool_item* it = (spu_task_pool_item*)p;
+     spu_task_pool* pool = it->pool;
+@@ -68,30 +114,23 @@ static inline void* spu_task_pool_thread(void* p)
+         void* arg = it->arg;
+         run(arg);
+ 
+-        pthread_mutex_lock(&pool->mu);
++        SPU_TASK_POOL_LOCK(pool);
+         pool->idle++;
+-        struct timespec until;
+-        clock_gettime(CLOCK_REALTIME, &until);
+-        until.tv_sec  += (time_t)(pool->idle_ms / 1000u);
+-        until.tv_nsec += (long)(pool->idle_ms % 1000u) * 1000000L;
+-        if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+-        int timed_out = 0;
+-        while (!pool->head && !timed_out)
+-            timed_out = pthread_cond_timedwait(&pool->cv, &pool->mu, &until) == ETIMEDOUT;
++        spu_task_pool_park(pool);
+         pool->idle--;
+         /* A queued task is taken even after a timeout: it was handed off
+          * while this thread still counted as idle. */
+         if (!pool->head) {
+             pool->threads--;
+             pool->retired++;
+-            pthread_mutex_unlock(&pool->mu);
+-            return NULL;
++            SPU_TASK_POOL_UNLOCK(pool);
++            return SPU_TASK_POOL_END;
+         }
+         it = pool->head;
+         pool->head = it->next;
+         if (!pool->head) pool->tail = NULL;
+         pool->queued--;
+-        pthread_mutex_unlock(&pool->mu);
++        SPU_TASK_POOL_UNLOCK(pool);
+     }
+ }
+ 
+@@ -106,21 +145,26 @@ static inline int spu_task_pool_submit(spu_task_pool* pool, spu_task_pool_item*
+     it->pool = pool;
+     it->next = NULL;
+ 
+-    pthread_mutex_lock(&pool->mu);
++    SPU_TASK_POOL_LOCK(pool);
+     if (pool->idle > pool->queued) {
+         if (pool->tail) pool->tail->next = it; else pool->head = it;
+         pool->tail = it;
+         pool->queued++;
+         pool->reused++;
+-        pthread_cond_signal(&pool->cv);
+-        pthread_mutex_unlock(&pool->mu);
++        SPU_TASK_POOL_SIGNAL(pool);
++        SPU_TASK_POOL_UNLOCK(pool);
+         return 1;
+     }
+     /* Counted before the thread runs, so a later hand-off sees it. */
+     pool->threads++;
+     pool->created++;
+-    pthread_mutex_unlock(&pool->mu);
++    SPU_TASK_POOL_UNLOCK(pool);
+ 
++#if defined(_WIN32)
++    HANDLE th = CreateThread(NULL, pool->stack_size, spu_task_pool_thread, it,
++                             pool->stack_size ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, NULL);
++    const int rc = th ? 0 : 1;
++#else
+     pthread_t th;
+     int rc = EINVAL;
+     if (pool->stack_size) {
+@@ -134,16 +178,20 @@ static inline int spu_task_pool_submit(spu_task_pool* pool, spu_task_pool_item*
+      * default stack, as the thread-per-task path does. */
+     if (rc != 0)
+         rc = pthread_create(&th, NULL, spu_task_pool_thread, it);
++#endif
+     if (rc != 0) {
+-        pthread_mutex_lock(&pool->mu);
++        SPU_TASK_POOL_LOCK(pool);
+         pool->threads--;
+         pool->created--;
+-        pthread_mutex_unlock(&pool->mu);
++        SPU_TASK_POOL_UNLOCK(pool);
+         return 0;
+     }
++#if defined(_WIN32)
++    CloseHandle(th);   /* detached */
++#else
+     pthread_detach(th);
++#endif
+     return 1;
+ }
+-#endif /* !_WIN32 */
+ 
+ #endif /* PS3RECOMP_SPU_TASK_POOL_H */
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index a80d2384..542f2ee6 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -14,6 +14,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "ps3emu/log_first.h"
++#include "ps3emu/ps3_float_mode.h"
++#include "ps3emu/ps3_ftrace.h"
+ #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -21,8 +23,8 @@
+ #include <pthread.h>
+ #include <errno.h>
+ #include "../platform/win32_compat.h"   /* LONG, InterlockedExchange, Sleep */
+-#include "spu_task_pool.h"              /* PS3RECOMP_SPU_TASK_POOL */
+ #endif
++#include "spu_task_pool.h"              /* PS3RECOMP_SPU_TASK_POOL */
+ #include "ps3emu/thread_name.h"
+ 
+ static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+@@ -403,9 +405,8 @@ typedef struct {
+     int                 have_r3;
+     uint32_t            taskset_ea;   /* captured race-free at dispatch (globals get clobbered) */
+     uint32_t            taskid;
+-#ifndef _WIN32
++    uint64_t            ft_t0;        /* PS3_FTRACE: when it was dispatched */
+     spu_task_pool_item  pool_item;    /* PS3RECOMP_SPU_TASK_POOL hand-off */
+-#endif
+ } spu_async_job;
+ 
+ /* ---- Persistent per-taskset local store (LBP_PERSIST_LS) ------------------
+@@ -858,9 +859,11 @@ static void spu_async_run(spu_async_job* j)
+                  * both audio tasks run task 1's descriptor). */
+                 if (j->taskset_ea) {
+                     spurs_pm_build_context(ls, j->taskset_ea, j->taskid, 0, 0);
+-                    fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
+-                            "taskset=0x%08X task=%u\n", j->image_id,
+-                            j->taskset_ea, j->taskid); fflush(stderr);
++                    static int s_n = 0;     /* a game may start tasks every picture */
++                    if (PS3_LOG_FIRST(s_n, 64)) {
++                        fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
++                                "taskset=0x%08X task=%u\n", j->image_id,
++                                j->taskset_ea, j->taskid); fflush(stderr); }
+                 }
+             }
+             /* ---- Bink-layer probe + real-policy A/B (image 3 = binkspu) ----
+@@ -946,8 +949,11 @@ static void spu_async_run(spu_async_job* j)
+                 #undef RDBE32
+             }
+             spu_serial_acquire();       /* one SPU task runs at a time (LBP_SPU_SERIAL) */
++            const uint64_t ft_t1 = j->ft_t0 ? ps3_ft_now() : 0;
++            if (ft_t1) ps3_ft_span(PS3_FT_TASK_QUEUE, j->taskid, j->taskset_ea, (uint32_t)j->image_id, j->ft_t0, ft_t1);
+             int32_t rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
+                                                 1, j->have_r3 ? j->r3 : 0, 0);
++            if (ft_t1) ps3_ft_span(PS3_FT_TASK_RUN, j->taskid, j->taskset_ea, (uint32_t)j->image_id, ft_t1, ps3_ft_now());
+             /* YDKJ_CRI_RESUME: a real SPURS task is PERSISTENT -- on yield (num=0)
+              * the kernel re-enters it when work is signaled. Our HLE runs it once,
+              * so it polls the (concurrently PPU-updated) eaContext, finds no work,
+@@ -998,8 +1004,10 @@ static void spu_async_run(spu_async_job* j)
+                   FILE* f = fopen(path, "wb");
+                   if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
+                       fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); } } }
+-            fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
+-                    "(job ran to completion, did not loop)\n", j->image_id, rc);
++            { static int s_n = 0;
++              if (PS3_LOG_FIRST(s_n, 64))
++                  fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
++                          "(job ran to completion, did not loop)\n", j->image_id, rc); }
+             spu_serial_release();
+             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
+         }
+@@ -1018,7 +1026,8 @@ static void spu_async_run(spu_async_job* j)
+ }
+ 
+ #ifdef _WIN32
+-static DWORD WINAPI spu_async_thread(LPVOID p) {
++static void spu_async_thread_setup(void)
++{
+     ps3_thread_name("spu job");
+     /* A job with its own thread is usually the sound mixer, and it has a deadline. */
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+@@ -1026,19 +1035,31 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
+      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
+      * instead of killing the process silently with 0x80000001. */
+     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+-    spu_async_run((spu_async_job*)p);
++}
++/* Run one task and leave the thread as a new one would be found. */
++static void spu_async_one(spu_async_job* j)
++{
++    PS3_FMODE_HOST("SPU task starts on its thread");
++    spu_async_run(j);
++    PS3_FMODE_HOST("SPU task has ended on its thread");
+     spu_interp_thread_done();
+     /* Nothing on this stack may stay in the lock-line reserver set. */
+     { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
+       extern void spu_coh_forget_range(uintptr_t, uintptr_t);
+       spu_coh_forget_range((uintptr_t)lo, (uintptr_t)hi);
+       spu_mfc_forget_range((uintptr_t)lo, (uintptr_t)hi); }
++}
++static DWORD WINAPI spu_async_thread(LPVOID p)
++{
++    spu_async_thread_setup();
++    spu_async_one((spu_async_job*)p);
+     return 0;
+ }
+ #else
+ static void* spu_async_thread(void* p) { spu_async_run((spu_async_job*)p); spu_interp_thread_done(); return NULL; }
++#endif
+ 
+-/* PS3RECOMP_SPU_TASK_POOL=1 (opt-in, POSIX): run async SPU tasks on reused
++/* PS3RECOMP_SPU_TASK_POOL=1 (opt-in): run async SPU tasks on reused
+  * host threads instead of one new detached thread per task. Every task still
+  * starts at once on a thread of its own (see spu_task_pool.h), so a task that
+  * waits for another can never be queued behind it. Pool threads keep the
+@@ -1058,8 +1079,16 @@ static int spu_task_pool_enabled(void)
+     }
+     return v;
+ }
+-static void spu_async_pool_run(void* p) { spu_async_run((spu_async_job*)p); spu_interp_thread_done(); }
++static void spu_async_pool_run(void* p)
++{
++#ifdef _WIN32
++    static SPU_THREAD_LOCAL int t_ready;
++    if (!t_ready) { t_ready = 1; spu_async_thread_setup(); }
++    spu_async_one((spu_async_job*)p);
++#else
++    spu_async_run((spu_async_job*)p); spu_interp_thread_done();
+ #endif
++}
+ 
+ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                               uint32_t job_ea, uint32_t job_desc_size)
+@@ -1649,6 +1678,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+     if (!j) return 0;
+     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
+     j->fn = fn; j->image_id = image_id;
++    j->ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+     /* Capture the taskset+taskid NOW (PPU thread, right after cellSpursCreateTask
+      * set the globals for THIS task). Reading them later in the async thread races
+      * the next CreateTask overwriting the single-slot globals -- with two audio
+@@ -1673,9 +1703,10 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+         if ((j->r3[0] >> 16) == 0x40) j->have_r3 = 1;   /* valid marker */
+     }
+ 
+-    fprintf(stderr,
++    { static int s_n = 0;
++      if (PS3_LOG_FIRST(s_n, 64)) fprintf(stderr,
+         "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
+-        (unsigned long long)fp, args_ea, image_id);
++        (unsigned long long)fp, args_ea, image_id); }
+     if (args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
+         static int _d=0; if (PS3_LOG_FIRST(_d, 1)) {
+             /* Dump a larger window of the task context buffer + scan for any word
+@@ -1702,6 +1733,21 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+                 fprintf(stderr, "\n");
+             } } }
+ 
++    if (spu_task_pool_enabled()) {
++        if (!spu_task_pool_submit(&s_spu_task_pool, &j->pool_item, spu_async_pool_run, j)) {
++            free(j);
++            return 0;
++        }
++        const unsigned long long n = __atomic_add_fetch(&s_spu_task_pool_tasks, 1, __ATOMIC_RELAXED);
++        if (n == 1 || n % 2000 == 0) {
++            SPU_TASK_POOL_LOCK(&s_spu_task_pool);
++            fprintf(stderr, "[spu_workload] task pool: tasks=%llu reused=%llu created=%llu retired=%llu threads=%u\n",
++                    n, s_spu_task_pool.reused, s_spu_task_pool.created,
++                    s_spu_task_pool.retired, s_spu_task_pool.threads);
++            SPU_TASK_POOL_UNLOCK(&s_spu_task_pool);
++        }
++        return 1;
++    }
+ #ifdef _WIN32
+     /* 256MB RESERVE (not commit): the Bink SPU decoder's per-macroblock brsl
+      * chains are deep host call chains with fat lifted frames -- a 1MB stack
+@@ -1716,21 +1762,6 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+      * mmap'd and committed on touch, so this reserves address space rather
+      * than memory. The default is 512 KB on Darwin, half the 1 MB that blew
+      * the guard page above. */
+-    if (spu_task_pool_enabled()) {
+-        if (!spu_task_pool_submit(&s_spu_task_pool, &j->pool_item, spu_async_pool_run, j)) {
+-            free(j);
+-            return 0;
+-        }
+-        const unsigned long long n = __atomic_add_fetch(&s_spu_task_pool_tasks, 1, __ATOMIC_RELAXED);
+-        if (n == 1 || n % 2000 == 0) {
+-            pthread_mutex_lock(&s_spu_task_pool.mu);
+-            fprintf(stderr, "[spu_workload] task pool: tasks=%llu reused=%llu created=%llu retired=%llu threads=%u\n",
+-                    n, s_spu_task_pool.reused, s_spu_task_pool.created,
+-                    s_spu_task_pool.retired, s_spu_task_pool.threads);
+-            pthread_mutex_unlock(&s_spu_task_pool.mu);
+-        }
+-        return 1;
+-    }
+     pthread_t th;
+     pthread_attr_t attr;
+     pthread_attr_init(&attr);
+diff --git a/runtime/spu/tests/test_spu_float_est.c b/runtime/spu/tests/test_spu_float_est.c
+index 0cda949f..99d8b423 100644
+--- a/runtime/spu/tests/test_spu_float_est.c
++++ b/runtime/spu/tests/test_spu_float_est.c
+@@ -60,7 +60,7 @@ static void report(const char* op, int imm, u128 a, u128 b, u128 got, u128 want)
+ #define CHECKI(op, a, i)     do { u128 got_ = spu_##op(a, i), want_ = spu_##op##_ref(a, i); \
+                                   if (!same(got_, want_)) report(#op, i, a, a, got_, want_); } while (0)
+ 
+-int main(void)
++static int passes(void)
+ {
+ #if !(defined(__AVX2__) && !defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS))
+     puts("test_spu_float_est: no AVX2, nothing to compare");
+@@ -107,3 +107,16 @@ int main(void)
+     return s_bad ? 1 : 0;
+ #endif
+ }
++
++int main(void)
++{
++    int rc = passes();
++#ifdef SPU_MXCSR_RZFZ
++    /* SPU_FLOAT_RZ: the same on a thread whose MXCSR is round toward zero, flush-to-zero. */
++    spu__mxcsr_put(SPU_MXCSR_RZFZ);
++    rc |= passes();
++    spu__mxcsr_put(0x1F80u);
++    puts("test_spu_float_est: second pass was under SPU_FLOAT_RZ's MXCSR");
++#endif
++    return rc;
++}
+diff --git a/runtime/spu/tests/test_spu_float_exact.c b/runtime/spu/tests/test_spu_float_exact.c
+index 4a39b219..bed7838f 100644
+--- a/runtime/spu/tests/test_spu_float_exact.c
++++ b/runtime/spu/tests/test_spu_float_exact.c
+@@ -169,9 +169,36 @@ static int all_passes(long scale, const char* mode)
+     return 0;
+ }
+ 
+-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
++#if defined(SPU_MXCSR_RZFZ)
++/* x86-64 with AVX2: MXCSR is the mode, and the helpers look at g_spu_float_rz, which the entry of a
++ * run sets together with it. */
++#define HAVE_RZ_MODE 1
++#define SPU_FPCR_RZFZ SPU_MXCSR_RZFZ
++static __attribute__((noinline)) uint64_t fpcr_get(void) { return spu__mxcsr_now() & ~0x3Fu; }
++static __attribute__((noinline)) void fpcr_set(uint64_t v) { spu__mxcsr_put(v ? (uint32_t)v : 0x1F80u); g_spu_float_rz = v != 0; }
++/* Operands known at compile time: the compiler must not work the result out itself, rounding to
++ * nearest. 1/3-like fractions whose sum, product and fma all round up. */
++static long constants_under_rz(void)
++{
++    static const uint32_t w[4] = { 0x3EAAAAABu, 0x3F2AAAABu, 0x3DCCCCCDu, 0x40490FDBu };
++    long bad = 0;
++#define CONST_CASE(x, y, z) do { \
++        u128 a, b, c; for (int k = 0; k < 4; k++) { a._u32[k] = (x); b._u32[k] = (y); c._u32[k] = (z); } \
++        const u128 g[6] = { spu_fa(a, b), spu_fs(a, b), spu_fm(a, b), spu_fma(a, b, c), spu_fms(a, b, c), spu_fnms(a, b, c) }; \
++        const u128 r[6] = { spu_fa_ref(a, b), spu_fs_ref(a, b), spu_fm_ref(a, b), spu_fma_ref(a, b, c), spu_fms_ref(a, b, c), spu_fnms_ref(a, b, c) }; \
++        for (int k = 0; k < 6; k++) bad += memcmp(&g[k], &r[k], 16) != 0; } while (0)
++    CONST_CASE(0x3EAAAAABu, 0x3F2AAAABu, 0x3DCCCCCDu); CONST_CASE(0x3DCCCCCDu, 0x40490FDBu, 0x3EAAAAABu);
++    CONST_CASE(0x3FFFFFFFu, 0x3FFFFFFFu, 0x33FFFFFFu); CONST_CASE(0x40490FDBu, 0x3F2AAAABu, 0xBDCCCCCDu);
++    for (int i = 0; i < 64; i++) CONST_CASE(w[i & 3], w[i >> 2 & 3], w[i >> 4 & 3]);
++#undef CONST_CASE
++    return bad;
++}
++#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
++#define HAVE_RZ_MODE 1
+ static uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+ static void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
++#endif
++#ifdef HAVE_RZ_MODE
+ /* SPU_FLOAT_RZ: double precision and frds must give the default-FPCR answer on a thread whose
+  * FPCR is round toward zero with flush-to-zero; FPCR must be back afterwards. */
+ static long dp_under_rz(long n)
+@@ -207,7 +234,7 @@ int main(int argc, char** argv)
+ {
+     const long scale = argc > 1 ? atol(argv[1]) : 1;
+     int rc = all_passes(scale, "default (round to nearest)");
+-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
++#ifdef HAVE_RZ_MODE
+     /* SPU_FLOAT_RZ: the same passes on a thread running round toward zero with flush-to-zero,
+      * where spu_fa.. take their native form. */
+     fpcr_set(SPU_FPCR_RZFZ);
+@@ -216,6 +243,16 @@ int main(int argc, char** argv)
+     const long dbad = dp_under_rz(4L * 1000 * 1000);
+     printf("test_spu_float_exact: double precision under SPU_FLOAT_RZ: %ld mismatches\n", dbad);
+     rc |= dbad != 0;
++#ifdef SPU_MXCSR_RZFZ
++    /* The exact forms are the fallback inside a run, so they must hold in that mode too. */
++    fpcr_set(SPU_FPCR_RZFZ);
++    const long cbad = constants_under_rz();
++    g_spu_float_rz = 0;
++    rc |= all_passes(scale, "round toward zero, flush-to-zero, exact forms only");
++    fpcr_set(0);
++    printf("test_spu_float_exact: constant operands under SPU_FLOAT_RZ: %ld mismatches\n", cbad);
++    rc |= cbad != 0;
++#endif
+ #endif
+     return rc;
+ }
+diff --git a/runtime/spu/tests/test_spu_float_rz_mode.c b/runtime/spu/tests/test_spu_float_rz_mode.c
+index 3e96dc4e..f39c2b12 100644
+--- a/runtime/spu/tests/test_spu_float_rz_mode.c
++++ b/runtime/spu/tests/test_spu_float_rz_mode.c
+@@ -1,8 +1,8 @@
+ /* SPU_FLOAT_RZ: spu_run_with_halt runs SPU code with FPCR at round toward zero with
+  * flush-to-zero and puts the caller's FPCR back on the way out -- after a normal return, after a
+  * halt (longjmp), and around a nested run. A run can happen synchronously on a PPU thread, whose
+- * floating point must keep round to nearest with denormals. Without SPU_FLOAT_RZ=1 FPCR is never
+- * touched. arm64 only. */
++ * floating point must keep round to nearest with denormals. Where the mode does not belong FPCR is never
++ * touched. arm64, and x86-64 with AVX2 and FMA3 (MXCSR). */
+ #include "../spu_helpers.h"
+ #include "../spu_interp.h"
+ #include <assert.h>
+@@ -15,15 +15,48 @@ uint32_t ppu_vm_size;
+ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+ extern void spu_halt(spu_context*);
+ 
+-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
++#if defined(SPU_MXCSR_RZFZ)
++/* x86-64: MXCSR without its status bits; 0 stands for the default, 0x1F80. */
++#define SPU_FPCR_RZFZ SPU_MXCSR_RZFZ
++static uint64_t fpcr_get(void) { const uint32_t v = spu__mxcsr_now() & ~0x3Fu; return v == 0x1F80u ? 0 : v; }
++static void fpcr_set(uint64_t v) { spu__mxcsr_put(v ? (uint32_t)v : 0x1F80u); }
++#define FPCR_UP 0x5F80ull
++#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
++#define FPCR_UP 0x00400000ull
++#endif
++#ifdef FPCR_UP
++#ifndef SPU_MXCSR_RZFZ
+ static uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+ static void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
++#endif
+ 
+ static spu_context ctx, inner_ctx;
+ static uint64_t seen_inner, seen_outer_after;
+ static int rz;
+ 
+ static void leaf_return(spu_context* c) { (void)c; seen_inner = fpcr_get(); }
++/* The arithmetic a program gets inside a run, whatever the build and the mode: the exact path's. */
++static uint32_t rnd(void) { static uint32_t s = 0x12345678u; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
++static int same(u128 a, u128 b) { return !memcmp(&a, &b, 16); }
++static void leaf_arith(spu_context* c)
++{
++    (void)c;
++    for (int n = 0; n < 200000; n++) {
++        u128 a, b, d;
++        for (int i = 0; i < 4; i++) {
++            a._u32[i] = rnd(); b._u32[i] = rnd(); d._u32[i] = rnd();
++            if (n & 1) {        /* near 1: carries, cancellation and ties are common there */
++                a._u32[i] = (a._u32[i] & 0x81FFFFFFu) | 0x3E000000u; b._u32[i] = (b._u32[i] & 0x81FFFFFFu) | 0x3E000000u;
++                d._u32[i] = (d._u32[i] & 0x81FFFFFFu) | 0x3E000000u;
++            }
++        }
++        if (!same(spu_fa(a, b), spu_fa_ref(a, b)) || !same(spu_fs(a, b), spu_fs_ref(a, b)) || !same(spu_fm(a, b), spu_fm_ref(a, b)) ||
++            !same(spu_fma(a, b, d), spu_fma_ref(a, b, d)) || !same(spu_fms(a, b, d), spu_fms_ref(a, b, d)) ||
++            !same(spu_fnms(a, b, d), spu_fnms_ref(a, b, d))) {
++            fprintf(stderr, "FAIL single precision inside a run differs from the exact path (vector %d)\n", n); exit(1);
++        }
++    }
++}
+ static void leaf_halt(spu_context* c) { seen_inner = fpcr_get(); c->status = SPU_STATUS_STOPPED_BY_STOP; spu_halt(c); }
+ static void outer_nested(spu_context* c)
+ {
+@@ -52,11 +85,49 @@ static void run(void (*entry)(spu_context*), uint64_t caller, const char* what)
+     }
+ }
+ 
++/* PS3_FLOAT_MODE_CHECK: host code reached from inside a run must be reported, and only that. */
++#include "ps3emu/ps3_float_mode.h"
++static void leaf_calls_host(spu_context* c) { (void)c; PS3_FMODE_HOST("test: host code inside a run"); }
++static void leaf_breaks_mode(spu_context* c) { (void)c; fpcr_set(0); }
++static uint64_t wrong_at(const char* where)
++{
++    for (int i = 0; i < PS3_FMODE_SITES; i++)
++        if (g_ps3_fmode[i].where && !strcmp(g_ps3_fmode[i].where, where)) return g_ps3_fmode[i].wrong;
++    return 0;
++}
++static uint64_t wrong_total(void) { uint64_t n = 0; for (int i = 0; i < PS3_FMODE_SITES; i++) n += g_ps3_fmode[i].wrong; return n; }
++static void mode_check(void)
++{
++#ifdef SPU_MXCSR_RZFZ
++    const uint64_t before = wrong_total();
++    uint64_t starts = 0;
++    for (int i = 0; i < PS3_FMODE_SITES; i++)
++        if (g_ps3_fmode[i].where && !strcmp(g_ps3_fmode[i].where, "SPU run starts")) starts = g_ps3_fmode[i].seen;
++    assert((starts != 0) == rz);            /* the mode was really entered, or really not */
++    assert(before == 0);                    /* nothing above did anything wrong */
++    spu_context_init(&ctx, 0); spu_run_with_halt(leaf_calls_host, &ctx);
++    assert(wrong_at("test: host code inside a run") == (uint64_t)rz && wrong_total() == (uint64_t)rz);
++    spu_context_init(&ctx, 0); spu_run_with_halt(leaf_breaks_mode, &ctx);
++    assert(wrong_at("SPU run ends") == (uint64_t)rz && wrong_total() == 2u * (uint64_t)rz);
++    assert(fpcr_get() == 0);
++    printf("PASS: PS3_FLOAT_MODE_CHECK reports host code inside a run and a run that lost its mode, nothing else\n");
++#endif
++}
++
+ int main(void)
+ {
+-    const char* e = getenv("SPU_FLOAT_RZ");
++    const char* e = getenv("TEST_EXPECT_RZ");        /* tools/test_spu_float_rz_mode.py: must this build and CPU have the mode? */
+     rz = e && !strcmp(e, "1");
+-    const uint64_t callers[] = { 0, 0x00400000ull /* round toward +inf */, SPU_FPCR_RZFZ };
++#ifdef SPU_MXCSR_RZFZ
++    { uint32_t a = 1, b = 0, c = 0, d = 0; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); rz &= (c >> 12) & 1u; }
++#endif
++    spu_context_init(&ctx, 0); spu_run_with_halt(leaf_arith, &ctx);
++    if (getenv("PS3_FLOAT_MODE_CHECK")) {
++        run(leaf_return, 0, "return"); run(leaf_halt, 0, "halt"); run(outer_nested, 0, "nested");
++        mode_check();
++        return 0;
++    }
++    const uint64_t callers[] = { 0, FPCR_UP /* round toward +inf */, SPU_FPCR_RZFZ };
+     for (unsigned i = 0; i < sizeof callers / sizeof callers[0]; i++) {
+         run(leaf_return, callers[i], "return");
+         run(leaf_halt, callers[i], "halt");
+@@ -66,7 +137,7 @@ int main(void)
+     return 0;
+ }
+ #else
+-int main(void) { puts("SKIP: SPU_FLOAT_RZ is arm64 only"); return 0; }
++int main(void) { puts("SKIP: SPU_FLOAT_RZ needs arm64, or x86-64 with AVX2"); return 0; }
+ #endif
+ 
+ /* Link-only boundaries outside this CPU-only fixture. Fail if any is reached. */
+diff --git a/runtime/spu/tests/win32/pthread.h b/runtime/spu/tests/win32/pthread.h
+new file mode 100644
+index 00000000..40049ca2
+--- /dev/null
++++ b/runtime/spu/tests/win32/pthread.h
+@@ -0,0 +1,35 @@
++/* The few POSIX calls the SPU fixtures make, for running them on Windows. */
++#ifndef PS3RECOMP_TESTS_WIN32_PTHREAD_H
++#define PS3RECOMP_TESTS_WIN32_PTHREAD_H
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <stdlib.h>
++typedef HANDLE pthread_t;
++typedef struct { void* (*fn)(void*); void* arg; } pthread_fixture_start;
++static DWORD WINAPI pthread_fixture_main(LPVOID p)
++{
++    pthread_fixture_start s = *(pthread_fixture_start*)p;
++    free(p);
++    s.fn(s.arg);
++    return 0;
++}
++static inline int pthread_create(pthread_t* t, const void* attr, void* (*fn)(void*), void* arg)
++{
++    pthread_fixture_start* s = (pthread_fixture_start*)malloc(sizeof *s);
++    (void)attr;
++    if (!s) return 1;
++    s->fn = fn; s->arg = arg;
++    *t = CreateThread(NULL, 0, pthread_fixture_main, s, 0, NULL);
++    if (*t) return 0;
++    free(s);
++    return 1;
++}
++static inline int pthread_join(pthread_t t, void** result)
++{
++    (void)result;                       /* no fixture asks for it */
++    if (WaitForSingleObject(t, INFINITE) != WAIT_OBJECT_0) return 1;
++    return CloseHandle(t) ? 0 : 1;
++}
++#endif
+diff --git a/runtime/spu/tests/win32/sys/mman.h b/runtime/spu/tests/win32/sys/mman.h
+new file mode 100644
+index 00000000..71700edd
+--- /dev/null
++++ b/runtime/spu/tests/win32/sys/mman.h
+@@ -0,0 +1,11 @@
++/* An inaccessible mapping, which is all the SPU fixtures map on Windows. */
++#ifndef PS3RECOMP_TESTS_WIN32_MMAN_H
++#define PS3RECOMP_TESTS_WIN32_MMAN_H
++#include "../pthread.h"
++#define PROT_NONE   0
++#define MAP_PRIVATE 0
++#define MAP_ANON    0
++#define MAP_FAILED  NULL
++#define mmap(addr, size, prot, flags, fd, off) VirtualAlloc((addr), (size), MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS)
++#define munmap(addr, size) (VirtualFree((addr), 0, MEM_RELEASE) ? 0 : -1)
++#endif
+diff --git a/tests/test_spu_task_pool.c b/tests/test_spu_task_pool.c
+index 2e5dd413..f7568699 100644
+--- a/tests/test_spu_task_pool.c
++++ b/tests/test_spu_task_pool.c
+@@ -18,7 +18,32 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(_WIN32)
++/* The few pthread calls below, on the primitives the pool uses here. */
++#include <process.h>
++typedef SRWLOCK pthread_mutex_t;
++typedef CONDITION_VARIABLE pthread_cond_t;
++typedef HANDLE pthread_t;
++#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
++#define PTHREAD_COND_INITIALIZER  CONDITION_VARIABLE_INIT
++#define pthread_mutex_lock(m)     AcquireSRWLockExclusive(m)
++#define pthread_mutex_unlock(m)   ReleaseSRWLockExclusive(m)
++#define pthread_cond_broadcast(c) WakeAllConditionVariable(c)
++#define pthread_cond_wait(c, m)   SleepConditionVariableSRW(c, m, INFINITE, 0)
++struct start { void* (*fn)(void*); void* arg; };
++static DWORD WINAPI start_thread(LPVOID p) { struct start s = *(struct start*)p; free(p); s.fn(s.arg); return 0; }
++static int pthread_create(pthread_t* t, void* attr, void* (*fn)(void*), void* arg)
++{
++    struct start* s = (struct start*)malloc(sizeof *s);
++    (void)attr; s->fn = fn; s->arg = arg;
++    *t = CreateThread(NULL, 0, start_thread, s, 0, NULL);
++    return *t ? 0 : 1;
++}
++static void pthread_join(pthread_t t, void* r) { (void)r; WaitForSingleObject(t, INFINITE); CloseHandle(t); }
++static void usleep(unsigned us) { Sleep(us < 1000 ? 0 : us / 1000); }
++#else
+ #include <unistd.h>
++#endif
+ 
+ static int failures;
+ #define CHECK(c) do { if (!(c)) { failures++; \
+@@ -44,11 +69,18 @@ static void task_run(void* p)
+     if (s_running > s_peak) s_peak = s_running;
+     pthread_cond_broadcast(&s_cv);
+     if (t->gate) {
++        /* A deadlock fails the test instead of hanging. */
++#if defined(_WIN32)
++        const ULONGLONG until = GetTickCount64() + 10000;
++        while (s_started < t->gate && GetTickCount64() < until)
++            SleepConditionVariableSRW(&s_cv, &s_mu, 100, 0);
++#else
+         struct timespec until;
+         clock_gettime(CLOCK_REALTIME, &until);
+-        until.tv_sec += 10;   /* a deadlock fails the test instead of hanging */
++        until.tv_sec += 10;
+         while (s_started < t->gate)
+             if (pthread_cond_timedwait(&s_cv, &s_mu, &until) == ETIMEDOUT) break;
++#endif
+     }
+     if (t->runs) __atomic_add_fetch(&t->runs[t->id], 1, __ATOMIC_RELAXED);
+     s_running--;
+diff --git a/tools/build_spu_workloads.py b/tools/build_spu_workloads.py
+index 87677a3f..ef67065d 100644
+--- a/tools/build_spu_workloads.py
++++ b/tools/build_spu_workloads.py
+@@ -127,6 +127,9 @@ def main():
+                     help="do not run the lifter; assume --lifted already populated (still fixes includes + emits registry)")
+     ap.add_argument("--allow-partial", action="store_true",
+                     help="With --input, emit supported registrations despite incomplete coverage")
++    ap.add_argument("--reg-locals", action="store_true",
++                    help="Pass --reg-locals to spu_lifter.py: guest registers live in "
++                         "C locals inside a function.")
+     ap.add_argument("--merge-chunks", action="store_true",
+                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks from one "
+                          "call target to the next becomes one C function, so branches "
+@@ -180,6 +183,8 @@ def main():
+                 print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
+             if args.merge_chunks:
+                 cmd += ["--merge-chunks"]
++            if args.reg_locals:
++                cmd += ["--reg-locals"]
+             print(f"[build_spu_workloads] LIFT {img}  (prefix {prefix})")
+             if subprocess.run(cmd).returncode != 0:
+                 sys.exit(f"[build_spu_workloads] lift FAILED for {img}")
+diff --git a/tools/lift_jobmods.py b/tools/lift_jobmods.py
+index b526e208..7d59e834 100644
+--- a/tools/lift_jobmods.py
++++ b/tools/lift_jobmods.py
+@@ -311,7 +311,7 @@ def module_seeds(raw, base=BASE):
+ 
+ 
+ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
+-                base=BASE):
++                base=BASE, reg_locals=False):
+     """Lift one module image at `base` into <outdir>/<name>/. Returns its
+     manifest entry, or None if the lifter failed. `base` is the LS address the
+     module is linked for -- module_base() reads it out of the header, and it is
+@@ -335,6 +335,8 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
+         cmd += ["--code-end", hex(end)]
+     if merge_chunks:
+         cmd += ["--merge-chunks"]
++    if reg_locals:
++        cmd += ["--reg-locals"]
+     inside = module_seeds(raw, base)
+     if code_end:
+         inside = [a for a in inside if int(a, 0) < code_end]
+@@ -416,6 +418,9 @@ def main():
+                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks "
+                          "between call targets becomes one C function with gotos "
+                          "instead of chunks linked by trampolines.")
++    ap.add_argument("--reg-locals", action="store_true",
++                    help="Pass --reg-locals to spu_lifter.py: guest registers live in "
++                         "C locals inside a function.")
+     args = ap.parse_args()
+     OUTDIR  = args.out
+     register_c = args.register or os.path.join(OUTDIR, "jobmods_register.c")
+@@ -435,7 +440,7 @@ def main():
+         raw = open(path, "rb").read()
+         name = os.path.splitext(os.path.basename(path))[0]         # jobmod_<sha>_e<entry>
+         m = lift_module(raw, name, OUTDIR, tmp_elf, args.merge_chunks,
+-                        base=module_base(raw))
++                        base=module_base(raw), reg_locals=args.reg_locals)
+         if m:
+             manifest.append(m)
+ 
+@@ -469,7 +474,8 @@ def lift_engine_elf(args, register_c):
+         if code_end is None:
+             print(f"  SKIP {name}: no reachable code", file=sys.stderr)
+             continue
+-        m = lift_module(raw, name, args.out, tmp_elf, args.merge_chunks, code_end)
++        m = lift_module(raw, name, args.out, tmp_elf, args.merge_chunks, code_end,
++                        reg_locals=args.reg_locals)
+         if not m:
+             continue
+         m.update(ea=eas[0], eas=eas, code_end=code_end)
+diff --git a/tools/ppu_reglocal.py b/tools/ppu_reglocal.py
+index f3bcd12a..295f219a 100644
+--- a/tools/ppu_reglocal.py
++++ b/tools/ppu_reglocal.py
+@@ -261,17 +261,18 @@ def _parse(raw):
+     return q
+ 
+ 
+-def localize(lines):
++def localize(lines, parse=_parse, typeof=_type, prologue=("    PPU_MM_SNAP",)):
+     """Rewrite the body lines of one function (between the opening brace and
+     the closing one, PPU_MM_SNAP included). Returns the new lines, or None when
+-    the function has a form this pass does not know."""
++    the function has a form this pass does not know. `parse`, `typeof` and
++    `prologue` are for spu_reglocal.py, which has other lines and registers."""
+     P = []
+     for raw in crsplit(lines) or lines:
+         if not raw.strip() or raw.strip() == "PPU_MM_SNAP":
+             continue
+         if raw.lstrip().startswith("#") or raw.count("{") != raw.count("}"):
+             return None
+-        q = _parse(raw)
++        q = parse(raw)
+         if q is None:
+             return None
+         P.append(q)
+@@ -428,8 +429,8 @@ def localize(lines):
+     put(store(din[n]))
+     decl = {}
+     for k in order:
+-        decl.setdefault(_type(k), []).append(_loc(k))
+-    head = ["    PPU_MM_SNAP"] + [f"    {t} {', '.join(v)};" for t, v in decl.items()]
++        decl.setdefault(typeof(k), []).append(_loc(k))
++    head = list(prologue) + [f"    {t} {', '.join(v)};" for t, v in decl.items()]
+     return head + out
+ 
+ 
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 1602cc7b..6ff6a51a 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -57,6 +57,7 @@ try:
+ except ImportError:
+     print("Error: spu_disasm.py must be in the same directory.", file=sys.stderr)
+     sys.exit(1)
++import spu_reglocal
+ 
+ # Channel macro names defined in runtime/spu/spu_context.h. When the
+ # disassembler hands us one of these, we can emit it verbatim as a macro.
+@@ -520,6 +521,8 @@ class SPULifter:
+         self.branch_targets: set[int] = set()
+         self.unsupported: dict[str, int] = {}
+         self.trace = trace
++        self.reg_locals = False
++        self.localized = 0
+         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
+         # Lets multiple lifted SPU images link into one binary without collisions
+         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
+@@ -624,6 +627,12 @@ class SPULifter:
+                     "    spu_halt(ctx); return;",
+                 ]
+ 
++        if self.reg_locals:
++            new = spu_reglocal.localize(func.body_lines)
++            if new is not None:
++                func.body_lines = new
++                self.localized += 1
++
+         self.functions.append(func)
+         return func
+ 
+@@ -1268,6 +1277,11 @@ def main() -> None:
+                         "address per load: lift once at --base, and offset every "
+                         "pc-derived address by ctx->reloc_delta at run time (register "
+                         "with spu_overlay_register_region_reloc).")
++    p.add_argument("--reg-locals", action="store_true",
++                   help="Keep guest registers in C locals inside a function and "
++                        "bring the context up to date before every call, channel "
++                        "access and exit (spu_reglocal.py). Pays most together "
++                        "with --merge-chunks.")
+     p.add_argument("--max-group-insns", type=int, default=4000,
+                    help="Cap on instructions per merged group (keeps clang fast).")
+     p.add_argument("--force-indirect", default="",
+@@ -1394,6 +1408,7 @@ def main() -> None:
+ 
+     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
+     lifter.reloc = args.reloc
++    lifter.reg_locals = args.reg_locals and not args.trace   # the trace reads *ctx after each instruction
+     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
+     if lifter.bi_r0_jump:
+         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "
+@@ -1445,6 +1460,8 @@ def main() -> None:
+     print(f"Wrote {hp}")
+     print(f"Wrote {sp}")
+     print(f"  {len(lifter.functions)} function(s) lifted")
++    if lifter.reg_locals:
++        print(f"  {lifter.localized} with registers in locals (--reg-locals)")
+     print(f"  {len(lifter.call_targets)} call target(s)")
+     if lifter.unsupported:
+         total = sum(lifter.unsupported.values())
+diff --git a/tools/spu_reglocal.py b/tools/spu_reglocal.py
+new file mode 100644
+index 00000000..e47f4458
+--- /dev/null
++++ b/tools/spu_reglocal.py
+@@ -0,0 +1,96 @@
++"""Keep guest registers in C locals inside a lifted SPU function (--reg-locals).
++
++The lifter writes every guest register as ctx->gpr[n] in memory, and a local
++store write goes through a byte pointer that may point anywhere, so the compiler
++stores every result and reloads every operand around it. This pass gives the
++registers of one emitted function to locals (_g3 ...). The analysis is the one
++of ppu_reglocal.py, and so is the contract: *ctx is up to date wherever someone
++else can look, that is
++
++  flush   before a call, a channel access, a stop or halt, a return and a
++          branch out of the function, every register written since the last
++          flush is stored to *ctx;
++  reload  after such a line *ctx is the truth, and a register is read back
++          before its next use.
++
++Only four kinds of line are taken to work on registers alone: a value helper
++(`ctx->gpr[d] = spu_xxx(...)` without ctx among its arguments), the two local
++store accesses, the data fence, and a branch inside the function. Every other
++line counts as a call and runs on *ctx unchanged, whatever it does; one with a
++goto of unknown form leaves the whole function as it was.
++
++What does not change: local store accesses, DMA and channel accesses, their
++order, fences, ctx->pc and every other field of *ctx. While a function runs,
++ctx->gpr may lag behind; only diagnostics that dump registers from inside a
++local store access (SPU_LS_WATCH and the like) can see that.
++"""
++import re
++
++import ppu_reglocal as R
++
++_LS = re.compile(r"\b(spu_ls_(?:read|write)128)\(ctx, ")
++_CTX = re.compile(r"\bctx\b(?!->gpr\[\d+\])")
++_VALUE = re.compile(r"^ctx->gpr\[\d+\] = spu_\w+\([^;{}]*\);$")
++_STORE = re.compile(r"^spu_ls_write128\([^;{}]*\);$")
++# A register picked at run time, or its address: such a line must see all of *ctx.
++_ANY_REG = re.compile(r"\bgpr(?!\[\d+\])|&\s*\(?\s*ctx->gpr")
++# Helpers that are not values: they reach the context without being handed it.
++_NOT_VALUE = re.compile(r"\bspu_(?:rdch|rchcnt|wrch|link|stop|halt|unsupported)\b")
++_LEAVE = r"(?:SPU_DIRECT\([^;{}]*\)|SPU_RET\(ctx\)|SPU_RET_REG\(ctx, \d+\)|return);"
++
++
++def _parse(raw):
++    s = R._COMMENT.sub("", raw).strip()
++    q = R._L()
++    q.text, q.cond, q.body, q.tail = raw.strip(), None, None, None
++    q.targets, q.falls, q.esc = R._GOTO.findall(s), True, None
++    q.use, q.wr, q.kill = set(), set(), set()
++    if R._LABEL.match(s):
++        q.kind = "label"
++        return q
++    if _ANY_REG.search(s):
++        if q.targets:
++            return None
++        q.kind, q.esc = "esc", "call"
++        return q
++    t = _LS.sub(r"\1(", s)
++    if q.targets:
++        if re.match(r"^goto loc_\w+;$", s):
++            q.kind, q.falls = "goto", False
++            return q
++        m = re.match(r"^if \(([^;{}]*)\) goto loc_\w+;$", s)
++        if not m or _CTX.search(m[1]) or "=" in m[1].replace("==", "").replace("!=", ""):
++            return None
++        q.kind, q.cond = "ifgoto", m[1]
++        q.use = {R._key(x) for x in R._REG.finditer(m[1])}
++        return q
++    if not _CTX.search(t) and not _NOT_VALUE.search(t):
++        if s in ("", ";", "spu_arch_fence();"):
++            q.kind = "plain"
++            return q
++        if _VALUE.match(t) or _STORE.match(t):
++            q.kind = "plain"
++            rhs = t
++            if _VALUE.match(t):
++                d, rhs = t.split(" = ", 1)
++                q.wr = {R._key(R._REG.match(d))}
++            q.use = {R._key(x) for x in R._REG.finditer(rhs)}
++            q.kill = q.wr - q.use
++            return q
++    # `if (registers or context flags) { ...; leave; }`: flush on that way only.
++    m = re.match(r"^if \(([^;{}]*)\) \{ ([^{}]*" + _LEAVE + r") \}$", s)
++    if m and "=" not in m[1].replace("==", "").replace("!=", "").replace(">=", "").replace("<=", "") \
++            and not re.search(r"\bctx\b(?!->)", m[1]) and not re.search(r"\bif\b", m[2]):
++        q.kind, q.esc, q.cond, q.body = "ifesc", "leave", m[1], m[2]
++        q.use = {R._key(x) for x in R._REG.finditer(m[1])}
++        return q
++    # Anything else runs on *ctx, like a call.
++    q.kind, q.esc = "esc", "call"
++    if "if" not in re.findall(r"\w+", s) and re.search(_LEAVE + r"(?: \})?$", s):
++        q.esc, q.falls = "leave", False
++    return q
++
++
++def localize(lines):
++    """The body lines of one function, rewritten, or None to keep them."""
++    return R.localize(lines, parse=_parse, typeof=lambda k: "u128", prologue=())
+diff --git a/tools/test_spu_float_rz_mode.py b/tools/test_spu_float_rz_mode.py
+index ca1af4e3..e1e0ea18 100755
+--- a/tools/test_spu_float_rz_mode.py
++++ b/tools/test_spu_float_rz_mode.py
+@@ -1,34 +1,62 @@
+ #!/usr/bin/env python3
+ """SPU_FLOAT_RZ: FPCR is round toward zero inside spu_run_with_halt and the caller's afterwards."""
++import itertools
+ import os
++import platform
+ import subprocess
+ import tempfile
+ from pathlib import Path
+ 
+-if os.name == 'nt':
+-    print('SKIP: fixture currently requires the POSIX compiler/linker')
+-    raise SystemExit(0)
++nt = os.name == 'nt'
+ root = Path(__file__).resolve().parents[1]
+ spu = root / 'runtime/spu'
+ sources = ['spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
+            'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
+            'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c']
++x86 = platform.machine().lower() in ('amd64', 'x86_64')
++cc = os.environ.get('CC', 'clang' if nt else 'cc')
++common = [cc, '-std=gnu17', '-O1', '-UNDEBUG', *(['-w'] if nt else []),
++          '-I'+str(root/'include'), '-I'+str(spu), '-I'+str(root/'runtime/platform')]
++PLAIN = ['-msse4.1'] if x86 else []
+ with tempfile.TemporaryDirectory(prefix='spu-float-rz-mode-') as tmp:
+-    binary = Path(tmp) / 'test'
+-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
+-                    '-I'+str(root/'include'), '-I'+str(spu),
+-                    '-I'+str(root/'runtime/platform'),
+-                    str(spu/'tests/test_spu_float_rz_mode.c'),
+-                    *[str(spu / name) for name in sources],
+-                    str(root/'runtime/platform/win32_compat.c'), '-pthread', '-lm',
+-                    '-o', str(binary)], check=True)
+-    for rz in ('0', '1'):
+-        env = {k: v for k, v in os.environ.items()
+-               if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+-        env['SPU_FLOAT_RZ'] = rz
+-        result = subprocess.run([str(binary)], capture_output=True, text=True,
+-                                timeout=10, cwd=tmp, env=env)
+-        print(result.stdout.strip())
+-        if result.returncode:
+-            print(result.stderr[-2500:])
+-            raise SystemExit(f'FAILED with SPU_FLOAT_RZ={rz}')
++    def obj(name, src, flags):
++        out = Path(tmp) / (name + '.o')
++        subprocess.run([*common, *flags, '-c', str(src), '-o', str(out)], check=True)
++        return str(out)
++    # As in a game: the runtime, which enters the mode, is always built without AVX2 (it may be a
++    # ready-made library); the SPU code and the interpreter are built with it or without it.
++    runtime = [obj(Path(n).stem, spu/n, PLAIN) for n in sources if n != 'spu_interp.c']
++    runtime.append(obj('win32_compat', root/'runtime/platform/win32_compat.c', PLAIN))
++    test_c, interp_c = spu/'tests/test_spu_float_rz_mode.c', spu/'spu_interp.c'
++    builds = {'plain': PLAIN}
++    if x86:
++        builds.update({'avx2': ['-mavx2'], 'avx2+fma': ['-mavx2', '-mfma', '-ffp-contract=off']})
++    interp = {k: obj('interp-' + k, interp_c, f) for k, f in builds.items()}
++    cases = [(k, k) for k in builds] + ([('avx2', 'plain'), ('plain', 'avx2')] if x86 else [])
++    lifted = {k: obj('spu-' + k, test_c, f) for k, f in builds.items()}
++    for code, inter in cases:
++        binary = Path(tmp) / f'test-{code}-{inter}{".exe" if nt else ""}'
++        subprocess.run([cc, lifted[code], interp[inter], *runtime,
++                        *(['-lws2_32', '-lwinmm', '-ladvapi32'] if nt else ['-pthread', '-lm']),
++                        '-o', str(binary)], check=True)
++        for rz, fma, check in itertools.product(('', '0', '1'), ('', '0') if x86 else ('',), ('', '1')):
++            env = {k: v for k, v in os.environ.items()
++                   if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
++            env.pop('PS3_FLOAT_MODE_CHECK', None)
++            env.update({k: v for k, v in (('SPU_FLOAT_RZ', rz), ('SPU_FLOAT_RZ_FMA', fma),
++                                          ('PS3_FLOAT_MODE_CHECK', check)) if v})
++            if x86:
++                want = code != 'plain' and inter != 'plain' and rz != '0' and fma != '0'
++            else:
++                want = rz == '1'
++            env['TEST_EXPECT_RZ'] = str(int(want))
++            result = subprocess.run([str(binary)], capture_output=True, text=True,
++                                    timeout=60, cwd=tmp, env=env)
++            what = (f'SPU code {code}, interpreter {inter}, SPU_FLOAT_RZ={rz or "unset"}, '
++                    f'CPU FMA {"off" if fma else "as is"}, check={check or "0"}, mode wanted {int(want)}')
++            if result.returncode or 'PASS' not in result.stdout + ('' if x86 else 'PASS'):
++                print(result.stdout, result.stderr[-2500:])
++                raise SystemExit('FAILED: ' + what)
++            print('ok  ' + what)
++print('PASS: the mode is on exactly where the SPU code, the interpreter and the CPU have it; '
++      'same arithmetic everywhere')
+diff --git a/tools/test_spu_mfc_lookup_cache.py b/tools/test_spu_mfc_lookup_cache.py
+index acc320e4..75b73735 100644
+--- a/tools/test_spu_mfc_lookup_cache.py
++++ b/tools/test_spu_mfc_lookup_cache.py
+@@ -2,16 +2,15 @@
+ """Exercise real registry locks, cached lifetime and existing multi-owner DMA."""
+ import os,subprocess,tempfile
+ from pathlib import Path
+-if os.name=='nt':
+- print('SKIP: guarded MFC cache fixtures require POSIX mmap/pthreads');raise SystemExit(0)
++nt=os.name=='nt'
+ root=Path(__file__).resolve().parents[1];spu=root/'runtime/spu'
+ common=['spu_drain.c','spu_lockstep.c','spu_coherency.c','spu_workload.c','spurs_policy.c','spurs_job.c','spu_tsp_weak.c','spu_vm_pagemap.c','spurs_policy_blob_weak.c','spu_interp.c']
+ with tempfile.TemporaryDirectory(prefix='spu-mfc-cache-') as tmp:
+- exe=Path(tmp)/'cache'
++ exe=Path(tmp)/('cache.exe' if nt else 'cache')
+  flags=['-std=gnu17','-O2','-UNDEBUG']
+- if os.environ.get('GUARD_ALLOCATOR')=='1':flags+=['-DMFC_CACHE_GUARDED_ALLOCATOR']
++ if os.environ.get('GUARD_ALLOCATOR')=='1' and not nt:flags+=['-DMFC_CACHE_GUARDED_ALLOCATOR']
+  if os.environ.get('SANITIZERS'):flags+=['-fsanitize='+os.environ['SANITIZERS'],'-fno-sanitize-recover=all','-g']
+- cmd=[os.environ.get('CC','cc'),*flags,'-I'+str(root/'include'),'-I'+str(spu),'-I'+str(root/'runtime/platform'),str(spu/'tests/test_spu_mfc_lookup_cache.c'),*[str(spu/c) for c in common],str(root/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(exe)]
++ cmd=[os.environ.get('CC','clang' if nt else 'cc'),*flags,'-I'+str(root/'include'),'-I'+str(spu),'-I'+str(root/'runtime/platform'),str(spu/'tests/test_spu_mfc_lookup_cache.c'),*[str(spu/c) for c in common],str(root/'runtime/platform/win32_compat.c'),*(['-w','-I'+str(spu/'tests/win32'),'-lws2_32','-lwinmm','-ladvapi32'] if nt else ['-pthread','-lm']),'-o',str(exe)]
+  subprocess.run(cmd,check=True)
+  for mode in (None,'0','1'):
+   env=dict(os.environ);env.pop('SPU_MFC_LOOKUP_CACHE',None)
+diff --git a/tools/test_spu_reglocal.py b/tools/test_spu_reglocal.py
+new file mode 100644
+index 00000000..e7ee694f
+--- /dev/null
++++ b/tools/test_spu_reglocal.py
+@@ -0,0 +1,246 @@
++#!/usr/bin/env python3
++"""spu_lifter --reg-locals (spu_reglocal.py) changes no result.
++
++Random functions in the line forms the SPU lifter emits are rewritten by the
++pass, and both versions run from the same random registers and local store.
++Every call, channel access, stop and exit hashes the WHOLE register file it is
++handed and then scrambles part of it, so a register that was not brought up to
++date before one, or not read back after it, shows. Compared: that trace, the
++final registers and the local store.
++
++SPU_REGLOCAL_LIFT=<spu_recomp.c of a lift WITHOUT --reg-locals> (several,
++separated by os.pathsep) does the same with every function of a real image.
++
++The rewritten C is also compiled with -Wconditional-uninitialized, so a local
++that some path reads before it holds its register is an error.
++"""
++import os
++import random
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "tools"))
++import spu_reglocal as S  # noqa: E402
++
++PRE = r"""
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <setjmp.h>
++#include "spu_context.h"
++#include "spu_helpers.h"
++/* the watch list of spu_channels.c, which is off here */
++int g_spu_ls_watch_n;
++void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr) { }
++static uint64_t trace, seed; static int fuel; static jmp_buf out_of_fuel; static long done, cut; static int ended;
++static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
++static void mix(uint64_t x) { trace = (trace ^ x) * 0x9E3779B97F4A7C15ull; trace ^= trace >> 29; }
++static void step(int n) { fuel -= n; if (fuel < 0) longjmp(out_of_fuel, 1); }
++static void see(const spu_context* c, uint64_t who) {
++    const uint64_t* p = (const uint64_t*)c->gpr; mix(who);
++    for (int i = 0; i < 256; i++) mix(p[i]);
++    mix(c->pc); mix(c->host_depth); mix(c->int_enable); mix(c->status); mix(c->stop_code); mix(c->drain_ret_pc); }
++/* Addresses, small numbers, floats and noise: what branches and accesses like to see. */
++static void reg(spu_context* c, int r) {
++    const int k = (int)(rnd() & 3);
++    for (int i = 0; i < 4; i++) {
++        const uint32_t v = (uint32_t)(rnd() >> 13); float f = (float)(int)(v & 0xFFFFF) / 64 - 4000;
++        if (k == 0) c->gpr[r]._u32[i] = v & 0x3FFF0; else if (k == 1) c->gpr[r]._u32[i] = v & 3;
++        else if (k == 2) memcpy(&c->gpr[r]._u32[i], &f, 4); else c->gpr[r]._u32[i] = v; } }
++static void scramble(spu_context* c, int n) { while (n--) reg(c, (int)(rnd() & 127)); }
++static void callee(spu_context* c, uint64_t who) { step(20); see(c, who); scramble(c, 24); c->int_enable = (int)(rnd() & 1); }
++static void leave(spu_context* c, uint64_t who) { see(c, who); }
++static u128 chan_r(spu_context* c, uint64_t ch) { callee(c, 0x100 + ch); return c->gpr[rnd() & 127]; }
++static void chan_w(spu_context* c, uint64_t ch, u128 v) { mix(v._u32[0]); mix(v._u32[3]); callee(c, 0x200 + ch); }
++/* stop: serviced (goes on) or not */
++static void stopped(spu_context* c, uint64_t who) { callee(c, who); if (rnd() & 1) c->status = SPU_STATUS_RUNNING; }
++#undef SPU_DIRECT
++#undef SPU_RET
++#undef SPU_RET_REG
++#define SPU_DIRECT(c, PC, FN) do { mix((uint64_t)(PC)); leave(c, 1); return; } while (0)
++#define SPU_RET(c) do { leave(c, 2); return; } while (0)
++#define SPU_RET_REG(c, n) do { mix((c)->gpr[n]._u32[0]); leave(c, 3); return; } while (0)
++#define spu_rdch(c, ch) chan_r(c, (uint64_t)(ch))
++#define spu_rchcnt(c, ch) (chan_r(c, 64 + (uint64_t)(ch))._u32[0] & 1)
++#define spu_wrch(c, ch, v) chan_w(c, (uint64_t)(ch), v)
++#define spu_stop(c) stopped(c, 4)
++#define spu_halt(c) stopped(c, 5)
++#define spu_drain_call(c, pc) callee(c, 6)
++#define spu_indirect_branch(c) callee(c, 7)
++#define spu_img_restore(c, i) ((void)(i))
++#undef fprintf
++#define fprintf(...) ((void)0)
++#define spu_unsupported(a, m) mix(a)
++static void* trampoline;
++#define g_spu_trampoline_fn trampoline
++"""
++
++RUN = r"""
++static uint8_t* ls0;
++static void run(void (*f)(spu_context*), spu_context* c, uint64_t s) {
++    seed = s * 0x9E3779B97F4A7C15ull | 1; trace = 0; fuel = FUEL; trampoline = 0;
++    for (int i = 0; i < 128; i++) reg(c, i);
++    memcpy(c->ls, ls0, SPU_LS_SIZE);
++    c->pc = 0; c->int_enable = (int)(rnd() & 1); c->event_status = (uint32_t)rnd() & 3; c->event_mask = (uint32_t)rnd() & 3;
++    c->status = SPU_STATUS_RUNNING; c->stop_code = 0; c->host_depth = 1; c->drain_ret_pc = 0;
++    if (!setjmp(out_of_fuel)) { f(c); see(c, 8); mix(trampoline != 0); done++; ended = 1; }
++    else cut++;
++    const uint64_t* p = (const uint64_t*)c->ls; for (size_t i = 0; i < SPU_LS_SIZE / 8; i++) mix(p[i]);
++}
++int main(void) {
++    static spu_context c; int bad = 0, whole = 0, always = 0, n = (int)(sizeof refT / sizeof *refT);
++    spu_context_init(&c, 0);
++    g_spu_ls_rdiag = g_spu_ls_wdiag = 0;
++    ls0 = (uint8_t*)malloc(SPU_LS_SIZE); seed = 99;
++    for (size_t i = 0; i < SPU_LS_SIZE; i += 16) { spu_context t; (void)t; u128 v; for (int k = 0; k < 4; k++) v._u32[k] = (rnd() & 1) ? (uint32_t)rnd() & 0x3FFF0 : (uint32_t)rnd() & 0xC2FFFFFF; memcpy(ls0 + i, &v, 16); }
++    for (int i = 0; i < n; i++) { int e = 0; for (int k = 1; k <= SEEDS; k++) {
++        ended = 0;
++        run(refT[i], &c, 77ull * (uint64_t)i + (uint64_t)k); const uint64_t a = trace; run(locT[i], &c, 77ull * (uint64_t)i + (uint64_t)k);
++        if (a != trace) { if (bad++ < 8) printf("%s differs (seed %d)\n", nameT[i], k); break; }
++        e += ended;
++    } whole += e > 0; always += e == SEEDS; }
++    printf("%d functions, %d differ; reached their end in every run %d, in some %d, in none %d (runs %ld, cut off %ld)\n",
++           n, bad, always, whole - always, n - whole, done / 2, cut / 2); return bad != 0; }
++"""
++
++
++def body(rng):
++    """The body of one function, one emitted-style line an instruction."""
++    nl = rng.randint(1, 6)
++    labels = [f"loc_{i:08X}" for i in range(nl)]
++    r = lambda: rng.randrange(14)
++    g = lambda: f"ctx->gpr[{r()}]"
++    w = lambda: g() + "._u32[0]"
++    leave = lambda: rng.choice(["SPU_DIRECT(ctx, 0x1230, spu_func_00001230);", "SPU_RET(ctx);", "ctx->int_enable = 1; SPU_RET(ctx);",
++                                f"SPU_RET_REG(ctx, {r()});",
++                                f"ctx->pc = {w()}; g_spu_trampoline_fn = spu_indirect_branch_fn; return;"])
++    cond = lambda: rng.choice([f"{w()} == 0", f"{w()} != 0", f"{g()}._u16[0] == 0", f"{g()}._u16[0] != 0"])
++    frame = ("{ int32_t _si = (int32_t)ctx->image_id; uint32_t _dr = ctx->drain_ret_pc; ctx->drain_ret_pc = 0x44; ctx->host_depth++; "
++             "callee(ctx, 0x99); spu_drain_call(ctx, 0x44); ctx->host_depth--; ctx->drain_ret_pc = _dr; spu_img_restore(ctx, _si); }")
++    plain = [
++        lambda: f"{g()} = spu_a({g()}, {g()});", lambda: f"{g()} = spu_a({g()}, {g()});", lambda: f"{g()} = spu_il({rng.randrange(-9, 9)});",
++        lambda: f"{g()} = spu_ila(0x{rng.randrange(1 << 18):X});", lambda: f"{g()} = spu_ori({g()}, 0);", lambda: f"{g()} = spu_cgt({g()}, {g()});",
++        lambda: f"{g()} = spu_shufb({g()}, {g()}, {g()});", lambda: f"{g()} = spu_selb({g()}, {g()}, {g()});",
++        lambda: f"{g()} = spu_fma({g()}, {g()}, {g()});", lambda: f"{g()} = spu_rotqby({g()}, {g()});",
++        lambda: f"{g()} = spu_ls_read128(ctx, {w()} + {rng.randrange(-4, 4) * 16});", lambda: f"{g()} = spu_ls_read128(ctx, {w()} + {w()});",
++        lambda: f"{g()} = spu_ls_read128(ctx, 0x1490);", lambda: f"spu_ls_write128(ctx, {w()} + 0x20, {g()});",
++        lambda: f"spu_ls_write128(ctx, {w()} + {w()}, {g()});", lambda: "/* nop */;", lambda: "spu_arch_fence();",
++        lambda: "/* branch hint (ignored) */;", lambda: f"{(x := g())} = spu_sfx({g()}, {g()}, {x});",
++    ]
++    flow = [
++        lambda i: f"{g()} = spu_link(0x44); " + frame,
++        lambda i: f"{{ uint32_t _tg = {w()}; {g()} = spu_link(0x44); ctx->pc = _tg; ctx->host_depth++; spu_indirect_branch(ctx); spu_drain_call(ctx, 0x44); ctx->host_depth--; }}",
++        lambda i: f"{g()} = spu_rdch(ctx, 24);", lambda i: f"{g()} = spu_pref_u32(spu_rchcnt(ctx, 23));", lambda i: f"spu_wrch(ctx, 16, {g()});",
++        lambda i: f"if ({cond()}) goto {rng.choice(labels[i:] or labels[-1:])};" if i < nl else "/* nop */;",
++        lambda i: f"if ({cond()}) goto {rng.choice(labels)};",
++        lambda i: f"if ({cond()}) {{ {leave()} }}", lambda i: f"if ({cond()}) {{ {leave()} }}",
++        lambda i: "if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) { ctx->pc = 0x50; g_spu_trampoline_fn = spu_indirect_branch_fn; return; }",
++        lambda i: "ctx->stop_code = 0x110u; ctx->status = SPU_STATUS_STOPPED_BY_STOP; spu_stop(ctx); if (ctx->status != SPU_STATUS_RUNNING) return;",
++        lambda i: f"if ((int32_t){w()} > (int32_t)(99)) {{ extern void spu_halt_x(spu_context*); ctx->status = SPU_STATUS_STOPPED_BY_HALT; spu_halt(ctx); return; }}",
++        lambda i: f"{{ int cfl_l = spu_cfl_unmodelled_lane({(x := g())}, 3, 0); if (cfl_l >= 0) {{ ctx->pc = 0x60; spu_halt(ctx); return; }} }} {g()} = spu_cflts({x}, 3);",
++    ]
++    out = []
++    for i in range(nl + 1):
++        for _ in range(rng.randint(0, 10)):
++            out.append("    " + (rng.choice(plain)() if rng.random() < .75 else rng.choice(flow)(i)))
++        if i < nl:
++            k = rng.random()
++            if k < .08:
++                out.append(f"    goto {rng.choice(labels[i:])};")
++            elif k < .16:
++                out.append(f"    {{ {leave()} }}" if rng.random() < .5 else f"    {leave()}")
++            out.append(f"{labels[i]}:")
++    out.append("    " + leave())
++    return out
++
++
++def emit(pairs, fuel, seeds, pre=PRE):
++    """One C file with both forms of every (name, lines) and the driver."""
++    a, b, names = [], [], []
++    for name, x, y in pairs:
++        for lines, p, out in ((x, "ref", a), (y, "loc", b)):
++            t = re.sub(r"\b(goto \w+;)", r"{ step(1); \1 }", "\n".join(lines))
++            out.append(f"static void {p}_{name}(spu_context* ctx) {{\n{t}\n}}")
++        names.append(name)
++    tab = "".join(f"static void (*const {p}T[])(spu_context*) = {{" + ",".join(f"{p}_{n}" for n in names) + "};\n" for p in ("ref", "loc"))
++    tab += "static const char* const nameT[] = {" + ",".join(f'"{n}"' for n in names) + "};\n"
++    err = "".join(f'#pragma clang diagnostic error "-W{w}"\n' for w in ("conditional-uninitialized", "uninitialized", "sometimes-uninitialized"))
++    return (pre + "static void spu_indirect_branch_fn(spu_context* c) { (void)c; }\n" + "\n".join(a) + "\n#pragma clang diagnostic push\n" + err
++            + "\n".join(b) + "\n#pragma clang diagnostic pop\n" + tab + f"#define FUEL {fuel}\n#define SEEDS {seeds}\n" + RUN)
++
++
++def build_and_run(text, what):
++    cc = os.environ.get("CC") or shutil.which("clang")
++    if not cc:
++        if os.environ.get("CI"):
++            raise SystemExit("FAIL: no C compiler found")
++        print("skip: needs clang")
++        return
++    with tempfile.TemporaryDirectory() as td:
++        c, exe = Path(td) / "t.c", Path(td) / ("t.exe" if os.name == "nt" else "t")
++        c.write_text(text, encoding="latin-1")
++        r = subprocess.run([cc, "-std=gnu17", "-O1", "-Wno-everything", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off",
++                            *(["-mavx2"] if os.name == "nt" else []), "-I" + str(ROOT / "runtime" / "spu"), "-I" + str(ROOT / "include"),
++                            "-o", str(exe), str(c), *([] if os.name == "nt" else ["-lm"])], capture_output=True, text=True)
++        assert r.returncode == 0, "does not build: " + (r.stderr + r.stdout)[:3000]
++        r = subprocess.run([str(exe)], capture_output=True, text=True)
++        print(f"  {what}: " + r.stdout.strip().replace("\n", "\n  "))
++        assert r.returncode == 0, f"exit {r.returncode}"
++
++
++def test_random_functions():
++    for s in (1, 2, 3):
++        rng, pairs = random.Random(s), []
++        for i in range(int(os.environ.get("REGLOCAL_FUNCS", "250"))):
++            x = body(rng)
++            y = S.localize(x)
++            if y is None:                    # only when no line works on registers alone
++                q = [S._parse(z) for z in x]
++                assert all(q) and not any(z.use or z.wr for z in q), "refused:\n" + "\n".join(x)
++            pairs.append((f"f{i}", x, y or x))
++        build_and_run(emit(pairs, 300, 60), f"seed {s}")
++
++
++def test_lifted_files():
++    for path in filter(None, os.environ.get("SPU_REGLOCAL_LIFT", "").split(os.pathsep)):
++        text, pairs, refused = Path(path).read_text(encoding="latin-1"), [], 0
++        for m in re.finditer(r"^void (\w+func_[0-9A-F]+)\(spu_context\* ctx\) \{\n(.*?)^\}$", text, re.M | re.S):
++            x = m[2].rstrip("\n").split("\n")
++            y = S.localize(x)
++            if y is None:
++                refused += "ctx->gpr" in m[2]
++                continue
++            x, y = ([z.replace("extern void spu_halt(spu_context*); ", "") for z in ls] for ls in (x, y))
++            fix = lambda ls: [re.sub(r"\b\w+func_([0-9A-F]+)\(ctx\)", r"callee(ctx, 0x\1u)",
++                                     re.sub(r"g_spu_trampoline_fn = \w+;", "g_spu_trampoline_fn = spu_indirect_branch_fn;", z)) for z in ls]
++            pairs.append((m[1].split("_spu_")[-1], fix(x), fix(y)))
++        build_and_run(emit(pairs, 4000, 12), f"{Path(path).parent.name} ({refused} refused)")
++
++
++def test_forms():
++    f = lambda *ls: S.localize(["    " + x if not x.endswith(":") else x for x in ls])
++    out = "\n".join(f("ctx->gpr[3] = spu_a(ctx->gpr[4], ctx->gpr[5]);", "spu_wrch(ctx, MFC_Cmd, ctx->gpr[3]);", "ctx->gpr[6] = spu_ori(ctx->gpr[4], 0);", "SPU_RET(ctx);"))
++    before, after = out.split("spu_wrch(ctx, MFC_Cmd, ctx->gpr[3]);")
++    assert "ctx->gpr[3] = _g3;" in before and "_g4 = ctx->gpr[4];" in after and "ctx->gpr[6] = _g6;" in after, out
++    loop = "\n".join(f("ctx->gpr[9] = spu_il(0);", "loc_00000010:", "ctx->gpr[9] = spu_a(ctx->gpr[9], ctx->gpr[3]);",
++                       "if (ctx->gpr[9]._u32[0] != 0) goto loc_00000010;", "SPU_RET(ctx);")).split("loc_00000010:")
++    assert "_g3 = ctx->gpr[3];" in loop[0] and "= ctx->" not in loop[1], loop
++    # A register chosen at run time sees an up-to-date *ctx, also in a condition, and what it wrote is read back.
++    for line in ("if (ctx->gpr[n]._u32[0] == 0) { SPU_RET(ctx); }", "ctx->gpr[n] = spu_a(ctx->gpr[4], ctx->gpr[5]);", "spu_ls_write128(ctx, 0x10, ctx->gpr[n]);",
++                 "ctx->gpr[9] = spu_a(ctx->gpr[n], ctx->gpr[4]);", "spu_touch(&ctx->gpr[4]);", "ctx->gpr[9] = spu_a(*&ctx->gpr[4], ctx->gpr[5]);"):
++        before, after = "\n".join(f("ctx->gpr[3] = spu_a(ctx->gpr[4], ctx->gpr[5]);", line, "ctx->gpr[6] = spu_ori(ctx->gpr[3], 0);", "SPU_RET(ctx);")).split(line)
++        assert "ctx->gpr[3] = _g3;" in before and "_g3 = ctx->gpr[3];" in after, line
++    for bad in ("if (ctx->gpr[n]._u32[0] == 0) goto loc_00000010;", "if (ctx->int_enable) goto loc_00000010;", "{ goto loc_00000010; }"):
++        assert f("ctx->gpr[3] = spu_il(1);", "loc_00000010:", bad, "SPU_RET(ctx);") is None, bad
++
++
++if __name__ == "__main__":
++    for name, fn in list(globals().items()):
++        if name.startswith("test_") and callable(fn):
++            fn()
++            print("ok", name)
+diff --git a/tools/test_spu_task_pool.py b/tools/test_spu_task_pool.py
+index b21086dc..1a1ff369 100644
+--- a/tools/test_spu_task_pool.py
++++ b/tools/test_spu_task_pool.py
+@@ -7,14 +7,10 @@ import subprocess
+ import tempfile
+ from pathlib import Path
+ 
+-if os.name == 'nt':
+-    print('SKIP: the task pool is POSIX only (Windows keeps one thread per task)')
+-    raise SystemExit(0)
+-
+ root = Path(__file__).resolve().parents[1]
+ with tempfile.TemporaryDirectory(prefix='ps3-spu-task-pool-') as tmp:
+-    binary = Path(tmp) / 'test'
+-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-Wall', '-Wextra', '-Werror',
+-                    '-pthread', '-I' + str(root / 'runtime/spu'),
++    binary = Path(tmp) / ('test.exe' if os.name == 'nt' else 'test')
++    subprocess.run([os.environ.get('CC', 'clang' if os.name == 'nt' else 'cc'), '-std=gnu17', '-O1', '-Wall', '-Wextra', '-Werror',
++                    *([] if os.name == 'nt' else ['-pthread']), '-I' + str(root / 'runtime/spu'),
+                     str(root / 'tests/test_spu_task_pool.c'), '-o', str(binary)], check=True)
+     subprocess.run([str(binary)], check=True, timeout=120)
+-- 
+2.56.1.windows.1
+

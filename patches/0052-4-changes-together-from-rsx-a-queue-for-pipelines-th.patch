@@ -1,0 +1,1602 @@
+From 0a450579c255cd79e3bbfc30c25af1bd2686640d Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:42:19 +0100
+Subject: [PATCH 52/58] 4 changes together, from: rsx: a queue for pipelines
+ that are known before the first draw needs them
+
+- rsx: a queue for pipelines that are known before the first draw needs them
+- rsx: the shader list: pipelines by checksums and drawing states, found in guest memory
+- rsx: texture heaps can be made ahead and kept
+- rsx: make shaders, texture heaps and upload buffers in menus and loading screens
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                           |   6 +
+ libs/video/rsx_d3d12_backend.c           | 515 ++++++++++++++++++-----
+ libs/video/rsx_d3d12_pipes.c             |  60 ++-
+ libs/video/rsx_d3d12_pipes.h             |   6 +
+ libs/video/rsx_shader_hints.c            | 213 ++++++++++
+ libs/video/rsx_shader_hints.h            |  74 ++++
+ libs/video/rsx_tex_heap.h                |  57 ++-
+ libs/video/tests/test_rsx_d3d12_pipes.c  |  30 ++
+ libs/video/tests/test_rsx_shader_hints.c | 143 +++++++
+ libs/video/tests/test_rsx_tex_heap.c     |   7 +
+ 10 files changed, 981 insertions(+), 130 deletions(-)
+ create mode 100644 libs/video/rsx_shader_hints.c
+ create mode 100644 libs/video/rsx_shader_hints.h
+ create mode 100644 libs/video/tests/test_rsx_shader_hints.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 99bb21e1..d2477bbc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -695,6 +695,12 @@ if(PS3RECOMP_BUILD_TESTS)
+             libs/video/rsx_shader_store.c)
+         target_include_directories(test_rsx_shader_store PRIVATE include libs/video)
+         add_test(NAME rsx_shader_store COMMAND test_rsx_shader_store)
++        # Pipelines a title is known to need, made while it loads.
++        add_executable(test_rsx_shader_hints
++            libs/video/tests/test_rsx_shader_hints.c
++            libs/video/rsx_shader_hints.c)
++        target_include_directories(test_rsx_shader_hints PRIVATE include libs/video)
++        add_test(NAME rsx_shader_hints COMMAND test_rsx_shader_hints)
+         add_executable(test_rsx_d3d12_pipes
+             libs/video/tests/test_rsx_d3d12_pipes.c
+             libs/video/rsx_d3d12_pipes.c
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 183ec708..23e2bf3a 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -56,6 +56,8 @@
+ #include <d3dcompiler.h>
+ #include "rsx_d3d12_device.h"
+ #include "rsx_d3d12_pipes.h"
++#include "rsx_shader_hints.h"
++#include <psapi.h>
+ #include "rsx_tex_heap.h"
+ 
+ /* Link libraries */
+@@ -203,7 +205,6 @@ static int s_ix_run_valid;
+  * pass N's output is sampled by pass N+1 and possibly by later frames. */
+ typedef struct {
+     ID3D12Resource*       res;
+-    ID3D12Resource*       up;          /* init-upload staging (kept alive) */
+     u32                   off, w, h;   /* raw RSX offset + dims */
+     u32                   dxgi;        /* DXGI_FORMAT of the resource */
+     D3D12_RESOURCE_STATES st;          /* tracked resource state */
+@@ -286,7 +287,7 @@ static int s_tex_head[4096];   /* by TEX_HASH(key), slot index + 1 */
+  * vs dbgfont-gcm's text VP); compiling only the first left later draws
+  * transformed by the wrong program (text offscreen). */
+ typedef struct {
+-    u32 hash;               /* of the ucode */
++    u32 hash, size, head;   /* of the ucode; head: rsx_hint_head_vp */
+     rsx_shader* vs;         /* may still be compiling (rsx_d3d12_pipes.h) */
+     int uses_c03;
+ } VPVSEntry;
+@@ -491,6 +492,9 @@ typedef struct {
+ 
+ static D3D12State s_d3d;
+ static void vp_pipe_desc(const rsx_pipe_state* st, D3D12_GRAPHICS_PIPELINE_STATE_DESC* out, D3D12_INPUT_ELEMENT_DESC il[16]);
++static void hints_start(void);
++static void hints_stop(void);
++static int vp_text(const u8* code, u32 bytes, char* out, u32 size);
+ 
+ /* The texture sets of the batch being recorded, by content. */
+ static TexSet s_tex_set[MAX_DRAWS];
+@@ -664,31 +668,49 @@ static int perf_on(void)
+ static double perf_since(double now, double* last) { const double d = now >= *last ? now - *last : now; *last = now; return d * 1000.0; }
+ /* PERF=1: graphics memory of this program, whenever it has grown by 64 MB. */
+ static void perf_memory(void);
++static u32 perf_draws(void);            /* of the last picture */
++/* The counters as they were at the last picture. */
++static struct { double q[RSX_PERF_N], um, uc, ub, tg, tex, srv, pso, dec; int nup; } s_pp;
++static void perf_zeroed(void)           /* before the counters go back to 0: what this picture already did still counts */
++{
++    for (int i = 0; i < RSX_PERF_N; i++) s_pp.q[i] -= g_rsx_perf.s[i];
++    s_pp.um -= s_perf_upm; s_pp.uc -= s_perf_upc; s_pp.ub -= s_perf_upb; s_pp.tg -= s_perf_tgt;
++    s_pp.tex -= s_perf_tex; s_pp.srv -= s_perf_srv; s_pp.pso -= s_perf_pso; s_pp.dec -= s_perf_dec; s_pp.nup -= s_perf_nup;
++}
+ static void perf_picture(void)
+ {
+-    static double prev, q[RSX_PERF_N], um, uc, ub, tg, tex, srv, pso, dec, cs, ps;
+-    static int nup; static u32 nc, np, nd, os, op;
++    static double prev, cs, ps;
++    static u32 nc, np, nd, os, op;
+     static unsigned pic;
+     double ms[RSX_PERF_N];
+     rsx_pipes_stats st;
+     const double now = perf_now(), whole = prev > 0.0 ? (now - prev) * 1000.0 : 0.0;
+     prev = now; pic++;
+     if (pic % 100 == 0) perf_memory();
+-    for (int i = 0; i < RSX_PERF_N; i++) ms[i] = perf_since(g_rsx_perf.s[i], &q[i]);
++    for (int i = 0; i < RSX_PERF_N; i++) ms[i] = perf_since(g_rsx_perf.s[i], &s_pp.q[i]);
+     rsx_pipes_get_stats(&st);
+-    const double t = perf_since(s_perf_tex, &tex), v = perf_since(s_perf_srv, &srv), p = perf_since(s_perf_pso, &pso), d = perf_since(s_perf_dec, &dec);
++    const double t = perf_since(s_perf_tex, &s_pp.tex), v = perf_since(s_perf_srv, &s_pp.srv), p = perf_since(s_perf_pso, &s_pp.pso), d = perf_since(s_perf_dec, &s_pp.dec);
+     const double c = perf_since(st.compile_s, &cs), m = perf_since(st.pipe_s, &ps);
+-    const double a = perf_since(s_perf_upm, &um), b = perf_since(s_perf_upc, &uc), mb = perf_since(s_perf_upb, &ub) / 1000.0;
+-    const double targets = perf_since(s_perf_tgt, &tg);
+-    const int up = s_perf_nup >= nup ? s_perf_nup - nup : s_perf_nup;
+-    if (whole > 40.0 || ms[RSX_PERF_RECORD] > 8.0)
++    const double a = perf_since(s_perf_upm, &s_pp.um), b = perf_since(s_perf_upc, &s_pp.uc), mb = perf_since(s_perf_upb, &s_pp.ub) / 1000.0;
++    const double targets = perf_since(s_perf_tgt, &s_pp.tg);
++    const int up = s_perf_nup >= s_pp.nup ? s_perf_nup - s_pp.nup : s_perf_nup;
++    /* How much time there was between the last pipeline made early and the first picture of a race. */
++    static u32 early_was, warm_was; static int race;
++    if (early_was && !st.early_left) fprintf(stderr, "[shader-list] at %.1f s, picture %u: the queue is empty, %u pipelines made early%c", now, pic, st.early, 10);
++    if (warm_was && !st.warm_left) fprintf(stderr, "[shader-cache] at %.1f s, picture %u: every pipeline of earlier runs is made%c", now, pic, 10);
++    if (!race && perf_draws() >= 600u) fprintf(stderr, "[PERF-P] at %.1f s, picture %u: many draws, a race begins; still to make early: %u from the list, %u of earlier runs%c", now, pic, st.early_left, st.warm_left, 10);
++    early_was = st.early_left; warm_was = st.warm_left; race = perf_draws() >= 600u;
++    /* A picture at 30 a second takes 33.4 ms. One that would have been there in time without its waits is the title's. */
++    const double waits = ms[RSX_PERF_WAIT_EMPTY] + ms[RSX_PERF_WAIT_SEMA] + ms[RSX_PERF_WAIT_PARK] + ms[RSX_PERF_WAIT_OTHER];
++    if (whole > 35.0 || ms[RSX_PERF_RECORD] > 8.0)
+         fprintf(stderr, "[PERF-P] picture %u at %.1f s: %.1f ms | walk %.1f empty %.1f semaphore %.1f park %.1f other %.1f gpu %.1f | record %.1f"
+                         " (textures %.1f, %d copied: make %.1f, convert %.1f, %.1f MB; srv %.1f; pso %.1f, of it to HLSL %.1f; targets %.1f) submit %.1f present %.1f |"
+-                        " all threads: %u compiled %.1f ms, %u from disk, %u pipelines %.1f ms, %u left to make early; on this thread: %u shaders, %u pipelines%c",
++                        " all threads: %u compiled %.1f ms, %u from disk, %u pipelines %.1f ms, %u left to make early, %u of %u from the list used; on this thread: %u shaders, %u pipelines | %s%c",
+                 pic, now, whole, ms[RSX_PERF_WALK], ms[RSX_PERF_WAIT_EMPTY], ms[RSX_PERF_WAIT_SEMA], ms[RSX_PERF_WAIT_PARK], ms[RSX_PERF_WAIT_OTHER],
+                 ms[RSX_PERF_GPU], ms[RSX_PERF_RECORD], t, up, a, b, mb, v, p, d, targets, ms[RSX_PERF_SUBMIT], ms[RSX_PERF_PRESENT],
+-                st.compiled - nc, c, st.from_disk - nd, st.pipes - np, m, st.warm_left, st.own_shaders - os, st.own_pipes - op, 10);
+-    nup = s_perf_nup; nc = st.compiled; np = st.pipes; nd = st.from_disk; os = st.own_shaders; op = st.own_pipes;
++                st.compiled - nc, c, st.from_disk - nd, st.pipes - np, m, st.warm_left, st.early_used, st.early, st.own_shaders - os, st.own_pipes - op,
++                whole <= 35.0 ? "in time" : whole - waits < 33.0 ? "waiting for the game" : "drawing", 10);
++    s_pp.nup = s_perf_nup; nc = st.compiled; np = st.pipes; nd = st.from_disk; os = st.own_shaders; op = st.own_pipes;
+ }
+ /* Debug switches read on every draw, quad or bind go through this: getenv
+  * takes the CRT environment lock and scans every variable, and a dozen of
+@@ -1568,6 +1590,7 @@ static int init_d3d12(u32 width, u32 height)
+                 sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
+                 &IID_ID3D12RootSignature, (void**)&s_d3d.vp_root_sig);
+             rsx_pipes_init(s_d3d.device, sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig), vp_pipe_desc);
++            hints_start();
+             sig->lpVtbl->Release(sig);
+         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
+ 
+@@ -1702,9 +1725,17 @@ static void wait_for_gpu(void)
+ typedef struct { IUnknown* object; rsx_texheap_range mem; } Retired;
+ static Retired* s_retired;
+ static u32 s_retired_n, s_retired_cap;
++#define TEX_HEAPS 12        /* MotorStorm: 9 are in use in its first race, 12 in The Mudpool */
++static int env_num0(const char* name, int otherwise) { const char* e = getenv(name); return e && *e ? atoi(e) : otherwise; }
+ static rsx_texheap s_texheap;           /* the guest textures' memory */
+ /* Upload space for the textures the ring has no room for in this picture. */
+ static ID3D12Resource* s_tex_more;
++/* Two large upload buffers made in the menus and used again and again, for what does not fit the ring: the textures
++ * of a race's first picture (71 MB) and a new 4096x4096 render target (64 MB). Making such a buffer takes longer than
++ * filling it. */
++#define UP_N 2
++#define UP_BYTES (64u << 20)
++static struct { ID3D12Resource* res; u8* p; u64 used, touched; } s_up[UP_N];
+ static u8* s_tex_more_ptr;
+ static u64 s_tex_more_used, s_tex_more_size;
+ 
+@@ -1760,6 +1791,48 @@ static void release_retired(void)
+         rsx_texheap_free(&s_texheap, &r->mem);
+     }
+     s_tex_more = NULL;          /* it was on the list from the start */
++    for (int i = 0; i < UP_N; i++) s_up[i].used = 0;    /* the GPU has read them */
++}
++
++/* A place in one of them for this picture, or NULL. */
++static u8* up_take(u64 bytes, ID3D12Resource** res, u64* at)
++{
++    for (int i = 0; i < UP_N; i++) {
++        const u64 a = (s_up[i].used + 511u) & ~(u64)511u;       /* placement alignment */
++        if (!s_up[i].res || a + bytes > UP_BYTES) continue;
++        s_up[i].used = a + bytes;
++        *res = s_up[i].res; *at = a;
++        return s_up[i].p + a;
++    }
++    return NULL;
++}
++/* A little of the work of making them, for a picture that has time. */
++static void up_ready(void)
++{
++    static int failed;
++    for (int i = 0; i < UP_N && !failed; i++) {
++        if (!s_up[i].res) {
++            D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
++            D3D12_RESOURCE_DESC bd = {0};
++            D3D12_RANGE nr = {0, 0};
++            void* p = NULL;
++            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++            bd.Width = UP_BYTES; bd.Height = 1; bd.DepthOrArraySize = 1;
++            bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++            if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
++                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&s_up[i].res))) { s_up[i].res = NULL; failed = 1; return; }
++            if (FAILED(s_up[i].res->lpVtbl->Map(s_up[i].res, 0, &nr, &p)) || !p) {
++                s_up[i].res->lpVtbl->Release(s_up[i].res); s_up[i].res = NULL; failed = 1; return;
++            }
++            s_up[i].p = (u8*)p; s_up[i].used = 0; s_up[i].touched = 0;
++            return;
++        }
++        if (s_up[i].touched < UP_BYTES) {   /* Windows finds the memory for a page when it is first written */
++            if (s_up[i].used <= s_up[i].touched) memset(s_up[i].p + s_up[i].touched, 0, UP_BYTES / 16);
++            s_up[i].touched += UP_BYTES / 16;
++            return;
++        }
++    }
+ }
+ 
+ static void move_to_next_frame(void)
+@@ -2072,12 +2145,11 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+  * (decompiled VS + atlas alpha-test PS). One-shot per program. */
+ static void compile_vp(void)
+ {
+-    extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
+     const rsx_state* st = s_d3d.current_rsx_state;
+     if (!st || st->vp_ucode_bytes < 16 || !s_d3d.vp_root_sig) return;
+ 
+     static char hlsl[64 * 1024];
+-    int ni = rsx_vp_decompile(st->vp_ucode, st->vp_ucode_bytes, hlsl, sizeof hlsl);
++    int ni = vp_text(st->vp_ucode, st->vp_ucode_bytes, hlsl, sizeof hlsl);
+     /* Does this VP read vp_c[0..3]? Gates the garbage-projection fallback:
+      * programs keeping their MVP elsewhere (gcm/cube: c[256..259]) must not
+      * have c[0..3] stomped nor the viewport z-lane overridden. */
+@@ -2232,9 +2304,20 @@ static u32 vp_hash_ucode(const u8* p, u32 n)
+     return r ? r : 1u;
+ }
+ 
+-static int vp_get_vs(const rsx_state* st)
++/* A vertex program's HLSL. The translator keeps its work in static buffers, and the shader list (hints_thread)
++ * uses it on a thread of its own. */
++static SRWLOCK s_vp_text_lock = SRWLOCK_INIT;
++static int vp_text(const u8* code, u32 bytes, char* out, u32 size)
+ {
+     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
++    AcquireSRWLockExclusive(&s_vp_text_lock);
++    const int n = rsx_vp_decompile(code, bytes, out, size);
++    ReleaseSRWLockExclusive(&s_vp_text_lock);
++    return n;
++}
++
++static int vp_get_vs(const rsx_state* st)
++{
+     if (!st || st->vp_ucode_bytes < 16) return -1;
+     /* Start at the instruction SET_TRANSFORM_PROGRAM_START selects, not at 0.
+      * The microcode store holds every resident program -- this title keeps its
+@@ -2260,7 +2343,7 @@ static int vp_get_vs(const rsx_state* st)
+         if (s_d3d.vp_vs[i].hash == hash) return i;
+ 
+     static char hlsl[262144];
+-    int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
++    int ni = vp_text(vuc, vlen, hlsl, sizeof hlsl);
+     if (ni <= 0) return -1;
+     /* VP_DUMP=<dir>: every vertex program, numbered as the capture's vs=. */
+     { const char* dir = getenv("VP_DUMP");
+@@ -2332,6 +2415,8 @@ static int vp_get_vs(const rsx_state* st)
+         slot = VP_VS_CACHE - 1;
+     }
+     s_d3d.vp_vs[slot].hash = hash;
++    s_d3d.vp_vs[slot].size = vlen;
++    s_d3d.vp_vs[slot].head = rsx_hint_head_vp(vuc);
+     s_d3d.vp_vs[slot].vs   = vb;
+     s_d3d.vp_vs[slot].uses_c03 =
+         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
+@@ -2838,6 +2923,213 @@ static void vp_pipe_desc(const rsx_pipe_state* st, D3D12_GRAPHICS_PIPELINE_STATE
+     *out = pd;
+ }
+ 
++/* A fragment program's HLSL as a draw with this state needs it; <= 0: it cannot be translated. Any thread, `hlsl`
++ * is the caller's (RSX_FP_HLSL_BUFFER_SIZE).
++ *
++ * The third parameter of the translator is the SET_SHADER_CONTROL word; its 0x40 bit picks
++ * the export registers (r0/r2/r3/r4 for 32-bit, h0/h4/h6/h8 for 16-bit).
++ * Each draw records that bit (fp_ctrl, also part of the pipeline key), so
++ * pass it rather than letting the decompiler guess from "was r0 written".
++ * The guess fails on a program that uses r0 as a temp and exports through
++ * h0: God of War HD's 2x-AA resolve computes (B-A)/2 in r0 and the average
++ * in h0, and with r0 exported every 3D frame came out black. The depth
++ * export bits come with it: the same resolve writes the scene depth it
++ * reads from the AA depth surface into the resolved one, and without them
++ * it wrote the quad's own depth there, so every depth-tested pass after it
++ * (shadows, fog, rain, glows) was rejected.
++ * RSX_FP_CTRL_AUTO=1 restores the guess (ctrl_auto). */
++static int fp_text(const u8* ucode, u32 usize, u32 ctrl, int ctrl_auto, const FPVariant* var, u32 unnorm_mask,
++                   const u32 unnorm_dim[16][3], char* hlsl, u32 size, u32* nconst)
++{
++    /* Inline constants go to b1 (fp_constants[]), refilled per draw: the pipeline key
++     * hashes only the code, so a program printed with its constants as literals
++     * kept those of the first draw that used it for every later material. */
++    int n = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(ucode, usize, ctrl_auto ? RSX_FP_CTRL_AUTO : ctrl, var->cube_mask, var->vol_mask,
++                var->shadow, var->gamma, var->expand, hlsl, size, nconst);
++    if (n > 0 && *nconst > VP_FP_MAX_CONSTS) n = -1;
++    if (n > 0 && (ctrl & FP_CTRL_SRGB) && rsx_fp_apply_srgb_output(hlsl, size) < 0) n = -1;
++    if (n > 0 && var->alpha_func &&
++        rsx_fp_apply_alpha_test_buffered(hlsl, size, var->alpha_func) < 0) n = -1;
++    if (n > 0 && rsx_fp_apply_fog_unit(hlsl, size) < 0) n = -1;
++    if (n > 0 && unnorm_mask)
++        rsx_fp_apply_unnorm_scale(hlsl, size, unnorm_mask, unnorm_dim, var->cube_mask, var->vol_mask);
++    return n;
++}
++
++/* ---------------------------------------------------------------------------
++ * The shader list (rsx_shader_hints.h)
++ *
++ * RSX_SHADER_LIST=<file>        make the pipelines on it as soon as their programs are in guest memory
++ * RSX_SHADER_LIST_OUT=<file>    write such a list of what this run draws with (appended)
++ * RSX_SHADER_LIST_DRAWS=<n>     look for programs only while a picture has fewer draws than this (600)
++ *
++ * One thread at the lowest priority, in pieces of a megabyte with a pause after each. A race has many hundreds of
++ * draws a picture, menus and loading screens few: once a race has been drawn for some seconds the search stops,
++ * until half a second of pictures with few draws says that the title may be loading the next one. Should that be
++ * wrong (an empty stretch of a track, a pause menu) it costs what the pieces cost and nothing else.
++ * -----------------------------------------------------------------------*/
++static struct { HANDLE thread, stop; rsx_hints* list; char* hlsl; FILE* out; u32 few; volatile u32 draws; } s_hints;
++
++static u32 perf_draws(void) { return s_hints.draws; }
++/* A page that is not there makes this fail; reading it directly would fault. 64 KB that the title never touched, or
++ * that Windows has put away, are left alone too: reading them would only bring them into memory. */
++static int hint_read(u32 ea, void* to, u32 size)
++{
++    extern uint8_t* vm_base;
++    if (!vm_base || !ea || size > 0xFFFFFFFFu - ea) return 0;
++    for (u32 a = ea & ~0xFFFFu; a < ea + size; a += 0x10000u) {
++        PSAPI_WORKING_SET_EX_INFORMATION page[16];
++        int there = 0;
++        for (u32 i = 0; i < 16; i++) page[i].VirtualAddress = vm_base + a + i * 0x1000u;
++        if (!K32QueryWorkingSetEx(GetCurrentProcess(), page, sizeof page)) return 0;
++        for (u32 i = 0; i < 16; i++) there |= (int)page[i].VirtualAttributes.Valid;
++        if (!there) return 0;
++    }
++    SIZE_T got = 0;
++    return ReadProcessMemory(GetCurrentProcess(), vm_base + ea, to, size, &got) && got == size;
++}
++static int hint_check(int kind, const u8* code, rsx_hint_id id)
++{
++    if (kind == RSX_HINT_FP) { u32 h; return rsx_fp_scan(code, id.size, &h) == id.size && h == id.hash; }
++    extern u32 rsx_vp_program_size_instrs(const u8*, u32);
++    return rsx_vp_program_size_instrs(code, id.size) * 16u == id.size && vp_hash_ucode(code, id.size) == id.hash;
++}
++static void hint_make(const rsx_hint_draw* d, const u8* vp, const u8* fp)
++{
++    FPVariant var;
++    rsx_pipe_state st;
++    u32 nconst = 0;
++    memset(&var, 0, sizeof var); memset(&st, 0, sizeof st);
++    var.cube_mask = d->cube; var.vol_mask = d->vol; var.alpha_func = d->alpha;
++    memcpy(var.shadow, d->shadow, sizeof var.shadow); memcpy(var.gamma, d->gamma, sizeof var.gamma); memcpy(var.expand, d->expand, sizeof var.expand);
++    /* Not at the lowest priority where the drawing thread may have to wait for a lock of ours. */
++    const HANDLE me = GetCurrentThread();
++    SetThreadPriority(me, THREAD_PRIORITY_NORMAL);
++    const int ok = vp_text(vp, d->vp.size, s_hints.hlsl, RSX_FP_HLSL_BUFFER_SIZE) > 0;
++    rsx_shader* const vs = ok ? rsx_shader_early(0, s_hints.hlsl, strlen(s_hints.hlsl)) : NULL;
++    SetThreadPriority(me, THREAD_PRIORITY_LOWEST);
++    if (!vs || fp_text(fp, d->fp.size, d->ctrl, 0, &var, d->unnorm, d->dim, s_hints.hlsl, RSX_FP_HLSL_BUFFER_SIZE, &nconst) <= 0) return;
++    memcpy(&st.zs, d->zs, 8); memcpy(&st.bias, d->bias, 8);
++    st.blend = d->blend; st.nrt = d->nrt; st.rtfmt = d->rtfmt; st.cmask = d->cmask; st.cull = d->cull;
++    SetThreadPriority(me, THREAD_PRIORITY_NORMAL);
++    rsx_shader* const ps = rsx_shader_early(1, s_hints.hlsl, strlen(s_hints.hlsl));
++    if (ps) rsx_pipe_early(&st, vs, ps);
++    SetThreadPriority(me, THREAD_PRIORITY_LOWEST);
++}
++static void hint_note(int vs_idx, int prog, const FPVariant* var, u32 unnorm_mask, const u32 dim[16][3], u32 ctrl, const rsx_pipe_state* st)
++{
++    char line[RSX_HINT_LINE];
++    rsx_hint_draw d;
++    if (vs_idx < 0) return;             /* drawn with the first vertex program: no state of its own to find again */
++    memset(&d, 0, sizeof d);
++    const VPVSEntry* v = &s_d3d.vp_vs[vs_idx];
++    const FPProg* f = &s_fp_prog[prog];
++    d.vp.hash = v->hash; d.vp.size = v->size; d.vp.head = v->head;
++    d.fp.hash = f->hash; d.fp.size = f->size; d.fp.head = rsx_hint_head(f->code);
++    d.ctrl = ctrl; d.cube = var->cube_mask; d.vol = var->vol_mask; d.alpha = var->alpha_func;
++    memcpy(d.shadow, var->shadow, sizeof d.shadow); memcpy(d.gamma, var->gamma, sizeof d.gamma); memcpy(d.expand, var->expand, sizeof d.expand);
++    d.unnorm = unnorm_mask;
++    if (unnorm_mask) memcpy(d.dim, dim, sizeof d.dim);
++    memcpy(d.zs, &st->zs, 8); memcpy(d.bias, &st->bias, 8);
++    d.blend = st->blend; d.nrt = st->nrt; d.rtfmt = st->rtfmt; d.cmask = st->cmask; d.cull = st->cull;
++    fwrite(line, 1, (size_t)rsx_hints_line(&d, line), s_hints.out);
++    fflush(s_hints.out);                /* a game that is closed hard keeps what it had */
++}
++
++/* Processor time of this thread in ms: the thread's own cycles, so without the time it was kept waiting. */
++static double hints_cpu_ms(void)
++{
++    static double per_ms;
++    ULONG64 c = 0;
++    if (per_ms == 0.0) {                /* the rate of the time stamp counter those cycles are counted with */
++        const double t0 = perf_now(); const ULONG64 c0 = __rdtsc();
++        Sleep(50);
++        per_ms = (double)(__rdtsc() - c0) / ((perf_now() - t0) * 1000.0);
++    }
++    QueryThreadCycleTime(GetCurrentThread(), &c);
++    return (double)c / per_ms;
++}
++static DWORD WINAPI hints_thread(LPVOID arg)
++{
++    (void)arg;
++    static const u32 ranges[2][2] = { { 0x10000u, 0x20000000u }, { 0xC0000000u, 0xD0000000u } };   /* main and video memory */
++    double cpu = 0.0, longest = 0.0, busy_since = 0.0, few_since = 0.0;
++    u32 found = 0, passes = 0;
++    int searching = 1, r = RSX_HINTS_MORE;
++    double piece = 0.0;
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++    const double start = hints_cpu_ms();
++    while (r != RSX_HINTS_DONE && WaitForSingleObject(s_hints.stop, !searching || r == RSX_HINTS_END_OF_PASS ? 100 : piece > 0.05 ? 1 : 0) == WAIT_TIMEOUT) {
++        const double now = perf_now();
++        if (s_hints.draws >= s_hints.few) {
++            few_since = 0.0;
++            if (busy_since == 0.0) busy_since = now;
++            if (searching && now - busy_since > 3.0) {
++                searching = 0;
++                if (perf_on()) fprintf(stderr, "[shader-list] at %.1f s: a race is drawn, the search stops (%u passes, %.0f ms of processor time so far, longest piece %.2f ms)%c", now, passes, cpu, longest, 10);
++            }
++        } else {
++            busy_since = 0.0;
++            if (few_since == 0.0) few_since = now;
++            if (!searching && now - few_since > 0.5) searching = 1;
++        }
++        if (!searching) continue;
++        const double c = hints_cpu_ms();
++        r = rsx_hints_step(s_hints.list, ranges, 2);
++        const double d = piece = hints_cpu_ms() - c;
++        cpu = c + d - start; if (d > longest) longest = d;
++        if (r != RSX_HINTS_END_OF_PASS && r != RSX_HINTS_DONE) continue;
++        passes++;
++        rsx_hints_stats st;
++        rsx_hints_get_stats(s_hints.list, &st);
++        if ((st.found != found || r == RSX_HINTS_DONE) && perf_on()) {
++            rsx_pipes_stats ps;
++            rsx_pipes_get_stats(&ps);
++            fprintf(stderr, "[shader-list] at %.1f s, picture %llu: %u of %u programs in memory, %u of %u pipelines started, %u in the queue; %u passes, %.0f ms of processor time, longest piece %.2f ms%c",
++                    now, (unsigned long long)s_d3d.frame_count, st.found, st.programs, st.made, st.draws, ps.early_left, passes, cpu, longest, 10);
++        }
++        found = st.found;
++    }
++    return 0;
++}
++static FILE* hints_file(const wchar_t* name, const wchar_t* mode)  /* the folder of the program may have any name */
++{
++    wchar_t path[MAX_PATH];
++    const DWORD n = GetEnvironmentVariableW(name, path, MAX_PATH);
++    return n && n < MAX_PATH ? _wfopen(path, mode) : NULL;
++}
++static void hints_start(void)
++{
++    static const rsx_hints_ops ops = { hint_read, hint_check, hint_make };
++    const char* few = getenv("RSX_SHADER_LIST_DRAWS");
++    if (s_hints.list || s_hints.out) return;
++    s_hints.few = few && *few ? (u32)atoi(few) : 600u;
++    if ((s_hints.out = hints_file(L"RSX_SHADER_LIST_OUT", L"ab")) != NULL) { fprintf(s_hints.out, "rsx-shader-list %x\n", RSX_HINTS_VERSION); fflush(s_hints.out); }
++    const size_t max = 8u << 20;
++    FILE* f = hints_file(L"RSX_SHADER_LIST", L"rb");
++    char* text = f ? (char*)malloc(max) : NULL;
++    const size_t n = text ? fread(text, 1, max, f) : 0;
++    if (f) fclose(f);
++    if (n && (s_hints.list = rsx_hints_new(&ops)) != NULL) {
++        rsx_hints_stats st;
++        rsx_hints_parse(s_hints.list, text, n);
++        rsx_hints_get_stats(s_hints.list, &st);
++        printf("[shader-list] %u pipelines of %u programs known, %u lines left out\n", st.draws, st.programs, st.bad_lines);
++        s_hints.hlsl = (char*)malloc(RSX_FP_HLSL_BUFFER_SIZE);
++        s_hints.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
++        if (st.draws && s_hints.hlsl && s_hints.stop) s_hints.thread = CreateThread(NULL, 0, hints_thread, NULL, 0, NULL);
++    }
++    free(text);
++}
++static void hints_stop(void)            /* before rsx_pipes_shutdown */
++{
++    if (s_hints.thread) { SetEvent(s_hints.stop); WaitForSingleObject(s_hints.thread, INFINITE); CloseHandle(s_hints.thread); }
++    if (s_hints.stop) CloseHandle(s_hints.stop);
++    if (s_hints.out) fclose(s_hints.out);
++    rsx_hints_free(s_hints.list); free(s_hints.hlsl);
++    memset(&s_hints, 0, sizeof s_hints);
++}
++
+ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
+                                           const FPVariant* var, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs, u64 bias,
+@@ -2917,38 +3209,13 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+         } } }
+     const double t_dec = rsx_perf_begin();
+     static char hlsl[RSX_FP_HLSL_BUFFER_SIZE];
+-    /* The third parameter is the SET_SHADER_CONTROL word; its 0x40 bit picks
+-     * the export registers (r0/r2/r3/r4 for 32-bit, h0/h4/h6/h8 for 16-bit).
+-     * Each draw records that bit (fp_ctrl, also part of the pipeline key), so
+-     * pass it rather than letting the decompiler guess from "was r0 written".
+-     * The guess fails on a program that uses r0 as a temp and exports through
+-     * h0: God of War HD's 2x-AA resolve computes (B-A)/2 in r0 and the average
+-     * in h0, and with r0 exported every 3D frame came out black. The depth
+-     * export bits come with it: the same resolve writes the scene depth it
+-     * reads from the AA depth surface into the resolved one, and without them
+-     * it wrote the quad's own depth there, so every depth-tested pass after it
+-     * (shadows, fog, rain, glows) was rejected.
+-     * RSX_FP_CTRL_AUTO=1 restores the guess. */
++    /* RSX_FP_CTRL_AUTO=1: see fp_text. */
+     static int ctrl_auto = -1;
+     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
+-    u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : ctrl;
+-    /* Inline constants go to b1 (fp_constants[]), refilled per draw: the key above
+-     * hashes only the code, so a program printed with its constants as literals
+-     * kept those of the first draw that used it for every later material. */
+-    const u32 cube_mask = var->cube_mask;
+     u32 nconst = 0;
+-    int n = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(ucode, usize, fp_ctrl, cube_mask, var->vol_mask,
+-                var->shadow, var->gamma, var->expand, hlsl, sizeof(hlsl), &nconst);
+-    if (n > 0 && nconst > VP_FP_MAX_CONSTS) n = -1;
+-    if (n > 0 && (ctrl & FP_CTRL_SRGB) && rsx_fp_apply_srgb_output(hlsl, sizeof hlsl) < 0) n = -1;
+-    if (n > 0 && var->alpha_func &&
+-        rsx_fp_apply_alpha_test_buffered(hlsl, sizeof hlsl, var->alpha_func) < 0) n = -1;
+-    if (n > 0 && rsx_fp_apply_fog_unit(hlsl, sizeof hlsl) < 0) n = -1;
++    const int n = fp_text(ucode, usize, ctrl, ctrl_auto, var, unnorm_mask, unnorm_dim, hlsl, sizeof hlsl, &nconst);
+     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X, size %u, %u constants, cube %X, alpha %X, ctrl %X)\n",
+-        fp_addr, rsx_fp_program_size(ucode, usize), nconst, cube_mask, var->alpha_func, ctrl); return NULL; }
+-    if (unnorm_mask) {
+-        rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, var->vol_mask);
+-    }
++        fp_addr, rsx_fp_program_size(ucode, usize), nconst, var->cube_mask, var->alpha_func, ctrl); return NULL; }
+     /* FP_LIST=1: every program the title actually compiles, with its size. A
+      * fragment program that hangs the GPU shows up here as an implausible
+      * instruction count long before it shows up as a TDR. */
+@@ -3134,6 +3401,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, int prog, u32
+     rsx_pipe_state ps;
+     memset(&ps, 0, sizeof ps);
+     ps.zs = zs; ps.bias = bias; ps.blend = blend; ps.nrt = (u32)nrt; ps.rtfmt = (u32)rtfmt; ps.cmask = cmask; ps.cull = cull;
++    if (s_hints.out) hint_note(vs_idx, prog, var, unnorm_mask, unnorm_dim, ctrl, &ps);
+     rsx_pipe* pipe = rsx_pipe_get(&ps, vsb, pb);
+     if (!pipe) return NULL;
+ 
+@@ -3570,13 +3838,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+         }
+     }
+     ID3D12Resource* up_res = NULL;
++    u8* up_at = NULL;           /* its first byte */
+     u64 up_base = 0;
+     s_perf_nup++; s_perf_upb += (double)up_bytes / 1048576.0;
+     const u64 ring_at = (s_d3d.tex_ring_used[fi] + 511u) & ~(u64)511u;   /* placement alignment */
+     if (s_d3d.tex_ring_ptr && ring_at + up_bytes <= TEX_RING_PART) {
+-        up_res = s_d3d.tex_ring;
++        up_res = s_d3d.tex_ring; up_at = s_d3d.tex_ring_ptr;
+         up_base = (u64)fi * TEX_RING_PART + ring_at;
+         s_d3d.tex_ring_used[fi] = ring_at + up_bytes;
++    } else if ((up_at = up_take(up_bytes, &up_res, &up_base)) != NULL) {
++        up_at -= up_base;
+     } else {
+         u64 at = (s_tex_more_used + 511u) & ~(u64)511u;
+         if (!s_tex_more || at + up_bytes > s_tex_more_size) {
+@@ -3599,13 +3870,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+         }
+         s_tex_more_used = at + up_bytes;
+         up_base = at;
+-        up_res = s_tex_more;
++        up_res = s_tex_more; up_at = s_tex_more_ptr;
+     }
+     rdoc_name((ID3D12Object*)t->res, "gtex 0x%08X fmt %02X %ux%u%s", off, fmt, w, h, cube ? " cube" : "");
+ 
+     const double t_conv = rsx_perf_begin();
+     s_perf_upm += t_conv - t_make;
+-    void* mapped = (up_res == s_d3d.tex_ring ? s_d3d.tex_ring_ptr : s_tex_more_ptr) + up_base;
++    void* mapped = up_at + up_base;
+     { static int _tp=0; if (env_str("RTT_DUMP", &s_env_rtt_dump) && PS3_LOG_FIRST(_tp, 6)) {
+         const u8* sp = vm_base + off;
+         fprintf(stderr, "[TEXUP] off=0x%X fmt=0x%X row0:", off, fmt);
+@@ -4271,6 +4542,67 @@ static u32 surface_ea(u32 dma, u32 off)
+ 
+ /* Ensure an RT resource exists for this surface; (re)creates the RTV at
+  * rt_rtv_heap[i] and the SRV at srv_heap[RT_SRV_BASE+i]. */
++/* A new render target's first contents: guest memory, big-endian and tightly packed, to what the format wants. */
++typedef struct { const u8* from; u8* to; u32 w, h, bpp, pitch; DXGI_FORMAT format; volatile LONG next; } RtFill;
++static void rt_fill_rows(const RtFill* f, u32 y0, u32 y1)
++{
++    const u32 w = f->w;
++    for (u32 y = y0; y < y1; y++) {
++        const u8* srow = f->from + (u64)y * w * f->bpp;
++        u8* drow = f->to + (u64)y * f->pitch;
++        if (f->format == DXGI_FORMAT_R8G8B8A8_UNORM) {
++            /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A: a rotation the compiler
++             * vectorizes. */
++            for (u32 x = 0; x < w; x++) {
++                u32 v;
++                memcpy(&v, srow + (size_t)x * 4u, 4);
++                v = (v >> 8) | (v << 24);
++                memcpy(drow + (size_t)x * 4u, &v, 4);
++            }
++        } else if (f->format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++            /* u16 halves, BE. An all-ones exponent (NaN, Inf)
++             * is another object's leftover bytes, not picture
++             * data. Loaded as is it never goes away in a target
++             * the title only blends into: NaN * 0 is NaN.
++             * MotorStorm's exposure surface kept half of itself
++             * NaN and blacked out half the screen. */
++            for (u32 x = 0; x < w * 4; x++) {
++                const int num = (srow[x*2] & 0x7C) != 0x7C;
++                drow[x*2+0] = num ? srow[x*2+1] : 0;
++                drow[x*2+1] = num ? srow[x*2+0] : 0;
++            }
++        } else {                                 /* u32 floats, BE */
++            u32 nw = (w * f->bpp) / 4;
++            for (u32 x = 0; x < nw; x++) {
++                drow[x*4+0] = srow[x*4+3];
++                drow[x*4+1] = srow[x*4+2];
++                drow[x*4+2] = srow[x*4+1];
++                drow[x*4+3] = srow[x*4+0];
++            }
++        }
++    }
++}
++#define RT_FILL_ROWS 64
++static void rt_fill_some(RtFill* f)
++{
++    for (;;) {
++        const u32 y = (u32)InterlockedAdd(&f->next, RT_FILL_ROWS) - RT_FILL_ROWS;
++        if (y >= f->h) return;
++        rt_fill_rows(f, y, y + RT_FILL_ROWS < f->h ? y + RT_FILL_ROWS : f->h);
++    }
++}
++static VOID CALLBACK rt_fill_work(PTP_CALLBACK_INSTANCE i, PVOID f, PTP_WORK w) { (void)i; (void)w; rt_fill_some((RtFill*)f); }
++/* A large one with the help of three threads of the system's pool. Whoever is free takes the next rows, this thread
++ * too, and those that never got a turn are not waited for. */
++static void rt_fill(const u8* from, u8* to, u32 w, u32 h, u32 bpp, u32 pitch, DXGI_FORMAT format)
++{
++    RtFill f = { from, to, w, h, bpp, pitch, format, 0 };
++    PTP_WORK work = (u64)pitch * h >= (4u << 20) ? CreateThreadpoolWork(rt_fill_work, &f, NULL) : NULL;
++    if (work) for (int i = 0; i < 3; i++) SubmitThreadpoolWork(work);
++    rt_fill_some(&f);
++    if (work) { WaitForThreadpoolWorkCallbacks(work, TRUE); CloseThreadpoolWork(work); }
++}
++
+ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+ {
+     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
+@@ -4291,7 +4623,6 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+         if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; r->dma = dma; return slot; }
+         /* Dims or format changed. The frame being built may still use it. */
+         retire(r->res); r->res = NULL; s_rt_key[slot] = 0;
+-        retire(r->up);  r->up = NULL;
+     } else {
+         for (int i = 0; i < MAX_OFF_RTS; i++)
+             if (!s_d3d.off_rt[i].res) { slot = i; break; }
+@@ -4300,7 +4631,6 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+                 if (!s_d3d.off_rt[i].used) { slot = i; break; }
+             if (slot < 0) return -1;
+             retire(s_d3d.off_rt[slot].res); s_d3d.off_rt[slot].res = NULL; s_rt_key[slot] = 0;
+-            retire(s_d3d.off_rt[slot].up);  s_d3d.off_rt[slot].up = NULL;
+         }
+     }
+     OffRT* r = &s_d3d.off_rt[slot];
+@@ -4339,58 +4669,36 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+         u32 pitch = (w * bpp + 255) & ~255u;
+         u32 src = (off & (RT_KEY_XY16F | RT_KEY_DEPTH)) ? 0xFFFFFFFFu : surface_ea(dma, off);
+         if (vm_base && src != 0xFFFFFFFFu) {
+-            D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+-            D3D12_RESOURCE_DESC bd = {0};
+-            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+-            bd.Width = (u64)pitch * h; bd.Height = 1; bd.DepthOrArraySize = 1;
+-            bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+-            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-            if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(
+-                    s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+-                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                    &IID_ID3D12Resource, (void**)&r->up))) {
+-                void* mp = NULL; D3D12_RANGE nr = {0,0};
+-                if (SUCCEEDED(r->up->lpVtbl->Map(r->up, 0, &nr, &mp)) && mp) {
+-                    const u8* sp = vm_base + src;
+-                    for (u32 y = 0; y < h; y++) {
+-                        const u8* srow = sp + (u64)y * w * bpp;
+-                        u8* drow = (u8*)mp + (u64)y * pitch;
+-                        if (want_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+-                            /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A: a rotation the compiler
+-                             * vectorizes. MotorStorm makes a 4096x4096 one during a race. */
+-                            for (u32 x = 0; x < w; x++) {
+-                                u32 v;
+-                                memcpy(&v, srow + (size_t)x * 4u, 4);
+-                                v = (v >> 8) | (v << 24);
+-                                memcpy(drow + (size_t)x * 4u, &v, 4);
+-                            }
+-                        } else if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+-                            /* u16 halves, BE. An all-ones exponent (NaN, Inf)
+-                             * is another object's leftover bytes, not picture
+-                             * data. Loaded as is it never goes away in a target
+-                             * the title only blends into: NaN * 0 is NaN.
+-                             * MotorStorm's exposure surface kept half of itself
+-                             * NaN and blacked out half the screen. */
+-                            for (u32 x = 0; x < w * 4; x++) {
+-                                const int num = (srow[x*2] & 0x7C) != 0x7C;
+-                                drow[x*2+0] = num ? srow[x*2+1] : 0;
+-                                drow[x*2+1] = num ? srow[x*2+0] : 0;
+-                            }
+-                        } else {                                 /* u32 floats, BE */
+-                            u32 nw = (w * bpp) / 4;
+-                            for (u32 x = 0; x < nw; x++) {
+-                                drow[x*4+0] = srow[x*4+3];
+-                                drow[x*4+1] = srow[x*4+2];
+-                                drow[x*4+2] = srow[x*4+1];
+-                                drow[x*4+3] = srow[x*4+0];
+-                            }
+-                        }
+-                    }
+-                    r->up->lpVtbl->Unmap(r->up, 0, NULL);
++            ID3D12Resource* up = NULL;
++            u64 up_at = 0;
++            u8* mp = up_take((u64)pitch * h, &up, &up_at);
++            if (!mp) {          /* a buffer of its own, for this picture */
++                D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
++                D3D12_RESOURCE_DESC bd = {0};
++                D3D12_RANGE nr = {0,0};
++                void* m = NULL;
++                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++                bd.Width = (u64)pitch * h; bd.Height = 1; bd.DepthOrArraySize = 1;
++                bd.MipLevels = 1; bd.SampleDesc.Count = 1;
++                bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++                up_at = 0;
++                if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(
++                        s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
++                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++                        &IID_ID3D12Resource, (void**)&up))) {
++                    retire(up);
++                    if (SUCCEEDED(up->lpVtbl->Map(up, 0, &nr, &m))) mp = (u8*)m;
++                }
++            }
++            {
++                if (mp) {
++                    const u8* sp = vm_base + src;       /* 4 to 12 ms for MotorStorm's 4096x4096 one, during a race */
++                    rt_fill(sp, mp, w, h, bpp, pitch, want_fmt);
+                     D3D12_TEXTURE_COPY_LOCATION cdst = {0}, csrc = {0};
+                     cdst.pResource = r->res;
+                     cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+-                    csrc.pResource = r->up;
++                    csrc.pResource = up;
++                    csrc.PlacedFootprint.Offset = up_at;
+                     csrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                     csrc.PlacedFootprint.Footprint.Format   = want_fmt;
+                     csrc.PlacedFootprint.Footprint.Width    = w;
+@@ -5350,6 +5658,7 @@ static void render_frame(void)
+     release_retired();
+     land_store();
+     rdoc_frame_begin(s_d3d.draw_count);
++    s_hints.draws = s_d3d.draw_count;
+ 
+     /* Compile the real vertex program once its microcode is captured, and keep
+      * the constant bank uploaded for the VS. */
+@@ -6491,6 +6800,7 @@ static void render_frame(void)
+                     s_perf_pso, 100.0 * s_perf_pso / fr,
+                     s_perf_pso_calls, s_perf_pso_miss, s_perf_pso_hashbytes / 1024,
+                     fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr, 10);
++            perf_zeroed();
+             s_perf_frame = 0.0; s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
+             s_perf_gpu = 0.0; s_perf_pre = 0.0; s_perf_srv = 0.0; s_perf_pso = 0.0;
+             s_perf_pso_calls = 0; s_perf_pso_miss = 0; s_perf_pso_hashbytes = 0;
+@@ -6849,6 +7159,12 @@ skip_dump_consider: ;
+     if (perf_on()) perf_picture();
+ 
+     s_d3d.frame_count++;
++    /* The texture heaps and upload buffers a race will use, made in the menus and loading screens before it. RSX_TEX_HEAPS=<n>, 0 = none. */
++    if (s_hints.draws < 600u && s_d3d.frame_count % 4 == 0) {
++        static int heaps = -1;
++        if (heaps < 0) { const char* e = getenv("RSX_TEX_HEAPS"); heaps = !env_num0("RSX_TEX_HEAP", 1) ? 0 : e && *e ? atoi(e) : TEX_HEAPS; }
++        if (heaps > 0 && !rsx_texheap_ready(&s_texheap, s_d3d.device, (u32)heaps)) up_ready();
++    }
+ 
+     /* RPCS3-style titlebar stats, refreshed once a second: presented FPS,
+      * draw count of the last frame, and the backbuffer size. */
+@@ -8833,6 +9149,7 @@ void rsx_d3d12_backend_shutdown(void)
+     if (!s_d3d.initialized) return;
+ 
+     wait_for_gpu();
++    hints_stop();
+     rsx_pipes_shutdown();
+ 
+     /* Release D3D12 resources */
+diff --git a/libs/video/rsx_d3d12_pipes.c b/libs/video/rsx_d3d12_pipes.c
+index 9197e29f..30a8b1fe 100644
+--- a/libs/video/rsx_d3d12_pipes.c
++++ b/libs/video/rsx_d3d12_pipes.c
+@@ -21,7 +21,7 @@ typedef enum { IDLE, QUEUED, RUNNING, DONE } JobState;
+ typedef struct Job {
+     struct Job* chain;                  /* in the hash table */
+     int state, is_pipe;
+-    int warm;                           /* queued for later only */
++    int warm;                           /* queued for later only: the warm or the early queue */
+     HANDLE runner;                      /* the helper thread that has it, NULL = the drawing thread */
+ } Job;
+ struct rsx_shader {
+@@ -32,7 +32,7 @@ struct rsx_shader {
+ };
+ struct rsx_pipe {
+     Job job; rsx_pipe_state st; rsx_shader *vs, *ps;
+-    ID3D12PipelineState* pso; HRESULT hr; int taken, stored;
++    ID3D12PipelineState* pso; HRESULT hr; int taken, stored, early;
+ };
+ /* A job may be in both queues, or in one after it was done out of turn: only one still QUEUED counts. */
+ typedef struct { Job** v; u32 at, n, cap; } Queue;
+@@ -42,11 +42,12 @@ static struct {
+     int up;
+     SRWLOCK lock;                       /* everything below, and the state of every job */
+     CONDITION_VARIABLE work, done;
+-    Queue now, warm;
++    Queue now, early, warm;             /* taken in this order */
+     Job *shaders[TABLE], *pipes[TABLE];
+     u32 kept;                           /* pipelines held here */
+     u32 own_shaders, own_pipes;         /* made by the asking thread itself */
+-    int quit, warm_running, warm_max, nthreads, check;
++    int quit, warm_running, warm_max, early_running, early_max, nthreads, check;
++    u32 n_early, n_early_used;
+     u32 n_checked, n_differ;
+     HANDLE thread[MAX_THREADS];
+     ID3D12Device* device; ID3D12RootSignature* root_sig; u64 root;
+@@ -162,18 +163,27 @@ static void execute(Job* j)
+     if (!t_self) { if (j->is_pipe) g.own_pipes++; else g.own_shaders++; }
+     ReleaseSRWLockExclusive(&g.lock);
+     if (j->is_pipe) run_pipe((rsx_pipe*)j); else run_shader((rsx_shader*)j);
++    if (t_self) SetThreadPriority(t_self, THREAD_PRIORITY_NORMAL);      /* never kept off the processor with the lock */
+     AcquireSRWLockExclusive(&g.lock);
+     if (j->is_pipe && ((rsx_pipe*)j)->pso) g.kept++;
+     j->state = DONE; j->runner = NULL;
+     WakeAllConditionVariable(&g.done);
+ }
++/* Somebody who does not work in the background waits for this job: so must its helper, and those it waits for
++ * itself. The helpers drop it again themselves. */
++static void hurry(Job* j)
++{
++    if (t_self && GetThreadPriority(t_self) < THREAD_PRIORITY_NORMAL) return;
++    if (j->state == RUNNING && j->runner) SetThreadPriority(j->runner, THREAD_PRIORITY_NORMAL);
++    if (j->is_pipe) { hurry(&((rsx_pipe*)j)->vs->job); hurry(&((rsx_pipe*)j)->ps->job); }
++}
+ /* Until it is done. A job that is still in the queue is done here and now, out of turn. */
+ static void finish(Job* j)
+ {
+     while (j->state != DONE) {
+         if (j->state == QUEUED) execute(j);
+         else {
+-            if (j->runner) SetThreadPriority(j->runner, THREAD_PRIORITY_NORMAL);    /* a helper drops it again itself */
++            hurry(j);
+             SleepConditionVariableSRW(&g.done, &g.lock, INFINITE, 0);
+         }
+     }
+@@ -185,14 +195,15 @@ static DWORD WINAPI helper(LPVOID arg)
+     t_self = g.thread[(size_t)arg];
+     while (!g.quit) {
+         Job* j = pop(&g.now);
++        const int early = !j && g.early_running < g.early_max && (j = pop(&g.early)) != NULL;
+         const int warm = !j && g.warm_running < g.warm_max;
+         if (warm) j = pop(&g.warm);
+         if (!j) { SleepConditionVariableSRW(&g.work, &g.lock, INFINITE, 0); continue; }
+         /* The game's own threads go first; a job the drawing thread stands still for is raised in finish(). */
+         SetThreadPriority(t_self, warm ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+-        g.warm_running += warm;
++        g.warm_running += warm; g.early_running += early;
+         execute(j);
+-        g.warm_running -= warm;
++        g.warm_running -= warm; g.early_running -= early;
+     }
+     ReleaseSRWLockExclusive(&g.lock);
+     return 0;
+@@ -229,7 +240,7 @@ static void check_shader(rsx_shader* s, const char* hlsl, size_t len)
+     if (e) e->lpVtbl->Release(e);
+ }
+ 
+-rsx_shader* rsx_shader_get(int pixel, const char* hlsl, size_t len)
++static rsx_shader* shader_get(int pixel, const char* hlsl, size_t len, int start)
+ {
+     u64 key[2];
+     rsx_store_hash(hlsl, len, pixel ? REC_PS : REC_VS, key);
+@@ -238,13 +249,19 @@ rsx_shader* rsx_shader_get(int pixel, const char* hlsl, size_t len)
+     if (!s && (s = shader_new(pixel, key)) != NULL) {
+         s->hlsl = (char*)malloc(len + 1);
+         if (s->hlsl) { memcpy(s->hlsl, hlsl, len); s->hlsl[len] = 0; s->len = len; }
+-        push(&g.now, &s->job);
+-        WakeConditionVariable(&g.work);
++        if (start) { push(&g.now, &s->job); WakeConditionVariable(&g.work); }
++        else s->job.state = QUEUED;     /* made when a pipeline needs it */
+     }
+     ReleaseSRWLockExclusive(&g.lock);
++    return s;
++}
++rsx_shader* rsx_shader_get(int pixel, const char* hlsl, size_t len)
++{
++    rsx_shader* s = shader_get(pixel, hlsl, len, 1);
+     if (s && g.check && !s->checked) check_shader(s, hlsl, len);    /* the drawing thread only */
+     return s;
+ }
++rsx_shader* rsx_shader_early(int pixel, const char* hlsl, size_t len) { return shader_get(pixel, hlsl, len, 0); }
+ int rsx_shader_wait(rsx_shader* s)
+ {
+     AcquireSRWLockExclusive(&g.lock);
+@@ -302,9 +319,27 @@ rsx_pipe* rsx_pipe_get(rsx_pipe_state* st, rsx_shader* vs, rsx_shader* ps)
+         push(&g.now, &p->job);
+         WakeConditionVariable(&g.work);
+     }
++    if (p && p->early) { p->early = 0; g.n_early_used++; }
+     ReleaseSRWLockExclusive(&g.lock);
+     return p;
+ }
++void rsx_pipe_early(rsx_pipe_state* st, rsx_shader* vs, rsx_shader* ps)
++{
++    memcpy(st->vs, vs->key, sizeof st->vs); memcpy(st->ps, ps->key, sizeof st->ps);
++    st->root = g.root;
++    u64 h[2];
++    rsx_store_hash(st, sizeof *st, REC_PIPE, h);
++    AcquireSRWLockExclusive(&g.lock);
++    rsx_pipe* p = pipe_find(st, at_of(h));
++    const int fresh = !p && g.kept < KEPT_PIPES && (p = pipe_new(st, at_of(h), vs, ps)) != NULL;
++    if (fresh || (p && p->job.state == QUEUED && p->job.warm)) {    /* from an earlier run: it is needed soon after all */
++        p->job.warm = 1;
++        if (fresh) { p->early = 1; g.n_early++; }
++        push(&g.early, &p->job);
++        WakeConditionVariable(&g.work);
++    }
++    ReleaseSRWLockExclusive(&g.lock);
++}
+ ID3D12PipelineState* rsx_pipe_wait(rsx_pipe* p, HRESULT* hr)
+ {
+     const LONG64 t0 = ticks();
+@@ -373,6 +408,8 @@ void rsx_pipes_init(ID3D12Device* device, const void* root, size_t root_size, rs
+     int n = env_num("RSX_SHADER_THREADS", cpus > 3 ? cpus - 2 : 1);
+     n = n < 0 ? 0 : n > MAX_THREADS ? MAX_THREADS : n;
+     g.warm_max = cpus >= 8 ? cpus / 4 : 1;
++    g.early_max = cpus >= 6 ? cpus / 3 : 1;
++    if (!n) g.early_max = 0;
+     g.check = env_num("RSX_SHADER_CHECK", 0);
+ 
+     wchar_t dir[MAX_PATH];
+@@ -415,7 +452,7 @@ void rsx_pipes_shutdown(void)
+             free(s->hlsl); free(s->error); free(s);
+         }
+     }
+-    free(g.now.v); free(g.warm.v);
++    free(g.now.v); free(g.early.v); free(g.warm.v);
+     rsx_shader_store_close(g.store);
+     memset(&g, 0, sizeof g);
+ }
+@@ -430,6 +467,7 @@ void rsx_pipes_get_stats(rsx_pipes_stats* o)
+     AcquireSRWLockShared(&g.lock);
+     o->own_shaders = g.own_shaders; o->own_pipes = g.own_pipes;
+     o->warm_left = g.warm.n - g.warm.at + (u32)g.warm_running;
++    o->early = g.n_early; o->early_used = g.n_early_used; o->early_left = g.early.n - g.early.at + (u32)g.early_running;
+     ReleaseSRWLockShared(&g.lock);
+ }
+ #else
+diff --git a/libs/video/rsx_d3d12_pipes.h b/libs/video/rsx_d3d12_pipes.h
+index 59c8edf9..a12946a4 100644
+--- a/libs/video/rsx_d3d12_pipes.h
++++ b/libs/video/rsx_d3d12_pipes.h
+@@ -49,9 +49,15 @@ rsx_pipe* rsx_pipe_get(rsx_pipe_state* st, rsx_shader* vs, rsx_shader* ps);
+ ID3D12PipelineState* rsx_pipe_wait(rsx_pipe* p, HRESULT* hr);
+ void rsx_pipe_shaders(rsx_pipe* p, rsx_shader** vs, rsx_shader** ps);
+ 
++/* For a pipeline that will probably be asked for (rsx_shader_hints.h): made on a few helper threads after everything
++ * a draw waits for. Any thread; the ordinary calls above find it, started or not. */
++rsx_shader* rsx_shader_early(int pixel, const char* hlsl, size_t len);
++void rsx_pipe_early(rsx_pipe_state* st, rsx_shader* vs, rsx_shader* ps);
++
+ typedef struct {
+     u32 compiled, from_disk, pipes, warm_left;      /* so far */
+     u32 own_shaders, own_pipes;                     /* of these, made by the asking (drawing) thread itself */
++    u32 early, early_used, early_left;              /* rsx_pipe_early: new ones, of these asked for since, not made yet */
+     double compile_s, pipe_s;                       /* summed over all threads */
+     double wait_s;                                  /* the drawing thread, waiting or doing it itself */
+ } rsx_pipes_stats;
+diff --git a/libs/video/rsx_shader_hints.c b/libs/video/rsx_shader_hints.c
+new file mode 100644
+index 00000000..de473d7b
+--- /dev/null
++++ b/libs/video/rsx_shader_hints.c
+@@ -0,0 +1,213 @@
++/* See rsx_shader_hints.h. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "rsx_shader_hints.h"
++
++#define WORDS ((int)(sizeof(rsx_hint_draw) / 4))
++typedef char no_padding[sizeof(rsx_hint_draw) == 4 * (6 + 4 + 16 + 4 + 4 + 1 + 48 + 4 + 5) ? 1 : -1];
++typedef char line_fits[RSX_HINT_LINE > 2 + 9 * (6 + 4 + 16 + 4 + 4 + 1 + 48 + 4 + 5) + 12 ? 1 : -1];
++#define MAX_ENTRIES 16384u
++#define ALIGN 16u                       /* of a program in guest memory */
++#define CHUNK (1u << 20)
++#define PIECE (1u << 16)                /* read at a time where a whole chunk cannot be */
++#define BITS 19
++
++typedef struct { int kind; rsx_hint_id id; u8* code; } Prog;
++typedef struct { rsx_hint_draw d; u32 vp, fp; int made; } Draw;
++struct rsx_hints {
++    rsx_hints_ops ops;
++    Prog* p; Draw* d; u32 np, nd, cp, cd;
++    rsx_hints_stats st;
++    int range; u32 at;                  /* where the pass is: this far into that range */
++    u32 next, seen;                     /* pipelines looked at since `seen` programs were there */
++    u8 filter[1u << (BITS - 3)];        /* the heads of the programs still missing */
++    u8 buf[CHUNK + RSX_HINT_MAX_CODE], one[RSX_HINT_MAX_CODE];
++};
++
++static u32 line_sum(const char* s, size_t n)
++{
++    u32 h = 2166136261u;
++    for (size_t i = 0; i < n; i++) h = (h ^ (u8)s[i]) * 16777619u;
++    return h ^ (h >> 15);
++}
++static u32 swapped(u32 w) { return w >> 24 | (w >> 8 & 0xFF00u) | (w << 8 & 0xFF0000u) | w << 24; }
++static void swap_words(u8* to, const u8* from, u32 n)
++{
++    for (u32 i = 0; i + 4 <= n; i += 4) { u32 w; memcpy(&w, from + i, 4); w = swapped(w); memcpy(to + i, &w, 4); }
++}
++u32 rsx_hint_head(const u8* code)
++{
++    u64 a, b;
++    memcpy(&a, code, 8); memcpy(&b, code + 8, 8);
++    a = a * 0x9E3779B97F4A7C15ull + b * 0xC2B2AE3D27D4EB4Full;
++    return (u32)(a >> 32) ^ (u32)a;
++}
++u32 rsx_hint_head_vp(const u8* code) { u8 b[16]; swap_words(b, code, 16); return rsx_hint_head(b); }
++
++rsx_hints* rsx_hints_new(const rsx_hints_ops* ops)
++{
++    rsx_hints* h = (rsx_hints*)calloc(1, sizeof *h);
++    if (h) h->ops = *ops;
++    return h;
++}
++void rsx_hints_free(rsx_hints* h)
++{
++    if (!h) return;
++    for (u32 i = 0; i < h->np; i++) free(h->p[i].code);
++    free(h->p); free(h->d); free(h);
++}
++void rsx_hints_get_stats(const rsx_hints* h, rsx_hints_stats* out) { *out = h->st; }
++
++/* Room for one more; 0: none. */
++static int grow(void** v, u32 n, u32* cap, size_t size)
++{
++    if (n < *cap) return 1;
++    if (n >= MAX_ENTRIES) return 0;
++    const u32 c = *cap ? *cap * 2 : 256;
++    void* t = realloc(*v, c * size);
++    if (!t) return 0;
++    *v = t; *cap = c;
++    return 1;
++}
++/* The entry for a program, a new one when there is none; -1: no room. */
++static int prog_of(rsx_hints* h, int kind, rsx_hint_id id)
++{
++    for (u32 i = 0; i < h->np; i++)
++        if (h->p[i].kind == kind && !memcmp(&h->p[i].id, &id, sizeof id)) return (int)i;
++    if (!grow((void**)&h->p, h->np, &h->cp, sizeof *h->p)) return -1;
++    const Prog p = { kind, id, NULL };
++    h->p[h->np] = p;
++    return (int)h->np++;
++}
++
++/* Hex words, -n for n zeros. The count, -1 when it is not such a line. */
++static int words_of(const char* s, const char* end, u32* w, int max)
++{
++    int n = 0;
++    while (s < end) {
++        if (*s == ' ') { s++; continue; }
++        const int zeros = *s == '-';
++        u32 v = 0; int digits = 0;
++        for (s += zeros; s < end && *s != ' '; s++, digits++) {
++            const int c = *s, x = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
++            if (x < 0 || digits == 8) return -1;
++            v = v << 4 | (u32)x;
++        }
++        if (!digits) return -1;
++        if (!zeros) { if (n >= max) return -1; w[n++] = v; continue; }
++        if (v > (u32)(max - n)) return -1;
++        while (v--) w[n++] = 0;
++    }
++    return n;
++}
++static int id_ok(rsx_hint_id id) { return id.head && id.size >= 16 && id.size <= RSX_HINT_MAX_CODE && !(id.size & 15); }
++
++static int parse_line(rsx_hints* h, const char* s, const char* end)
++{
++    Draw d;
++    u32 sum;
++    const char* star = end;
++    while (star > s && *star != '*') star--;
++    if (star <= s + 2 || s[0] != 'D' || s[1] != ' ' || words_of(star + 1, end, &sum, 1) != 1 || sum != line_sum(s, (size_t)(star - s))) return 0;
++    memset(&d, 0, sizeof d);
++    if (words_of(s + 2, star, (u32*)&d.d, WORDS) != WORDS || !id_ok(d.d.vp) || !id_ok(d.d.fp) || d.d.nrt > 4) return 0;
++    for (u32 i = 0; i < h->nd; i++) if (!memcmp(&h->d[i].d, &d.d, sizeof d.d)) return 1;
++    const int v = prog_of(h, RSX_HINT_VP, d.d.vp), f = prog_of(h, RSX_HINT_FP, d.d.fp);
++    if (v < 0 || f < 0 || !grow((void**)&h->d, h->nd, &h->cd, sizeof *h->d)) return 0;
++    d.vp = (u32)v; d.fp = (u32)f;
++    h->d[h->nd++] = d;
++    return 1;
++}
++
++void rsx_hints_parse(rsx_hints* h, const char* s, size_t len)
++{
++    static const char head[] = "rsx-shader-list ";
++    const char* const end = s + len;
++    int ours = 0;
++    while (s < end) {
++        const char* e = s;
++        while (e < end && *e != '\n') e++;
++        const char* t = e > s && e[-1] == '\r' ? e - 1 : e;
++        const size_t k = sizeof head - 1;
++        u32 v;
++        if ((size_t)(t - s) > k && !memcmp(s, head, k)) ours = words_of(s + k, t, &v, 1) == 1 && v == RSX_HINTS_VERSION;
++        else if (t > s && (!ours || !parse_line(h, s, t))) h->st.bad_lines++;
++        s = e + 1;
++    }
++    h->st.programs = h->np; h->st.draws = h->nd;
++}
++
++#define BIT(x) ((x) >> (32 - BITS))
++static void look_at(rsx_hints* h, const u8* at, u32 head)
++{
++    for (u32 i = 0; i < h->np; i++) {
++        Prog* p = &h->p[i];
++        if (p->code || p->id.head != head) continue;
++        if (p->kind == RSX_HINT_VP) swap_words(h->one, at, p->id.size); else memcpy(h->one, at, p->id.size);
++        if (!h->ops.check(p->kind, h->one, p->id) || (p->code = (u8*)malloc(p->id.size)) == NULL) continue;
++        memcpy(p->code, h->one, p->id.size);
++        h->st.found++;
++    }
++}
++
++/* The next pipeline whose programs are both there. */
++static int make_one(rsx_hints* h)
++{
++    if (h->seen != h->st.found) { h->seen = h->st.found; h->next = 0; }
++    while (h->next < h->nd) {
++        Draw* d = &h->d[h->next++];
++        if (d->made || !h->p[d->vp].code || !h->p[d->fp].code) continue;
++        d->made = 1; h->st.made++;
++        h->ops.make(&d->d, h->p[d->vp].code, h->p[d->fp].code);
++        return 1;
++    }
++    return 0;
++}
++
++int rsx_hints_step(rsx_hints* h, const u32 (*ranges)[2], int n)
++{
++    if (make_one(h)) return h->st.made < h->nd ? RSX_HINTS_MORE : RSX_HINTS_DONE;
++    if (h->st.made == h->nd) return RSX_HINTS_DONE;
++    if (h->range >= n || h->at >= ranges[h->range][1] - ranges[h->range][0]) {
++        h->at = 0;
++        if (++h->range >= n) { h->range = 0; return RSX_HINTS_END_OF_PASS; }
++    }
++    if (!h->range && !h->at) {          /* a new pass */
++        memset(h->filter, 0, sizeof h->filter);
++        for (u32 i = 0; i < h->np; i++)
++            if (!h->p[i].code) { const u32 b = BIT(h->p[i].id.head); h->filter[b >> 3] |= (u8)(1u << (b & 7)); }
++    }
++    /* with the beginning of the next chunk, for a program across the border */
++    const u32 a = ranges[h->range][0] + h->at, rest = ranges[h->range][1] - a;
++    const u32 have = rest < CHUNK ? rest : CHUNK, all = rest < sizeof h->buf ? rest : (u32)sizeof h->buf;
++    h->at += have;
++    if (all < sizeof h->buf) memset(h->buf + all, 0, sizeof h->buf - all);
++    if (!h->ops.read(a, h->buf, all)) {
++        int any = 0;
++        for (u32 o = 0; o < all; o += PIECE) {
++            const u32 m = all - o < PIECE ? all - o : PIECE;
++            if (h->ops.read(a + o, h->buf + o, m)) any = 1; else memset(h->buf + o, 0, m);
++        }
++        if (!any) return RSX_HINTS_MORE;
++    }
++    for (u32 o = 0; o + 16 <= have; o += ALIGN) {
++        const u32 x = rsx_hint_head(h->buf + o), b = BIT(x);
++        if (x && (h->filter[b >> 3] & (1u << (b & 7)))) look_at(h, h->buf + o, x);
++    }
++    return RSX_HINTS_MORE;
++}
++
++int rsx_hints_line(const rsx_hint_draw* d, char* s)
++{
++    u32 w[WORDS];
++    memcpy(w, d, sizeof w);
++    int at = sprintf(s, "D ");
++    for (int i = 0; i < WORDS; ) {
++        int z = 0;
++        while (i + z < WORDS && !w[i + z]) z++;
++        if (z > 1) { at += sprintf(s + at, "-%x ", (u32)z); i += z; }
++        else at += sprintf(s + at, "%x ", w[i++]);
++    }
++    return at + sprintf(s + at, "*%x\n", line_sum(s, (size_t)at));
++}
+diff --git a/libs/video/rsx_shader_hints.h b/libs/video/rsx_shader_hints.h
+new file mode 100644
+index 00000000..8992769b
+--- /dev/null
++++ b/libs/video/rsx_shader_hints.h
+@@ -0,0 +1,74 @@
++/* A list of pipelines a title is known to need, so that they can be made while it still loads.
++ *
++ * The list holds nothing of a program but two checksums and its length, and the drawing states that choose the
++ * shader variant and the pipeline. The code itself comes from guest memory: a pass over it finds the programs by
++ * their checksums. Memory is copied first and the COPY is checked and used, so code that is still being loaded or
++ * changes meanwhile is either complete or not taken.
++ *
++ * It is a hint and nothing more. What is made from it is found again only through the ordinary keys (the shader's
++ * text, the whole pipeline state) when a draw asks for exactly that; a list that is missing, old, damaged or
++ * wrong costs time on a helper thread at worst.
++ *
++ * The file is ASCII text. A head line says the version; lines behind another version's head are left out:
++ *     rsx-shader-list 1
++ *     D words... *sum
++ * One D line is one pipeline: rsx_hint_draw as lower-case hexadecimal 32-bit words in the order of its fields, -n
++ * for n zeros in a row (n > 1), each followed by a space, then * and line_sum() of everything before the *. The
++ * same entry may be there twice, so lists are merged by joining the files. */
++#ifndef PS3RECOMP_RSX_SHADER_HINTS_H
++#define PS3RECOMP_RSX_SHADER_HINTS_H
++#include "ps3emu/ps3types.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_HINTS_VERSION  1u       /* change it when a field of rsx_hint_draw changes its meaning */
++#define RSX_HINT_MAX_CODE  16384u
++enum { RSX_HINT_VP = 0, RSX_HINT_FP = 1 };
++
++/* hash: the backend's own checksum of the whole program (inline constants of a fragment program left out).
++ * head: rsx_hint_head of its first 16 bytes as they lie in guest memory. */
++typedef struct { u32 hash, size, head; } rsx_hint_id;
++/* No pointer and no padding: 32-bit words from end to end. */
++typedef struct {
++    rsx_hint_id vp, fp;
++    u32 ctrl, cube, vol, alpha;     /* the fragment program's variant */
++    u32 shadow[16], gamma[4], expand[4];
++    u32 unnorm, dim[16][3];
++    u32 zs[2], bias[2];             /* the pipeline */
++    u32 blend, nrt, rtfmt, cmask, cull;
++} rsx_hint_draw;
++
++typedef struct {
++    int (*read)(u32 ea, void* to, u32 size);                    /* 1: all of it was read; must not fault */
++    int (*check)(int kind, const u8* code, rsx_hint_id id);     /* 1: `code` is one whole program with this checksum */
++    void (*make)(const rsx_hint_draw* d, const u8* vp, const u8* fp);
++} rsx_hints_ops;
++typedef struct {
++    u32 programs, draws, bad_lines;     /* in the list */
++    u32 found, made;                    /* so far */
++} rsx_hints_stats;
++
++/* `code` in guest memory. Never 0 for a program (its first instruction is not all zeros). */
++u32 rsx_hint_head(const u8* code);
++/* The same for a vertex program as the backends hold it: little-endian words, in guest memory they are big-endian. */
++u32 rsx_hint_head_vp(const u8* code);
++
++typedef struct rsx_hints rsx_hints;
++rsx_hints* rsx_hints_new(const rsx_hints_ops* ops);
++void rsx_hints_free(rsx_hints* h);
++void rsx_hints_parse(rsx_hints* h, const char* text, size_t len);
++/* A small piece of the work: one pipeline started (make), or the next megabyte of the ranges [lo, hi) looked through
++ * for the programs still missing; behind the last one it begins again. RSX_HINTS_DONE: every pipeline is started. */
++enum { RSX_HINTS_DONE, RSX_HINTS_MORE, RSX_HINTS_END_OF_PASS };
++int rsx_hints_step(rsx_hints* h, const u32 (*ranges)[2], int n);
++void rsx_hints_get_stats(const rsx_hints* h, rsx_hints_stats* out);
++
++/* Recording: a line for one pipeline. `out` takes RSX_HINT_LINE bytes; the length. */
++#define RSX_HINT_LINE 1200
++int rsx_hints_line(const rsx_hint_draw* d, char* out);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/libs/video/rsx_tex_heap.h b/libs/video/rsx_tex_heap.h
+index e61af79f..b27831b9 100644
+--- a/libs/video/rsx_tex_heap.h
++++ b/libs/video/rsx_tex_heap.h
+@@ -7,8 +7,11 @@
+  * before the first use of a new one. One thread.
+  *
+  * Windows moves a heap out of a full graphics memory as a whole, and a heap with one texture in use has to stay:
+- * 16 MB keeps that coarse step small and costs no more to make than 64 MB for the same textures. An empty heap is
+- * given back when there is another one. */
++ * 16 MB keeps that coarse step small and costs no more to make than 64 MB for the same textures.
++ *
++ * Making a heap takes 2 to 4 ms. rsx_texheap_ready makes them ahead of time, for a caller who knows when nobody is
++ * in a hurry and how many the title will use in any case. Past that number an empty heap is given back when there is
++ * another one. */
+ #ifndef PS3RECOMP_RSX_TEX_HEAP_H
+ #define PS3RECOMP_RSX_TEX_HEAP_H
+ #include <d3d12.h>
+@@ -22,6 +25,7 @@
+ 
+ typedef struct { u32 heap, at, n; } rsx_texheap_range;      /* blocks; n 0 = not out of a heap */
+ typedef struct {
++    u32 keep;                   /* so many heaps stay, empty or not */
+     struct { ID3D12Heap* heap; u32 used; unsigned char taken[RSX_TEXHEAP_BLOCKS]; } h[RSX_TEXHEAP_MAX];
+ } rsx_texheap;
+ 
+@@ -34,6 +38,30 @@ static int rsx_texheap_fit(const unsigned char* taken, u32 n, u32* at)
+     return 0;
+ }
+ 
++static int rsx_texheap_new(rsx_texheap* p, ID3D12Device* dev, u32 i)
++{
++    D3D12_HEAP_DESC hd;
++    memset(&hd, 0, sizeof hd);
++    hd.SizeInBytes = (u64)RSX_TEXHEAP_BLOCKS * RSX_TEXHEAP_BLOCK;
++    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
++    p->h[i].used = 0;
++    memset(p->h[i].taken, 0, sizeof p->h[i].taken);
++    if (SUCCEEDED(dev->lpVtbl->CreateHeap(dev, &hd, &IID_ID3D12Heap, (void**)&p->h[i].heap))) return 1;
++    p->h[i].heap = NULL;
++    return 0;
++}
++
++/* Makes one more heap while there are fewer than `keep`, and keeps that many from now on. 1: it made one. */
++static int rsx_texheap_ready(rsx_texheap* p, ID3D12Device* dev, u32 keep)
++{
++    u32 none = RSX_TEXHEAP_MAX, all = 0;
++    p->keep = keep;
++    for (u32 i = 0; i < RSX_TEXHEAP_MAX; i++)
++        if (p->h[i].heap) all++; else if (none == RSX_TEXHEAP_MAX) none = i;
++    return all < keep && none < RSX_TEXHEAP_MAX && rsx_texheap_new(p, dev, none);
++}
++
+ /* A texture in the state COPY_DEST, or NULL: the caller then makes a committed one. */
+ static ID3D12Resource* rsx_texheap_create(rsx_texheap* p, ID3D12Device* dev, const D3D12_RESOURCE_DESC* td,
+                                           rsx_texheap_range* where)
+@@ -52,18 +80,8 @@ static ID3D12Resource* rsx_texheap_create(rsx_texheap* p, ID3D12Device* dev, con
+     }
+     if (i == RSX_TEXHEAP_MAX) {
+         if (none == RSX_TEXHEAP_MAX) return NULL;
+-        D3D12_HEAP_DESC hd;
+-        memset(&hd, 0, sizeof hd);
+-        hd.SizeInBytes = (u64)RSX_TEXHEAP_BLOCKS * RSX_TEXHEAP_BLOCK;
+-        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+-        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+         i = none; at = 0;
+-        if (FAILED(dev->lpVtbl->CreateHeap(dev, &hd, &IID_ID3D12Heap, (void**)&p->h[i].heap))) {
+-            p->h[i].heap = NULL;
+-            return NULL;
+-        }
+-        p->h[i].used = 0;
+-        memset(p->h[i].taken, 0, sizeof p->h[i].taken);
++        if (!rsx_texheap_new(p, dev, i)) return NULL;
+     }
+     if (FAILED(dev->lpVtbl->CreatePlacedResource(dev, p->h[i].heap, (u64)at * RSX_TEXHEAP_BLOCK, td,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+@@ -74,18 +92,17 @@ static ID3D12Resource* rsx_texheap_create(rsx_texheap* p, ID3D12Device* dev, con
+     return res;
+ }
+ 
+-/* After the texture's Release. One empty heap is kept for the next textures, further ones go. */
++/* After the texture's Release. */
+ static void rsx_texheap_free(rsx_texheap* p, const rsx_texheap_range* r)
+ {
+     if (!r->n) return;
+     memset(p->h[r->heap].taken + r->at, 0, r->n);
+     p->h[r->heap].used -= r->n;
+     if (p->h[r->heap].used) return;
+-    for (u32 i = 0; i < RSX_TEXHEAP_MAX; i++)
+-        if (i != r->heap && p->h[i].heap && !p->h[i].used) {
+-            p->h[r->heap].heap->lpVtbl->Release(p->h[r->heap].heap);
+-            p->h[r->heap].heap = NULL;
+-            return;
+-        }
++    u32 empty = 0, all = 0;
++    for (u32 i = 0; i < RSX_TEXHEAP_MAX; i++) if (p->h[i].heap) { all++; empty += !p->h[i].used; }
++    if (empty < 2 || all <= p->keep) return;
++    p->h[r->heap].heap->lpVtbl->Release(p->h[r->heap].heap);
++    p->h[r->heap].heap = NULL;
+ }
+ #endif
+diff --git a/libs/video/tests/test_rsx_d3d12_pipes.c b/libs/video/tests/test_rsx_d3d12_pipes.c
+index 36d18771..2fc5053c 100644
+--- a/libs/video/tests/test_rsx_d3d12_pipes.c
++++ b/libs/video/tests/test_rsx_d3d12_pipes.c
+@@ -37,6 +37,20 @@ static void desc(const rsx_pipe_state* st, D3D12_GRAPHICS_PIPELINE_STATE_DESC* p
+ }
+ ID3D12RootSignature* t_root;
+ 
++/* What a list of known pipelines does, on a thread of its own while the draws ask for the same ones. */
++static DWORD WINAPI early(LPVOID arg)
++{
++    (void)arg;
++    for (int k = 0; k < PS; k++) for (int i = 0; i < VS; i++) for (int c = 0; c < 2; c++) {
++        rsx_pipe_state s;
++        memset(&s, 0, sizeof s);
++        s.nrt = 1; s.rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM; s.cmask = 15; s.cull = (u32)c;
++        rsx_pipe_early(&s, rsx_shader_early(0, s_vs[i], strlen(s_vs[i])), rsx_shader_early(1, s_ps[k], strlen(s_ps[k])));
++    }
++    return 0;
++}
++static int s_early;                     /* 1: known pipelines first, 2: and all of them made before a draw asks */
++
+ /* Every shader and 2 x VS x PS pipelines, several asked for before any is waited for. */
+ static rsx_pipes_stats run(ID3D12Device* dev, ID3DBlob* sig, const char* threads, int settle)
+ {
+@@ -44,6 +58,12 @@ static rsx_pipes_stats run(ID3D12Device* dev, ID3DBlob* sig, const char* threads
+     _putenv_s("RSX_SHADER_THREADS", threads);
+     rsx_pipes_init(dev, sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig), desc);
+     if (settle) do { Sleep(5); rsx_pipes_get_stats(&st); } while (st.warm_left);
++    HANDLE side = s_early ? CreateThread(NULL, 0, early, NULL, 0, NULL) : NULL;
++    if (s_early == 2) {
++        WaitForSingleObject(side, INFINITE);
++        do { Sleep(5); rsx_pipes_get_stats(&st); } while (st.early_left);
++        CHECK(st.early == VS * PS * 2 && st.early_used == 0 && st.pipes == VS * PS * 2 && st.own_pipes == 0 && st.own_shaders == 0);
++    }
+     static rsx_pipe* p[VS][PS][2];
+     rsx_shader *v[VS], *f[PS];
+     for (int i = 0; i < VS; i++) v[i] = rsx_shader_get(0, s_vs[i], strlen(s_vs[i]));
+@@ -78,6 +98,7 @@ static rsx_pipes_stats run(ID3D12Device* dev, ID3DBlob* sig, const char* threads
+     s.nrt = 1; s.rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+     HRESULT hr = S_OK;
+     CHECK(!rsx_pipe_wait(rsx_pipe_get(&s, v[0], no), &hr) && FAILED(hr) && !rsx_shader_wait(no) && strstr(rsx_shader_error(no), "nothing"));
++    if (side) { WaitForSingleObject(side, INFINITE); CloseHandle(side); }
+     rsx_pipes_get_stats(&st);
+     rsx_pipes_shutdown();
+     return st;
+@@ -112,6 +133,15 @@ int main(void)
+     CHECK(st.compiled == VS + PS + 1 && st.from_disk == 0);
+     st = run(dev, sig, "8", 0);
+     CHECK(st.compiled == VS + PS + 1 && st.pipes == VS * PS * 2);
++    s_early = 2;                                            /* known pipelines: nothing twice, nothing left for the draws */
++    st = run(dev, sig, "8", 0);
++    CHECK(st.compiled == VS + PS + 1 && st.pipes == VS * PS * 2 && st.early_used == VS * PS * 2 && st.own_pipes <= 1);
++    s_early = 1;                                            /* and while the draws already ask for them */
++    for (int i = 0; i < 10; i++) {
++        st = run(dev, sig, i % 3 == 0 ? "8" : i % 3 == 1 ? "1" : "0", 0);
++        CHECK(st.compiled == VS + PS + 1 && st.pipes == VS * PS * 2);
++    }
++    s_early = 0;
+     _wputenv_s(L"RSX_SHADER_CACHE_DIR", dir);
+     st = run(dev, sig, "8", 0);                             /* fills the file */
+     CHECK(st.compiled == VS + PS + 1);
+diff --git a/libs/video/tests/test_rsx_shader_hints.c b/libs/video/tests/test_rsx_shader_hints.c
+new file mode 100644
+index 00000000..25a2832e
+--- /dev/null
++++ b/libs/video/tests/test_rsx_shader_hints.c
+@@ -0,0 +1,143 @@
++/* rsx_shader_hints: what was written comes back the same; a program is only taken once all of it is in memory, and
++ * what is used is what was checked; a damaged, old or foreign list never gives a wrong entry. */
++#include "rsx_shader_hints.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int s_bad;
++#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_bad++; } } while (0)
++
++#define MEM (3u << 20)
++#define HOLE (1u << 20)                 /* 64 KB that cannot be read */
++static u8 s_mem[MEM];
++static int s_change;                    /* the game writes there right after our copy */
++static void place_all(void);
++static int rd(u32 ea, void* to, u32 n)
++{
++    if (ea >= MEM || n > MEM - ea || (ea < HOLE + 65536 && ea + n > HOLE)) return 0;
++    if (s_change) place_all();
++    memcpy(to, s_mem + ea, n);
++    if (s_change) memset(s_mem + ea, 0xEE, n);
++    return 1;
++}
++static u32 sum(const u8* p, u32 n) { u32 h = 77; for (u32 i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u; return h; }
++static int check(int kind, const u8* c, rsx_hint_id id) { (void)kind; return sum(c, id.size) == id.hash; }
++
++static struct { rsx_hint_draw d; u32 vsum, fsum; } s_made[64];
++static int s_nmade;
++static void make(const rsx_hint_draw* d, const u8* vp, const u8* fp)
++{
++    if (s_nmade == 64) return;
++    s_made[s_nmade].d = *d; s_made[s_nmade].vsum = sum(vp, d->vp.size); s_made[s_nmade++].fsum = sum(fp, d->fp.size);
++}
++static const rsx_hints_ops OPS = { rd, check, make };
++
++static void code_of(u32 seed, u8* b, u32 n) { u32 x = seed * 2654435761u + 1; for (u32 i = 0; i < n; i++) { x = x * 1664525u + 1013904223u; b[i] = (u8)(x >> 24); } }
++static void put(u32 ea, const u8* b, u32 n, int swap) { for (u32 i = 0; i < n; i++) s_mem[ea + (swap ? i ^ 3u : i)] = b[i]; }
++static const u32 ALL[1][2] = { { 0, MEM } };
++
++#define NP 6
++static u8 s_v[NP][2048], s_f[NP][2048];
++static rsx_hint_id s_vi[NP], s_fi[NP];
++static u32 s_vat[NP], s_fat[NP];
++static rsx_hint_draw s_d[NP * 2];
++
++static void place_all(void) { for (int i = 0; i < NP; i++) { put(s_vat[i], s_v[i], s_vi[i].size, 1); put(s_fat[i], s_f[i], s_fi[i].size, 0); } }
++static int right(int k)                 /* entry k of what was made is one of ours, with the right programs */
++{
++    for (int i = 0; i < NP * 2; i++)
++        if (!memcmp(&s_d[i], &s_made[k].d, sizeof s_d[i])) return s_made[k].vsum == s_d[i].vp.hash && s_made[k].fsum == s_d[i].fp.hash;
++    return 0;
++}
++
++/* One whole pass and what came of it. */
++static int pass(rsx_hints* h) { int r; do r = rsx_hints_step(h, ALL, 1); while (r == RSX_HINTS_MORE); return r; }
++static size_t join(char* to, const char* head, const char* body, size_t n) { const size_t k = strlen(head); memcpy(to, head, k); memcpy(to + k, body, n); return k + n; }
++
++int main(void)
++{
++    static char text[1 << 16], body[1 << 16], bad[1 << 17];
++    size_t n = 0;
++    rsx_hints_stats st;
++    for (int i = 0; i < NP; i++) {
++        s_vi[i].size = 16u * (3u + (u32)i * 20u); s_fi[i].size = 16u * (1u + (u32)i * 25u);
++        code_of(10u + (u32)i, s_v[i], s_vi[i].size); code_of(50u + (u32)i, s_f[i], s_fi[i].size);
++        s_vi[i].hash = sum(s_v[i], s_vi[i].size); s_fi[i].hash = sum(s_f[i], s_fi[i].size);
++        s_vi[i].head = rsx_hint_head_vp(s_v[i]); s_fi[i].head = rsx_hint_head(s_f[i]);
++        s_vat[i] = 0x4000u + (u32)i * 0x3010u;
++        s_fat[i] = (2u << 20) - 64u - 2u * 0x1040u + (u32)i * 0x1040u;      /* the third lies across a megabyte */
++    }
++    for (int i = 0; i < NP; i++)
++        for (int k = 0; k < 2; k++) {
++            rsx_hint_draw* d = &s_d[i * 2 + k];
++            d->vp = s_vi[i]; d->fp = s_fi[(i + k) % NP]; d->ctrl = 0x40u | (u32)k << 31; d->shadow[i] = 0x01020304u; d->gamma[3] = 0xFF000000u;
++            d->unnorm = 1u << i; d->dim[i][1] = 720; d->zs[1] = 0x80000001u; d->bias[0] = (u32)i; d->blend = 0xFFFFFFFFu; d->nrt = (u32)i % 5u; d->rtfmt = 28; d->cull = 3;
++            const int len = rsx_hints_line(d, body + n);
++            CHECK(len == (int)strlen(body + n) && len < RSX_HINT_LINE);
++            n += (size_t)len;
++        }
++    {   /* the longest line there can be */
++        rsx_hint_draw d; char line[RSX_HINT_LINE];
++        memset(&d, 0xFF, sizeof d);
++        CHECK(rsx_hints_line(&d, line) < RSX_HINT_LINE);
++    }
++    n = join(text, "rsx-shader-list 1\n", body, n);
++
++    /* nothing in memory, half of it, all of it */
++    rsx_hints* h = rsx_hints_new(&OPS);
++    n = join(bad, text, text, n); rsx_hints_parse(h, bad, n);       /* two lists joined: still the same entries */
++    n = strlen(text);
++    rsx_hints_get_stats(h, &st);
++    CHECK(st.programs == NP * 2 && st.draws == NP * 2 && st.bad_lines == 0);
++    CHECK(pass(h) == RSX_HINTS_END_OF_PASS && s_nmade == 0);
++    place_all();
++    for (int i = 0; i < NP; i++) s_mem[s_vat[i] + s_vi[i].size - 1] ^= 1;   /* the last byte is still missing */
++    CHECK(pass(h) == RSX_HINTS_END_OF_PASS && s_nmade == 0);
++    rsx_hints_get_stats(h, &st);
++    CHECK(st.found == NP);
++    place_all();
++    s_change = 1;                                   /* it changes under us: the copy is what counts */
++    CHECK(pass(h) == RSX_HINTS_DONE && s_nmade == NP * 2);
++    s_change = 0;
++    for (int i = 0; i < s_nmade; i++) CHECK(right(i));
++    CHECK(pass(h) == RSX_HINTS_DONE && s_nmade == NP * 2);  /* once each */
++    rsx_hints_free(h);
++
++    /* damage: any byte changed, or the file cut anywhere, costs lines and never changes one */
++    memset(s_mem, 0, sizeof s_mem);
++    place_all();
++    u32 lost = 0;
++    for (size_t at = 0; at < n; at += 7) {
++        memcpy(bad, text, n); bad[at] ^= (char)(1 + at % 200);
++        s_nmade = 0;
++        h = rsx_hints_new(&OPS);
++        rsx_hints_parse(h, bad, at % 3 ? n : at);
++        if (at % 5 == 0) pass(h);
++        rsx_hints_get_stats(h, &st);
++        lost += st.draws < NP * 2;
++        for (int i = 0; i < s_nmade; i++) CHECK(right(i));
++        rsx_hints_free(h);
++    }
++    CHECK(lost > 0);
++
++    /* another version, no head line, something else: nothing is taken, and a good list behind it still is */
++    static const char* const heads[] = { "rsx-shader-list 2\n", "", "MZ\x90 something else\n" };
++    for (int i = 0; i < 3; i++) {
++        const size_t k = join(bad, heads[i], body, strlen(body));
++        h = rsx_hints_new(&OPS);
++        rsx_hints_parse(h, bad, k);
++        rsx_hints_get_stats(h, &st);
++        CHECK(st.draws == 0 && st.programs == 0 && st.bad_lines >= NP * 2);
++        rsx_hints_parse(h, text, n);
++        rsx_hints_get_stats(h, &st);
++        CHECK(st.draws == NP * 2);
++        rsx_hints_free(h);
++    }
++    h = rsx_hints_new(&OPS);                        /* an empty file */
++    rsx_hints_parse(h, "", 0);
++    CHECK(pass(h) == RSX_HINTS_DONE);
++    rsx_hints_free(h);
++    printf("%s: %u bytes, %d entries\n", s_bad ? "FAILED" : "ok", (unsigned)n, NP * 2);
++    return s_bad != 0;
++}
+diff --git a/libs/video/tests/test_rsx_tex_heap.c b/libs/video/tests/test_rsx_tex_heap.c
+index 79243d01..926fcfac 100644
+--- a/libs/video/tests/test_rsx_tex_heap.c
++++ b/libs/video/tests/test_rsx_tex_heap.c
+@@ -128,6 +128,13 @@ int main(void)
+     u32 heaps = 0;
+     for (u32 i = 0; i < RSX_TEXHEAP_MAX; i++) if (s_heap.h[i].heap) { heaps++; CHECK(!s_heap.h[i].used); }
+     CHECK(heaps == 1);
++    /* made ahead: up to that many, and they stay when their textures go */
++    for (int i = 0; i < 3; i++) CHECK(rsx_texheap_ready(&s_heap, d, 4) == 1);
++    CHECK(rsx_texheap_ready(&s_heap, d, 4) == 0);
++    td.Width = td.Height = 1024;
++    for (int i = 0; i < 40; i++) CHECK((s_t[i % N].res = rsx_texheap_create(&s_heap, d, &td, &s_t[i % N].mem)) != NULL && (s_t[i % N].res->lpVtbl->Release(s_t[i % N].res), s_t[i % N].res = NULL, rsx_texheap_free(&s_heap, &s_t[i % N].mem), 1));
++    for (u32 i = heaps = 0; i < RSX_TEXHEAP_MAX; i++) heaps += s_heap.h[i].heap != NULL;
++    CHECK(heaps == 4);
+     printf("%s\n", s_bad ? "rsx_tex_heap: FAILED" : "rsx_tex_heap: ok");
+     return s_bad != 0;
+ }
+-- 
+2.56.1.windows.1
+

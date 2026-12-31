@@ -1,0 +1,525 @@
+From 7357518aa46e10087a88ff3f676aa449c52e69ee Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 04:55:51 +0100
+Subject: [PATCH 33/58] rsx: indexed batches keep their vertex list and
+ triangles between frames
+
+Numbering the vertices of an indexed batch and turning its strips into a list
+was the largest single cost of the FIFO walk. Most batches of a frame were
+drawn the same way in the last one, so rsx_index_cache keeps the result with a
+copy of the index bytes it came from and compares those instead. Buffers that
+change every time are left alone, as are batches behind one in the same run.
+RSX_INDEX_CACHE_MB sets its memory (64; 0 = off).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                          |   7 +
+ libs/video/rsx_d3d12_backend.c          |  71 +++------
+ libs/video/rsx_index_cache.c            | 192 ++++++++++++++++++++++++
+ libs/video/rsx_index_cache.h            |  58 +++++++
+ libs/video/tests/test_rsx_index_cache.c | 104 +++++++++++++
+ 5 files changed, 384 insertions(+), 48 deletions(-)
+ create mode 100644 libs/video/rsx_index_cache.c
+ create mode 100644 libs/video/rsx_index_cache.h
+ create mode 100644 libs/video/tests/test_rsx_index_cache.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d9363eaf..be7415b7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -654,6 +654,13 @@ if(PS3RECOMP_BUILD_TESTS)
+     endif()
+     add_test(NAME rsx_vertex_jobs COMMAND test_rsx_vertex_jobs)
+ 
++    # Indexed batches kept from frame to frame.
++    add_executable(test_rsx_index_cache
++        libs/video/tests/test_rsx_index_cache.c
++        libs/video/rsx_index_cache.c)
++    target_include_directories(test_rsx_index_cache PRIVATE include libs/video)
++    add_test(NAME rsx_index_cache COMMAND test_rsx_index_cache)
++
+     # The walker wakes when a semaphore or a patched self-jump lets it go on.
+     if(WIN32)
+         add_executable(test_gcm_stop_wait libs/video/tests/test_gcm_stop_wait.c)
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 8ffa5fd5..ecc774f7 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -28,6 +28,7 @@
+ #include "rsx_vertex_fetch.h"
+ #include "rsx_vertex_jobs.h"
+ #include "rsx_perf.h"
++#include "rsx_index_cache.h"
+ #include "rsx_texture_layout.h"
+ #include "cellGcmSys.h"   /* cellGcmGetDisplayBufferByFlipIndex: the flipped buffer, for the drop counters */
+ #include "rsx_present_thread.h"
+@@ -7583,10 +7584,7 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
+  * append indices, and s_ix_asm carries a strip or a cut triangle over. It also
+  * ends a strip at the restart index.
+  * VTX_LIST=1 goes back to the expansion. */
+-static u32* s_ix_stamp;   /* guest index -> generation that converted it */
+-static u32* s_ix_slot;    /* guest index -> vertex within the run        */
+-static u32  s_ix_gen, s_ix_vbase, s_ix_nverts;
+-static rsx_index_assembly s_ix_asm;
++static u32  s_ix_vbase, s_ix_nverts;
+ 
+ static int ix_on(void)
+ {
+@@ -7623,16 +7621,9 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+         if (!told) { told = 1; fprintf(stderr, "[D3D12] index buffer full (%u): strips may break%c", VP_MAX_INDICES, 10); }
+         return 0;
+     }
+-    if (!s_ix_stamp) {
+-        s_ix_stamp = (u32*)calloc(1u << 20, sizeof(u32));
+-        s_ix_slot  = (u32*)malloc((1u << 20) * sizeof(u32));
+-        if (!s_ix_stamp || !s_ix_slot) return 0;
+-    }
+     if (!cont) {
+-        if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
+         s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
+         s_ix_nverts = 0;
+-        memset(&s_ix_asm, 0, sizeof s_ix_asm);
+     }
+     VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE);
+     u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
+@@ -7640,44 +7631,28 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+     const u8* ip = vm_base + cellGcmResolveLocated(local, state->index_array_offset);
+     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
+     rsx_fetch16_begin(&s_vplan, state);
+-    u32 n = s_ix_nverts, e = 0;
+-    const int jobs = vtx_jobs_on();
+-    u32* jl = jobs ? rsx_vertex_jobs_list() : NULL; u32 jn = 0;   /* the open job: vertices n-jn .. n-1 */
+-    for (u32 k = 0; k < count; k++) {
+-        const u32 kk = first + k;
+-        const u32 ix = sixteen ? (((u32)ip[kk * 2] << 8) | ip[kk * 2 + 1])
+-                               : (((u32)ip[kk * 4] << 24) | ((u32)ip[kk * 4 + 1] << 16) |
+-                                  ((u32)ip[kk * 4 + 2] << 8) | ip[kk * 4 + 3]);
+-        if (rsx_index_is_restart((int)state->restart_index_enable, state->restart_index, ix)) {
+-            memset(&s_ix_asm, 0, sizeof s_ix_asm);
+-            continue;
+-        }
+-        if (ix >= (1u << 20) || s_ix_vbase + n >= MAX_VERTICES) {
+-            /* Out of range for the tables, or the buffer is full: abandon the
+-             * run; nothing of it is published, the list path takes the draw. */
+-            s_ix_run_valid = 0;
+-            if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
+-            rsx_vertex_jobs_finish();       /* the list path writes the same place */
+-            return 0;
+-        }
+-        if (s_ix_stamp[ix] != s_ix_gen) {
+-            s_ix_stamp[ix] = s_ix_gen;
+-            s_ix_slot[ix] = n;
+-            if (jobs) {
+-                jl[jn++] = ix;
+-                if (jn == RSX_VERTEX_JOB_MAX) {
+-                    rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)(s_ix_vbase + n + 1 - jn) * 16]);
+-                    jl = rsx_vertex_jobs_list(); jn = 0;
+-                }
+-            } else
+-                read_vp_vertex_planned(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
+-            n++;
+-        }
+-        e += rsx_index_assembly_push(&s_ix_asm, primitive, s_ix_slot[ix], ib + e);
++    const u32 at = s_ix_vbase + s_ix_nverts;
++    const rsx_index_batch batch = { ip + (u64)first * (sixteen ? 2u : 4u), count, primitive, sixteen,
++                                    (int)state->restart_index_enable, state->restart_index };
++    rsx_index_result got;
++    if (at > MAX_VERTICES || !rsx_index_cache_batch(&batch, cont, MAX_VERTICES - at, ib, &got)) {
++        /* Out of range for the tables, or the buffer is full: abandon the
++         * run; nothing of it is published, the list path takes the draw. */
++        s_ix_run_valid = 0;
++        rsx_vertex_jobs_finish();       /* the list path writes the same place */
++        return 0;
+     }
+-    if (jn) rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)(s_ix_vbase + n - jn) * 16]);
+-    s_d3d.vp_vb_offset += (n - s_ix_nverts) * VP_VERT_STRIDE;
+-    s_ix_nverts = n;
++    if (vtx_jobs_on()) {
++        for (u32 k = 0; k < got.nverts; k += RSX_VERTEX_JOB_MAX) {
++            const u32 jn = got.nverts - k < RSX_VERTEX_JOB_MAX ? got.nverts - k : RSX_VERTEX_JOB_MAX;
++            memcpy(rsx_vertex_jobs_list(), got.verts + k, jn * sizeof(u32));
++            rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)(at + k) * 16]);
++        }
++    } else
++        for (u32 k = 0; k < got.nverts; k++) read_vp_vertex_planned(state, got.verts[k], &vb[(u64)(at + k) * 16]);
++    const u32 e = got.nindices;
++    s_d3d.vp_vb_offset += got.nverts * VP_VERT_STRIDE;
++    s_ix_nverts += got.nverts;
+     s_d3d.vp_ib_offset += e;
+     s_ix_run_valid = 1;
+     *emitted = e;
+diff --git a/libs/video/rsx_index_cache.c b/libs/video/rsx_index_cache.c
+new file mode 100644
+index 00000000..d7b817b2
+--- /dev/null
++++ b/libs/video/rsx_index_cache.c
+@@ -0,0 +1,192 @@
++/* rsx_index_cache.h */
++#include "rsx_index_cache.h"
++#include "rsx_vertex_fetch.h"
++#include "rsx_primitives.h"
++#include "rsx_index_assembly.h"
++#include <stdlib.h>
++#include <string.h>
++
++rsx_index_cache_stats g_rsx_index_cache;
++
++#define ENTRIES 32768u                  /* power of two */
++#define CHAIN   512u                    /* batches of a run that can be kept */
++#define STRIKES 2                       /* changed this often: a buffer that is rewritten, not kept */
++
++typedef struct entry {
++    rsx_index_batch key;
++    u32 before;                         /* serial of the batch before it in the run, 0 = first */
++    u32 serial;                         /* 0 = nothing kept */
++    u32 used, strikes;
++    u32 base, nverts, nindices;
++    u32 *verts, *ib;
++    u8* bytes;                          /* the guest bytes it was made from */
++    rsx_index_assembly after;
++} entry;
++
++static entry* s_e;
++static u32 s_n, s_serial;
++static u8* s_arena; static u32 s_size = 64u << 20, s_at; static int s_env_read;
++static u32 *s_stamp, *s_slot, *s_new, s_gen;
++
++/* The run. s_chain[0..s_nchain) are its kept batches; the first s_known of
++ * them are in the stamp tables too. */
++static u32 s_verts;
++static rsx_index_assembly s_asm;
++static u32 s_before; static int s_keep;  /* its next batch can be kept or found */
++static entry* s_chain[CHAIN]; static u32 s_nchain, s_known;
++
++static void forget(void)
++{
++    if (s_e) memset(s_e, 0, sizeof(entry) * ENTRIES);
++    s_n = 0; s_at = 0;
++}
++
++void rsx_index_cache_limit(u32 bytes)
++{
++    s_env_read = 1;
++    forget();
++    free(s_arena); s_arena = NULL;
++    s_size = bytes; s_keep = 0; s_nchain = s_known = 0;
++}
++
++static int ready(void)
++{
++    if (!s_env_read) {
++        const char* e = getenv("RSX_INDEX_CACHE_MB");
++        s_env_read = 1;
++        if (e) s_size = (u32)atoi(e) << 20;
++    }
++    if (!s_stamp) {
++        s_stamp = (u32*)calloc(RSX_INDEX_LIMIT, 4);
++        s_slot = (u32*)malloc(RSX_INDEX_LIMIT * 4u);
++        s_new = (u32*)malloc(RSX_INDEX_LIMIT * 4u);
++    }
++    if (s_size && !s_arena) {
++        s_arena = (u8*)malloc(s_size);
++        if (!s_e) s_e = (entry*)calloc(ENTRIES, sizeof(entry));
++        if (!s_arena || !s_e) s_size = 0;
++    }
++    return s_stamp && s_slot && s_new;
++}
++
++static void run_begin(void)
++{
++    if (++s_gen == 0) { memset(s_stamp, 0, RSX_INDEX_LIMIT * 4u); s_gen = 1; }
++    s_verts = 0; s_before = 0; s_nchain = s_known = 0;
++    s_keep = s_size != 0;
++    memset(&s_asm, 0, sizeof s_asm);
++}
++
++static void* take(u32 bytes)
++{
++    void* p = s_arena + s_at;
++    s_at += (bytes + 15u) & ~15u;
++    return p;
++}
++
++static entry* find(const rsx_index_batch* b)
++{
++    u64 h = (u64)(uintptr_t)b->src * 0x9E3779B97F4A7C15ull;
++    h = (h ^ ((u64)b->count << 32 | b->primitive << 1 | (b->sixteen != 0))) * 0xFF51AFD7ED558CCDull;
++    h = (h ^ s_before) * 0xC4CEB9FE1A85EC53ull;
++    for (u32 i = (u32)(h >> 40) & (ENTRIES - 1);; i = (i + 1) & (ENTRIES - 1)) {
++        entry* e = &s_e[i];
++        if (!e->used) return e;
++        if (e->key.src == b->src && e->key.count == b->count && e->before == s_before &&
++            e->key.primitive == b->primitive && !e->key.sixteen == !b->sixteen &&
++            !e->key.restart_on == !b->restart_on && (!b->restart_on || e->key.restart == b->restart)) return e;
++    }
++}
++
++/* The first `n` items of a scratch buffer that grows. */
++static void* scratch(void** p, u32* size, u32 bytes)
++{
++    if (bytes > *size) {
++        free(*p);
++        *size = bytes + bytes / 2 + 4096;
++        *p = malloc(*size);
++        if (!*p) *size = 0;
++    }
++    return *p;
++}
++
++int rsx_index_cache_batch(const rsx_index_batch* b, int more, u32 room, u32* ib, rsx_index_result* r)
++{
++    memset(r, 0, sizeof *r);
++    if (!ready()) return 0;
++    if (!more) run_begin();
++    const u32 bytes = b->count * (b->sixteen ? 2u : 4u);
++    const u8* ip = b->src;
++    entry* e = NULL;
++    if (s_nchain == CHAIN) s_keep = 0;
++    if (s_keep) {
++        e = find(b);
++        if (e->serial && !memcmp(e->bytes, b->src, bytes)) {
++            if (e->nverts > room) { run_begin(); s_keep = 0; return 0; }
++            memcpy(ib, e->ib, e->nindices * 4u);
++            r->verts = e->verts; r->nverts = e->nverts; r->nindices = e->nindices;
++            s_verts += e->nverts; s_asm = e->after; s_before = e->serial;
++            s_chain[s_nchain++] = e;
++            g_rsx_index_cache.hits++;
++            return 1;
++        }
++        if (e->serial) { e->serial = 0; e->strikes++; }
++        /* What changed under the same place again and again is a buffer the
++         * title fills anew: stop keeping it, and what follows it in a run. */
++        if (e->strikes >= STRIKES) s_keep = 0;
++    }
++    g_rsx_index_cache.misses++;
++    for (; s_known < s_nchain; s_known++) {
++        const entry* c = s_chain[s_known];
++        for (u32 i = 0; i < c->nverts; i++) { s_stamp[c->verts[i]] = s_gen; s_slot[c->verts[i]] = c->base + i; }
++    }
++    /* To keep it: work from a copy, so that the bytes kept are the ones used
++     * whatever writes them meanwhile, and into memory that can be read back
++     * (`ib` can be write-combined). */
++    static void *raw, *tri; static u32 raw_size, tri_size;
++    u32* out = ib;
++    if (s_keep) {
++        if (scratch(&raw, &raw_size, bytes) && scratch(&tri, &tri_size, (b->count * 3 + RSX_INDEX_ASSEMBLY_MAX) * 4u)) {
++            memcpy(raw, b->src, bytes);
++            ip = (const u8*)raw; out = (u32*)tri;
++        } else s_keep = 0;
++    }
++    u32 n = 0, m = 0;
++    for (u32 k = 0; k < b->count; k++) {
++        const u32 ix = b->sixteen ? (((u32)ip[k * 2] << 8) | ip[k * 2 + 1])
++                                  : (((u32)ip[k * 4] << 24) | ((u32)ip[k * 4 + 1] << 16) |
++                                     ((u32)ip[k * 4 + 2] << 8) | ip[k * 4 + 3]);
++        if (rsx_index_is_restart(b->restart_on, b->restart, ix)) { memset(&s_asm, 0, sizeof s_asm); continue; }
++        if (ix >= RSX_INDEX_LIMIT) { run_begin(); s_keep = 0; return 0; }
++        if (s_stamp[ix] != s_gen) {
++            if (n == room || s_verts + n >= RSX_INDEX_LIMIT) { run_begin(); s_keep = 0; return 0; }
++            s_stamp[ix] = s_gen; s_slot[ix] = s_verts + n; s_new[n++] = ix;
++        }
++        m += rsx_index_assembly_push(&s_asm, b->primitive, s_slot[ix], out + m);
++    }
++    r->verts = s_new; r->nverts = n; r->nindices = m;
++    if (s_keep) {
++        memcpy(ib, out, m * 4u);
++        const u32 need = bytes + n * 4u + m * 4u + 64u;
++        if (need > s_size) s_keep = 0;
++        else if (s_at + need > s_size || (!e->used && s_n >= ENTRIES * 3 / 4)) {
++            forget();                   /* the run's batches with it; the tables have them */
++            s_nchain = s_known = 0; s_keep = 0;
++            g_rsx_index_cache.flushes++;
++        } else {
++            if (!e->used) { e->used = 1; s_n++; }
++            e->key = *b; e->before = s_before;
++            e->base = s_verts; e->nverts = n; e->nindices = m; e->after = s_asm;
++            e->bytes = (u8*)take(bytes);   memcpy(e->bytes, raw, bytes);
++            e->verts = (u32*)take(n * 4u); memcpy(e->verts, s_new, n * 4u);
++            e->ib = (u32*)take(m * 4u);    memcpy(e->ib, out, m * 4u);
++            if (++s_serial == 0) s_serial = 1;
++            e->serial = s_before = s_serial;
++            s_chain[s_nchain++] = e; s_known = s_nchain;
++        }
++    }
++    s_verts += n;
++    return 1;
++}
++
++u32 rsx_index_cache_run_vertices(void) { return s_verts; }
+diff --git a/libs/video/rsx_index_cache.h b/libs/video/rsx_index_cache.h
+new file mode 100644
+index 00000000..28ee16d6
+--- /dev/null
++++ b/libs/video/rsx_index_cache.h
+@@ -0,0 +1,58 @@
++/* Indexed batches of a vertex-program run: guest index numbers to run vertices
++ * and a triangle list, with the result kept for the next time the same indices
++ * come by.
++ *
++ * A run is one BEGIN/END of several DRAW_INDEX_ARRAY batches. Its vertices are
++ * numbered from 0 in the order the indices first name them, and a strip or a
++ * cut triangle goes on from one batch into the next. A scene draws mostly the
++ * same meshes every frame, so a batch whose place, form and bytes are the same
++ * as before, after the same batches of its run, gives the same numbers. The
++ * bytes are compared, not hashed.
++ *
++ * One thread at a time. */
++#ifndef PS3RECOMP_RSX_INDEX_CACHE_H
++#define PS3RECOMP_RSX_INDEX_CACHE_H
++
++#include "ps3emu/ps3types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_INDEX_LIMIT (1u << 20)      /* guest index numbers and run vertices below this */
++
++typedef struct {
++    const u8* src;          /* the batch's first index in guest memory */
++    u32 count;
++    u32 primitive;
++    int sixteen;            /* 16-bit indices, else 32-bit */
++    int restart_on;
++    u32 restart;
++} rsx_index_batch;
++
++typedef struct {
++    const u32* verts;       /* guest index numbers of the batch's new vertices, valid until the next call */
++    u32 nverts;
++    u32 nindices;           /* written to the index buffer */
++} rsx_index_result;
++
++/* `more`: the batch goes on with the run of the last call. `room`: new vertices
++ * that fit. Writes run-relative vertex numbers to `ib`, which needs room for
++ * count * 3 + RSX_INDEX_ASSEMBLY_MAX. 0 when an index is out of range or the
++ * vertices do not fit: the run is over then and *r is empty. */
++int rsx_index_cache_batch(const rsx_index_batch* b, int more, u32 room, u32* ib, rsx_index_result* r);
++
++/* Vertices of the run so far. */
++u32 rsx_index_cache_run_vertices(void);
++
++typedef struct { unsigned long long hits, misses, flushes; } rsx_index_cache_stats;
++extern rsx_index_cache_stats g_rsx_index_cache;
++
++/* Bytes the kept results may take (default 64 MB; 0 = keep nothing). Forgets
++ * everything. RSX_INDEX_CACHE_MB sets it from the environment. */
++void rsx_index_cache_limit(u32 bytes);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/libs/video/tests/test_rsx_index_cache.c b/libs/video/tests/test_rsx_index_cache.c
+new file mode 100644
+index 00000000..9c2b0c53
+--- /dev/null
++++ b/libs/video/tests/test_rsx_index_cache.c
+@@ -0,0 +1,104 @@
++/* rsx_index_cache.c against a plain conversion of the same batches: runs of
++ * strips, fans, lists and quads with restarts, drawn again and again while
++ * some index buffers change, with a small cache that has to flush, with room
++ * for too few vertices, and with the cache off. */
++#include "rsx_index_cache.h"
++#include "rsx_vertex_fetch.h"
++#include "rsx_commands.h"
++#include "rsx_index_assembly.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static u32 rnd(void) { static u32 s = 1; s ^= s << 13; s ^= s >> 17; return s ^= s << 5; }
++static int fails;
++static void check(int ok, const char* what) { printf("[%s] %s\n", ok ? "PASS" : "FAIL", what); fails += !ok; }
++
++/* The plain conversion: one table, cleared for each run. */
++#define IDX 5000u
++static u32 slot[IDX], ref_n; static rsx_index_assembly ref_a;
++static u32 ref_v[8192], ref_ib[32768], ref_nv, ref_ni;
++static void ref_batch(const rsx_index_batch* b, int more)
++{
++    if (!more) { memset(slot, 0xFF, sizeof slot); ref_n = 0; memset(&ref_a, 0, sizeof ref_a); }
++    ref_nv = ref_ni = 0;
++    for (u32 k = 0; k < b->count; k++) {
++        const u8* p = b->src + k * (b->sixteen ? 2 : 4);
++        const u32 ix = b->sixteen ? (u32)(p[0] << 8 | p[1]) : ((u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]);
++        if (b->restart_on && ix == b->restart) { memset(&ref_a, 0, sizeof ref_a); continue; }
++        if (slot[ix] == ~0u) { slot[ix] = ref_n++; ref_v[ref_nv++] = ix; }
++        ref_ni += rsx_index_assembly_push(&ref_a, b->primitive, slot[ix], ref_ib + ref_ni);
++    }
++}
++
++#define MESHES 60
++#define PARTS  6
++static u8 mem[MESHES][PARTS][2400];
++static rsx_index_batch bat[MESHES][PARTS]; static int parts[MESHES];
++static void fill(int m, int p)
++{
++    rsx_index_batch* b = &bat[m][p];
++    for (u32 k = 0; k < b->count; k++) {
++        u32 ix = rnd() % 16 == 0 && b->restart_on ? b->restart : (u32)m * 50 + rnd() % 400;
++        if (b->sixteen) { mem[m][p][k * 2] = (u8)(ix >> 8); mem[m][p][k * 2 + 1] = (u8)ix; }
++        else { mem[m][p][k * 4] = (u8)(ix >> 24); mem[m][p][k * 4 + 1] = (u8)(ix >> 16); mem[m][p][k * 4 + 2] = (u8)(ix >> 8); mem[m][p][k * 4 + 3] = (u8)ix; }
++    }
++}
++/* `frames` frames of all meshes; 0 when a batch differs from the plain one. */
++static int play(int frames, int changing)
++{
++    static u32 ib[32768];
++    int ok = 1;
++    for (int f = 0; f < frames; f++) {
++        for (int m = 0; m < MESHES; m++) {
++            if (m < changing) fill(m, (int)(rnd() % (u32)parts[m]));
++            else if (rnd() % 64 == 0) fill(m, (int)(rnd() % (u32)parts[m]));
++            for (int p = 0; p < parts[m]; p++) {
++                rsx_index_result r;
++                ref_batch(&bat[m][p], p > 0);
++                if (!rsx_index_cache_batch(&bat[m][p], p > 0, 1u << 20, ib, &r)) return 0;
++                ok &= r.nverts == ref_nv && r.nindices == ref_ni && rsx_index_cache_run_vertices() == ref_n &&
++                      !memcmp(r.verts, ref_v, ref_nv * 4) && !memcmp(ib, ref_ib, ref_ni * 4);
++            }
++        }
++    }
++    return ok;
++}
++
++int main(void)
++{
++    static const u32 prim[] = { RSX_PRIMITIVE_TRIANGLES, RSX_PRIMITIVE_TRIANGLE_STRIP, RSX_PRIMITIVE_TRIANGLE_FAN,
++                                RSX_PRIMITIVE_QUADS, RSX_PRIMITIVE_QUAD_STRIP };
++    for (int m = 0; m < MESHES; m++) {
++        parts[m] = 1 + (int)(rnd() % PARTS);
++        const u32 pr = prim[rnd() % 5]; const int six = rnd() % 4 != 0, rs = rnd() % 2;
++        for (int p = 0; p < parts[m]; p++) {
++            bat[m][p] = (rsx_index_batch){ mem[m][p], 1 + rnd() % 590, pr, six, rs, six ? 0xFFFFu : 0xFFFFFFFFu };
++            fill(m, p);
++        }
++    }
++    rsx_index_cache_limit(64u << 20);
++    check(play(40, 0), "meshes that rarely change: every batch as the plain conversion");
++    check(g_rsx_index_cache.hits > 5 * g_rsx_index_cache.misses, "...and most of them from the cache");
++    check(play(40, 20), "a third of the meshes rewritten every frame");
++    rsx_index_cache_limit(300000);
++    const unsigned long long fl = g_rsx_index_cache.flushes;
++    check(play(40, 5) && g_rsx_index_cache.flushes > fl, "a cache too small for the scene flushes and stays right");
++    rsx_index_cache_limit(0);
++    const unsigned long long h = g_rsx_index_cache.hits;
++    check(play(5, 5) && g_rsx_index_cache.hits == h, "with the cache off");
++
++    /* A batch that does not fit, first unknown and then kept. */
++    static u32 ib[32768]; rsx_index_result r;
++    rsx_index_cache_limit(64u << 20);
++    ref_batch(&bat[0][0], 0);
++    int ok = !rsx_index_cache_batch(&bat[0][0], 0, ref_nv - 1, ib, &r) && !r.nverts;
++    ok &= rsx_index_cache_batch(&bat[0][0], 0, ref_nv, ib, &r) && r.nverts == ref_nv;
++    ok &= !rsx_index_cache_batch(&bat[0][0], 0, ref_nv - 1, ib, &r) && !r.nverts;
++    check(ok, "too little room for the vertices is refused, kept or not");
++    u8 far[4] = { 0, 0x10, 0, 0 };              /* 1 << 20 */
++    const rsx_index_batch out = { far, 1, RSX_PRIMITIVE_TRIANGLES, 0, 0, 0 };
++    check(!rsx_index_cache_batch(&out, 0, 100, ib, &r) && play(2, 0), "an index out of range is refused, the next run is right");
++    printf("[rsx_index_cache] %s\n", fails ? "FAIL" : "PASS");
++    return fails != 0;
++}
+-- 
+2.56.1.windows.1
+

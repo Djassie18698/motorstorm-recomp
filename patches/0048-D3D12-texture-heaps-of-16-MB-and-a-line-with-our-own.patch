@@ -1,0 +1,103 @@
+From 039c3b8669f79984760774fb07865351a0dd37fa Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:52:09 +0100
+Subject: [PATCH 48/58] D3D12: texture heaps of 16 MB, and a line with our own
+ graphics memory
+
+Windows moves a heap out of graphics memory as a whole when a card runs full,
+so smaller heaps leave more of what is in use where it is. Up to 4 GB as before.
+
+PERF=1 prints the graphics memory this program uses each time it has grown by
+64 MB, with the limit Windows gives it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 27 +++++++++++++++++++++++++++
+ libs/video/rsx_tex_heap.h      | 12 ++++++++----
+ 2 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 323198bb..183ec708 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -662,6 +662,8 @@ static int perf_on(void)
+ /* PERF=1: one line for every picture that took long, or that the drawing thread worked on for long, with what it
+  * did in that time. An average over 20 pictures hides the single one a player sees as a hitch. */
+ static double perf_since(double now, double* last) { const double d = now >= *last ? now - *last : now; *last = now; return d * 1000.0; }
++/* PERF=1: graphics memory of this program, whenever it has grown by 64 MB. */
++static void perf_memory(void);
+ static void perf_picture(void)
+ {
+     static double prev, q[RSX_PERF_N], um, uc, ub, tg, tex, srv, pso, dec, cs, ps;
+@@ -671,6 +673,7 @@ static void perf_picture(void)
+     rsx_pipes_stats st;
+     const double now = perf_now(), whole = prev > 0.0 ? (now - prev) * 1000.0 : 0.0;
+     prev = now; pic++;
++    if (pic % 100 == 0) perf_memory();
+     for (int i = 0; i < RSX_PERF_N; i++) ms[i] = perf_since(g_rsx_perf.s[i], &q[i]);
+     rsx_pipes_get_stats(&st);
+     const double t = perf_since(s_perf_tex, &tex), v = perf_since(s_perf_srv, &srv), p = perf_since(s_perf_pso, &pso), d = perf_since(s_perf_dec, &dec);
+@@ -1705,6 +1708,30 @@ static ID3D12Resource* s_tex_more;
+ static u8* s_tex_more_ptr;
+ static u64 s_tex_more_used, s_tex_more_size;
+ 
++static void perf_memory(void)
++{
++    static IDXGIAdapter3* a; static int tried; static u64 told;
++    if (!tried) {
++        IDXGIFactory4* f = NULL; LUID id;
++        tried = 1;
++        s_d3d.device->lpVtbl->GetAdapterLuid(s_d3d.device, &id);
++        if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&f))) {
++            if (FAILED(f->lpVtbl->EnumAdapterByLuid(f, id, &IID_IDXGIAdapter3, (void**)&a))) a = NULL;
++            f->lpVtbl->Release(f);
++        }
++    }
++    DXGI_QUERY_VIDEO_MEMORY_INFO v;
++    if (!a || FAILED(a->lpVtbl->QueryVideoMemoryInfo(a, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &v))) return;
++    if (v.CurrentUsage < told + (64u << 20)) return;
++    told = v.CurrentUsage;
++    u32 heaps = 0, used = 0, tex = 0;
++    for (u32 i = 0; i < RSX_TEXHEAP_MAX; i++) if (s_texheap.h[i].heap) { heaps++; used += s_texheap.h[i].used; }
++    for (u32 i = 0; i < VP_TEX_SLOTS; i++) tex += s_d3d.vp_tex[i].res != NULL;
++    fprintf(stderr, "[PERF-P] graphics memory: %llu MB of the %llu Windows gives us; %u textures, %u heaps of %u MB with %u MB in use%c",
++            (unsigned long long)(v.CurrentUsage >> 20), (unsigned long long)(v.Budget >> 20), tex, heaps,
++            RSX_TEXHEAP_BLOCKS * RSX_TEXHEAP_BLOCK >> 20, used * RSX_TEXHEAP_BLOCK >> 20, 10);
++}
++
+ static void retire_tex(void* object, rsx_texheap_range mem)
+ {
+     if (!object) return;
+diff --git a/libs/video/rsx_tex_heap.h b/libs/video/rsx_tex_heap.h
+index 626f1718..e61af79f 100644
+--- a/libs/video/rsx_tex_heap.h
++++ b/libs/video/rsx_tex_heap.h
+@@ -4,7 +4,11 @@
+  * a MotorStorm race needs over 200 new textures. A resource placed in a heap that exists costs under 0.01 ms.
+  *
+  * The caller gives a range back only when the GPU is done with the texture in it, and issues an aliasing barrier
+- * before the first use of a new one. One thread. */
++ * before the first use of a new one. One thread.
++ *
++ * Windows moves a heap out of a full graphics memory as a whole, and a heap with one texture in use has to stay:
++ * 16 MB keeps that coarse step small and costs no more to make than 64 MB for the same textures. An empty heap is
++ * given back when there is another one. */
+ #ifndef PS3RECOMP_RSX_TEX_HEAP_H
+ #define PS3RECOMP_RSX_TEX_HEAP_H
+ #include <d3d12.h>
+@@ -12,9 +16,9 @@
+ #include "ps3emu/ps3types.h"
+ 
+ #define RSX_TEXHEAP_BLOCK  65536u       /* the alignment D3D12 asks of a placed texture */
+-#define RSX_TEXHEAP_BLOCKS 1024u        /* 64 MB a heap */
+-#define RSX_TEXHEAP_MAX    64u
+-#define RSX_TEXHEAP_BIG    (RSX_TEXHEAP_BLOCKS / 4u)    /* a larger texture gets its own memory */
++#define RSX_TEXHEAP_BLOCKS 256u         /* 16 MB a heap */
++#define RSX_TEXHEAP_MAX    256u         /* 4 GB; past that every texture gets its own memory again */
++#define RSX_TEXHEAP_BIG    (RSX_TEXHEAP_BLOCKS / 2u)    /* a larger texture gets its own memory */
+ 
+ typedef struct { u32 heap, at, n; } rsx_texheap_range;      /* blocks; n 0 = not out of a heap */
+ typedef struct {
+-- 
+2.56.1.windows.1
+

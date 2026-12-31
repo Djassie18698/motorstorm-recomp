@@ -1,0 +1,32 @@
+From 53bd6e787ed7084b41a0d4da4c495e20e81a13c4 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:09:36 +0100
+Subject: [PATCH 36/58] cellVdec: a film's last pictures fit in the queue
+
+At the end of a film the Media Foundation decoder gives back 14 and more
+pictures at once, on top of the 16 to 20 that wait already: with room for 32
+the oldest two were dropped. MotorStorm waits for every picture before it
+starts its menu film again, so the menu background stood still after its
+first round, about 3.5 minutes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/codec/cellVdec.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libs/codec/cellVdec.c b/libs/codec/cellVdec.c
+index 7d1deb01..f38ee858 100644
+--- a/libs/codec/cellVdec.c
++++ b/libs/codec/cellVdec.c
+@@ -45,7 +45,7 @@ static u64 vdec_now_ms(void)
+  * Internal state
+  * -----------------------------------------------------------------------*/
+ #define MAX_VDEC 4
+-#define VDEC_QUEUE   32   /* decoded pictures waiting for GetPicture */
++#define VDEC_QUEUE   64   /* decoded pictures waiting for GetPicture: BUSY_AT + CMD_DEPTH + what EndSeq drains (Media Foundation: 14 and more) */
+ #define VDEC_BUSY_AT 16   /* hold new AUs back past this many (EndSeq can add more) */
+ #define VDEC_CMD_DEPTH 4  /* AUs accepted while held back, then BUSY; the cmdDepth of QueryAttr */
+ #define VDEC_AU_RING 64   /* AUs remembered for pictures that come out late */
+-- 
+2.56.1.windows.1
+

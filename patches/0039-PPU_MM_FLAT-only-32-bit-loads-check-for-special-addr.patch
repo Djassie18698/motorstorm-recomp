@@ -1,0 +1,91 @@
+From 00a2800572df9830f35c16d3144bfa5aa77e8bf2 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:53:18 +0100
+Subject: [PATCH 39/58] PPU_MM_FLAT: only 32-bit loads check for special
+ addresses
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/ppu_lifter.py       | 16 +++++++++-------
+ tools/test_ppu_mm_flat.py |  7 +++++--
+ 2 files changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 3587e96b..50f5f06e 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -322,9 +322,12 @@ static inline void vm_write64_mm(const ppu_mm* m, uint64_t a, uint64_t v)
+ #else
+ /* PPU_MM_FLAT, for a port whose guest space is backed in full (ppu_vm_size 0)
+  * and that can do without the memory diagnostics (PPU_WWATCH, ...) in lifted
+- * code. A load is special below 0x10000, from 0xE0000000 up and at the ref-poll
+- * word; a store where its line's byte in g_vm_st_slow says so, which covers the
+- * same regions, the put word and the lines SPUs have reserved. Same results as
++ * code. Only a 32-bit load has an effect besides loading, from 0xE0000000 up
++ * (raw SPU mailboxes) and at the ref-poll word; vm_read8/16/64 read the bytes
++ * wherever they are, the null page included, and report that one, which this
++ * model does not. A store is special where its line's byte in g_vm_st_slow says
++ * so: below 0x10000, from 0xE0000000 up, the put word and the lines SPUs have
++ * reserved. Same results as
+  * above with about half the instructions. Not kept: a run of stores that began
+  * at address 0 is contained within the null page only (vm_null_sweep). */
+ typedef struct ppu_mm { uint8_t* vb; uint32_t poll; } ppu_mm;
+@@ -347,12 +350,11 @@ static inline ppu_mm ppu_mm_take(void)
+ #define PPU_FLAT_ST(T, p, v) do { const T _w = (v); if (!((uintptr_t)(p) & (sizeof(T) - 1))) __atomic_store_n((T*)(p), _w, __ATOMIC_RELAXED); \\
+     else memcpy(p, &_w, sizeof(T)); } while (0)
+ #endif
+-#define PPU_FLAT_IN(ea, n) __builtin_expect((uint32_t)((ea) - 0x10000u) <= 0xDFFF0000u - (n), 1)
+-#define PPU_FLAT_FNS(bits, T, swap, also) \\
++#define PPU_FLAT_FNS(bits, T, swap, plain) \\
+ static inline T vm_read##bits##_mm(const ppu_mm* m, uint64_t a) \\
+ { \\
+     const uint32_t ea = (uint32_t)a; (void)m; \\
+-    if (PPU_FLAT_IN(ea, sizeof(T)) && (also)) { T v; PPU_FLAT_LD(T, m->vb + ea, v); return swap(v); } \\
++    if (plain) { T v; PPU_FLAT_LD(T, m->vb + ea, v); return swap(v); } \\
+     return vm_read##bits(a); \\
+ } \\
+ static inline void vm_write##bits##_mm(const ppu_mm* m, uint64_t a, T v) \\
+@@ -363,7 +365,7 @@ static inline void vm_write##bits##_mm(const ppu_mm* m, uint64_t a, T v) \\
+ }
+ PPU_FLAT_FNS(8,  uint8_t,  , 1)
+ PPU_FLAT_FNS(16, uint16_t, __builtin_bswap16, 1)
+-PPU_FLAT_FNS(32, uint32_t, __builtin_bswap32, __builtin_expect(ea != m->poll, 1))
++PPU_FLAT_FNS(32, uint32_t, __builtin_bswap32, __builtin_expect(ea <= 0xDFFFFFFCu, 1) && __builtin_expect(ea != m->poll, 1))
+ PPU_FLAT_FNS(64, uint64_t, __builtin_bswap64, 1)
+ #endif
+ /* Outside a lifted function: a fresh copy per access. */
+diff --git a/tools/test_ppu_mm_flat.py b/tools/test_ppu_mm_flat.py
+index b54c84d3..318c0fcf 100644
+--- a/tools/test_ppu_mm_flat.py
++++ b/tools/test_ppu_mm_flat.py
+@@ -11,7 +11,9 @@ them, the driver prints every value read; the outputs must match. The full
+ model gets the reserved lines as bits, the flat one as bytes, marked the way
+ ppu_loader.cpp and spu_coherency.c mark them. A store the flat model sends out
+ of line and the full one does not (it goes by line: the neighbours of the put
+-word, the last line before 0xE0000000) must only leave the same memory.
++word, the last line before 0xE0000000) must only leave the same memory. A load
++the full model sends out of line and the flat one does not (all but the 32-bit
++ones from 0xE0000000 up and at the ref-poll word) must read the same value.
+ """
+ from __future__ import annotations
+ 
+@@ -80,6 +82,7 @@ int main() {
+             case 6: vm_write32_mm(&m, ea, (uint32_t)v); break; case 7: vm_write64_mm(&m, ea, v); break; }
+         const uint32_t l = (uint32_t)ea >> 7;
+         if (k > 3 && (l == hi || l == 0x20002000u >> 7) && !(k == 6 && (uint32_t)ea == 0x20002000u)) slow = 0;   /* by line: allowed */
++        if (k < 4 && !(k == 2 && ((uint32_t)ea >= 0xE0000000u || (uint32_t)ea == 0x20002008u))) slow = 0;           /* nothing but a load there */
+         printf("%d %08x %d %llx\n", k, (uint32_t)ea, slow, (unsigned long long)r);
+     }
+     return 0; }
+@@ -99,7 +102,7 @@ def test_flat_model_matches():
+         (Path(td) / "t.cpp").write_text(DRIVER)
+         for flags in ([], ["-DPPU_MM_FLAT"]):
+             exe = Path(td) / f"t{len(out)}.exe"
+-            r = subprocess.run([cc, "-O2", "-w", *flags, "-o", str(exe), str(Path(td) / "t.cpp")], capture_output=True, text=True)
++            r = subprocess.run([cc, "-O2", "-w", *os.environ.get("PPU_TEST_FLAGS", "").split(), *flags, "-o", str(exe), str(Path(td) / "t.cpp")], capture_output=True, text=True)
+             assert r.returncode == 0, r.stderr[:2000]
+             r = subprocess.run([str(exe)], capture_output=True, text=True)
+             assert r.returncode == 0, f"exit {r.returncode}"
+-- 
+2.56.1.windows.1
+

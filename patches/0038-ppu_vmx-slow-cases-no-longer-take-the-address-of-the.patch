@@ -1,0 +1,126 @@
+From 8fd6ad8e31ebcc2f9bc6f6e4411f2fbc029d2813 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:53:18 +0100
+Subject: [PATCH 38/58] ppu_vmx: slow cases no longer take the address of the
+ register operands
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ runtime/ppu/ppu_vmx.h | 72 +++++++++++++++++++++++++++++++++----------
+ 1 file changed, 55 insertions(+), 17 deletions(-)
+
+diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
+index f3eb19d7..a92681da 100644
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -459,13 +459,24 @@ VMX_FAST __m128 vmx_ldf(const void* p) { return _mm_castsi128_ps(vmx_swap(VMX_LD
+ VMX_FAST void vmx_stf(void* p, __m128 v) { VMX_ST(p, vmx_swap(_mm_castps_si128(v))); }
+ VMX_FAST int vmx_anynan(__m128 a, __m128 b) { return _mm_movemask_ps(_mm_cmpunord_ps(a, b)); }
+ 
++/* The registers a_, b_, d_ point to are locals of the lifted function
++ * (--reg-locals). A call that takes their address would keep them in memory all
++ * through that function, so the way out goes by copies. The same for VSCR[NJ],
++ * which a title sets once or never: one test, and its work out of line. */
++#define VMX_OUT2(name) do { __m128i ta_ = VMX_LD(a_), tb_ = VMX_LD(b_), td_; name(&td_, &ta_, &tb_, vscr); VMX_ST(d_, td_); return; } while (0)
++
+ /* A NaN result needs VMX's choice of payload (and an invalid operation gives
+  * 0x7FC00000, not x86's 0xFFC00000): the per-lane form does those. */
+ #define VMX_FBINV(name, op) \
+-VMX_FAST void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
+-    const __m128 x = vmx_flushv(vmx_ldf(a_), vscr), y = vmx_flushv(vmx_ldf(b_), vscr), r = op(x, y); \
++VMX_SLOW void name##_nj(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
++    const __m128 r = op(vmx_flushv(vmx_ldf(a_), vscr), vmx_flushv(vmx_ldf(b_), vscr)); \
+     if (VMX_RARE(vmx_anynan(r, r))) { name##_c(d_, a_, b_, vscr); return; } \
+-    vmx_stf(d_, vmx_flushv(r, vscr)); }
++    vmx_stf(d_, vmx_flushv(r, vscr)); } \
++VMX_FAST void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
++    if (VMX_RARE(vscr & VMX_NJ)) VMX_OUT2(name##_nj); \
++    const __m128 r = op(vmx_ldf(a_), vmx_ldf(b_)); \
++    if (VMX_RARE(vmx_anynan(r, r))) VMX_OUT2(name##_c); \
++    vmx_stf(d_, r); }
+ VMX_FBINV(vmx_vaddfp, _mm_add_ps)
+ VMX_FBINV(vmx_vsubfp, _mm_sub_ps)
+ /* maxps/minps return the second operand for a pair of zeros: doing it both ways
+@@ -473,30 +484,57 @@ VMX_FBINV(vmx_vsubfp, _mm_sub_ps)
+ #define VMX_FMMV(name, op, mix) \
+ VMX_FAST void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
+     const __m128 x = vmx_ldf(a_), y = vmx_ldf(b_); \
+-    if (VMX_RARE(vmx_anynan(x, y))) { name##_c(d_, a_, b_, vscr); return; } \
+-    vmx_stf(d_, vmx_flushv(mix(op(x, y), op(y, x)), vscr)); }
++    if (VMX_RARE(vmx_anynan(x, y)) || VMX_RARE(vscr & VMX_NJ)) VMX_OUT2(name##_c); \
++    vmx_stf(d_, mix(op(x, y), op(y, x))); }
+ VMX_FMMV(vmx_vmaxfp, _mm_max_ps, _mm_and_ps)
+ VMX_FMMV(vmx_vminfp, _mm_min_ps, _mm_or_ps)
+ 
++/* x * z + y (nmsub: -(x * z - y)), one rounding, NaN lanes 0x7FC00000. */
+ #if defined(__FMA__)
++#define VMX_FMAV(name, expr) \
++VMX_SLOW __m128i name##_nj(__m128i a, __m128i b, __m128i c) { \
++    const __m128 x = vmx_flushv(_mm_castsi128_ps(vmx_swap(a)), VMX_NJ), y = vmx_flushv(_mm_castsi128_ps(vmx_swap(b)), VMX_NJ), \
++                 z = vmx_flushv(_mm_castsi128_ps(vmx_swap(c)), VMX_NJ); \
++    return vmx_swap(_mm_castps_si128(vmx_flushv(vmx_fixv(expr), VMX_NJ))); } \
++VMX_FAST void name(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { \
++    if (VMX_RARE(vscr & VMX_NJ)) { VMX_ST(d_, name##_nj(VMX_LD(a_), VMX_LD(b_), VMX_LD(c_))); return; } \
++    const __m128 x = vmx_ldf(a_), y = vmx_ldf(b_), z = vmx_ldf(c_); __m128 r = expr; \
++    if (VMX_RARE(vmx_anynan(r, r))) r = vmx_fixv(r); \
++    vmx_stf(d_, r); }
+ VMX_FAST __m128 vmx_fixv(__m128 r) {
+     return _mm_blendv_ps(r, _mm_castsi128_ps(_mm_set1_epi32(0x7FC00000)), _mm_cmpunord_ps(r, r)); }
+-VMX_FAST void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+-    const __m128 x = vmx_flushv(vmx_ldf(a_), vscr), y = vmx_flushv(vmx_ldf(b_), vscr), z = vmx_flushv(vmx_ldf(c_), vscr);
+-    vmx_stf(d_, vmx_flushv(vmx_fixv(_mm_fmadd_ps(x, z, y)), vscr)); }
+-VMX_FAST void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+-    const __m128 x = vmx_flushv(vmx_ldf(a_), vscr), y = vmx_flushv(vmx_ldf(b_), vscr), z = vmx_flushv(vmx_ldf(c_), vscr);
+-    vmx_stf(d_, vmx_flushv(vmx_fixv(_mm_xor_ps(_mm_fmsub_ps(x, z, y), _mm_set1_ps(-0.0f))), vscr)); }
++VMX_FMAV(vmx_vmaddfp, _mm_fmadd_ps(x, z, y))
++VMX_FMAV(vmx_vnmsubfp, _mm_xor_ps(_mm_fmsub_ps(x, z, y), _mm_set1_ps(-0.0f)))
+ #else
+-#define vmx_vmaddfp vmx_vmaddfp_c
+-#define vmx_vnmsubfp vmx_vnmsubfp_c
++/* Without FMA: vmx_fmaf's way through double, two lanes at a time. bad: lanes
++ * whose double sum is a float midpoint or outside the normal float range. */
++VMX_FAST __m128 vmx_fmad2(__m128 x, __m128 z, __m128 y, __m128i* bad) {
++    const __m128d s = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(z)), _mm_cvtps_pd(y));
++    const __m128i u = _mm_castpd_si128(s),
++        mid = _mm_cmpeq_epi64(_mm_and_si128(u, _mm_set1_epi64x(0x1FFFFFFF)), _mm_set1_epi64x(0x10000000)),
++        e = _mm_shuffle_epi32(_mm_and_si128(_mm_srli_epi64(u, 52), _mm_set1_epi64x(0x7FF)), 0xA0),
++        in = _mm_and_si128(_mm_cmpgt_epi32(e, _mm_set1_epi32(1023 - 127)), _mm_cmpgt_epi32(_mm_set1_epi32(1023 - 126 + 254), e));
++    /* a sum of exactly zero is one, sign included */
++    const __m128i ok = _mm_or_si128(in, _mm_castpd_si128(_mm_cmpeq_pd(s, _mm_setzero_pd())));
++    *bad = _mm_or_si128(*bad, _mm_or_si128(mid, _mm_xor_si128(ok, _mm_set1_epi32(-1))));
++    return _mm_cvtpd_ps(s); }
++#define VMX_FMAV(name, neg) \
++VMX_FAST void name(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { \
++    const __m128 sg = _mm_set1_ps(neg ? -0.0f : 0.0f), x = vmx_ldf(a_), y = _mm_xor_ps(vmx_ldf(b_), sg), z = vmx_ldf(c_); \
++    __m128i bad = _mm_setzero_si128(); \
++    const __m128 lo = vmx_fmad2(x, z, y, &bad), hi = vmx_fmad2(_mm_movehl_ps(x, x), _mm_movehl_ps(z, z), _mm_movehl_ps(y, y), &bad); \
++    if (VMX_RARE(_mm_movemask_epi8(bad)) || VMX_RARE(vscr & VMX_NJ)) { \
++        __m128i ta_ = VMX_LD(a_), tb_ = VMX_LD(b_), tc_ = VMX_LD(c_), td_; name##_c(&td_, &ta_, &tb_, &tc_, vscr); VMX_ST(d_, td_); return; } \
++    vmx_stf(d_, _mm_xor_ps(_mm_movelh_ps(lo, hi), sg)); }
++VMX_FMAV(vmx_vmaddfp, 0)
++VMX_FMAV(vmx_vnmsubfp, 1)
+ #endif
+ 
+ #define VMX_FUNV(name, expr) \
+ VMX_FAST void name(VMX_D, VMX_B, uint32_t vscr) { \
+-    const __m128 f = vmx_flushv(vmx_ldf(b_), vscr), r = expr; \
+-    if (VMX_RARE(vmx_anynan(r, r))) { name##_c(d_, b_, vscr); return; } \
+-    vmx_stf(d_, vmx_flushv(r, vscr)); }
++    const __m128 f = vmx_ldf(b_), r = expr; \
++    if (VMX_RARE(vmx_anynan(r, r)) || VMX_RARE(vscr & VMX_NJ)) { __m128i tb_ = VMX_LD(b_), td_; name##_c(&td_, &tb_, vscr); VMX_ST(d_, td_); return; } \
++    vmx_stf(d_, r); }
+ VMX_FUNV(vmx_vrefp, _mm_div_ps(_mm_set1_ps(1.0f), f))
+ VMX_FUNV(vmx_vrsqrtefp, _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(f)))
+ 
+@@ -505,7 +543,7 @@ VMX_FAST void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) {
+ VMX_FAST void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) {
+     const __m128 f = _mm_mul_ps(vmx_ldf(b_), _mm_set1_ps(vmx_pow2((int)(uimm & 31u))));
+     const __m128 in = _mm_and_ps(_mm_cmpge_ps(f, _mm_set1_ps(-2147483648.0f)), _mm_cmplt_ps(f, _mm_set1_ps(2147483648.0f)));
+-    if (VMX_RARE(_mm_movemask_ps(in) != 15)) { vmx_vctsxs_c(d_, b_, uimm, vscr); return; }
++    if (VMX_RARE(_mm_movemask_ps(in) != 15)) { __m128i tb_ = VMX_LD(b_), td_; uint32_t tv_ = *vscr; vmx_vctsxs_c(&td_, &tb_, uimm, &tv_); *vscr = tv_; VMX_ST(d_, td_); return; }
+     VMX_ST(d_, vmx_swap(_mm_cvttps_epi32(f))); }
+ 
+ /* All-ones / all-zero lanes read the same in either byte order. */
+-- 
+2.56.1.windows.1
+

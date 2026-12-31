@@ -1,0 +1,234 @@
+From b947c57a590522cdbf839e1ffd86ea1daaf7049c Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:04:08 +0100
+Subject: [PATCH 56/58] PERF=1: the walk's time on a processor and its wait for
+ the SPU line lock; a name for the drawing thread
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/cellGcmSys.c                  | 20 ++++++++++++++++
+ libs/video/rsx_d3d12_backend.c           | 30 ++++++++++++++++++++----
+ libs/video/rsx_perf.h                    |  3 +++
+ libs/video/tests/test_d3d12_drop_stats.c |  2 ++
+ runtime/spu/spu_coherency.c              | 25 +++++++++++++++++---
+ 5 files changed, 73 insertions(+), 7 deletions(-)
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index d8bac7af..06d5ee15 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2200,6 +2200,24 @@ int rsx_perf_on(void)
+     return on;
+ }
+ double rsx_perf_now(void) { return (double)get_timestamp_ns() * 1e-9; }
++#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
++#include <intrin.h>
++/* GetThreadTimes counts whole clock ticks of 15.6 ms. A thread's cycles are exact, in units of the time stamp counter. */
++double rsx_perf_cpu(void)
++{
++    static double cycle;            /* seconds */
++    ULONG64 c = 0;
++    if (cycle == 0.0) {
++        const double t0 = rsx_perf_now(); const unsigned long long c0 = __rdtsc();
++        Sleep(20);
++        cycle = (rsx_perf_now() - t0) / (double)(__rdtsc() - c0);
++    }
++    QueryThreadCycleTime(GetCurrentThread(), &c);
++    return (double)c * cycle;
++}
++#else
++double rsx_perf_cpu(void) { return 0.0; }
++#endif
+ 
+ void* cellGcm_fifo_kick_event(void)
+ {
+@@ -2459,9 +2477,11 @@ void cellGcm_rsx_process_fifo(void)
+     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+     gcm_report_clock* rc = gcm_report_clock_get();
+     if (rc->scale < 1.0) gcm_report_clock_drain_begin(rc, get_timestamp_ns());
++    const double p_c0 = rsx_perf_on() ? rsx_perf_cpu() : 0.0;
+     const double p_t0 = rsx_perf_begin();
+     gcm_rsx_process_fifo_unlocked();
+     rsx_perf_end(RSX_PERF_WALK, p_t0);
++    if (p_t0 != 0.0) g_rsx_perf.s[RSX_PERF_WALK_CPU] += rsx_perf_cpu() - p_c0;
+     if (rc->scale < 1.0) gcm_report_clock_drain_end(rc, get_timestamp_ns());
+     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+     if (ft_t0) {
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 23e2bf3a..c41f68bc 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -669,6 +669,8 @@ static double perf_since(double now, double* last) { const double d = now >= *la
+ /* PERF=1: graphics memory of this program, whenever it has grown by 64 MB. */
+ static void perf_memory(void);
+ static u32 perf_draws(void);            /* of the last picture */
++extern void spu_lockline_time_this_thread(void);        /* runtime/spu/spu_coherency.c */
++extern double spu_lockline_waited(unsigned* times);
+ /* The counters as they were at the last picture. */
+ static struct { double q[RSX_PERF_N], um, uc, ub, tg, tex, srv, pso, dec; int nup; } s_pp;
+ static void perf_zeroed(void)           /* before the counters go back to 0: what this picture already did still counts */
+@@ -679,9 +681,10 @@ static void perf_zeroed(void)           /* before the counters go back to 0: wha
+ }
+ static void perf_picture(void)
+ {
+-    static double prev, cs, ps;
++    static double prev, cs, ps, ls;
+     static u32 nc, np, nd, os, op;
+     static unsigned pic;
++    unsigned locks;
+     double ms[RSX_PERF_N];
+     rsx_pipes_stats st;
+     const double now = perf_now(), whole = prev > 0.0 ? (now - prev) * 1000.0 : 0.0;
+@@ -691,6 +694,7 @@ static void perf_picture(void)
+     rsx_pipes_get_stats(&st);
+     const double t = perf_since(s_perf_tex, &s_pp.tex), v = perf_since(s_perf_srv, &s_pp.srv), p = perf_since(s_perf_pso, &s_pp.pso), d = perf_since(s_perf_dec, &s_pp.dec);
+     const double c = perf_since(st.compile_s, &cs), m = perf_since(st.pipe_s, &ps);
++    const double lock = perf_since(spu_lockline_waited(&locks), &ls);
+     const double a = perf_since(s_perf_upm, &s_pp.um), b = perf_since(s_perf_upc, &s_pp.uc), mb = perf_since(s_perf_upb, &s_pp.ub) / 1000.0;
+     const double targets = perf_since(s_perf_tgt, &s_pp.tg);
+     const int up = s_perf_nup >= s_pp.nup ? s_perf_nup - s_pp.nup : s_perf_nup;
+@@ -705,10 +709,12 @@ static void perf_picture(void)
+     if (whole > 35.0 || ms[RSX_PERF_RECORD] > 8.0)
+         fprintf(stderr, "[PERF-P] picture %u at %.1f s: %.1f ms | walk %.1f empty %.1f semaphore %.1f park %.1f other %.1f gpu %.1f | record %.1f"
+                         " (textures %.1f, %d copied: make %.1f, convert %.1f, %.1f MB; srv %.1f; pso %.1f, of it to HLSL %.1f; targets %.1f) submit %.1f present %.1f |"
+-                        " all threads: %u compiled %.1f ms, %u from disk, %u pipelines %.1f ms, %u left to make early, %u of %u from the list used; on this thread: %u shaders, %u pipelines | %s%c",
++                        " all threads: %u compiled %.1f ms, %u from disk, %u pipelines %.1f ms, %u left to make early, %u of %u from the list used; on this thread: %u shaders, %u pipelines"
++                        " | of the walk: on a processor %.1f, vertex helpers %.1f, SPU line lock %.2f | %s%c",
+                 pic, now, whole, ms[RSX_PERF_WALK], ms[RSX_PERF_WAIT_EMPTY], ms[RSX_PERF_WAIT_SEMA], ms[RSX_PERF_WAIT_PARK], ms[RSX_PERF_WAIT_OTHER],
+                 ms[RSX_PERF_GPU], ms[RSX_PERF_RECORD], t, up, a, b, mb, v, p, d, targets, ms[RSX_PERF_SUBMIT], ms[RSX_PERF_PRESENT],
+                 st.compiled - nc, c, st.from_disk - nd, st.pipes - np, m, st.warm_left, st.early_used, st.early, st.own_shaders - os, st.own_pipes - op,
++                ms[RSX_PERF_WALK_CPU], ms[RSX_PERF_JOIN], lock,
+                 whole <= 35.0 ? "in time" : whole - waits < 33.0 ? "waiting for the game" : "drawing", 10);
+     s_pp.nup = s_perf_nup; nc = st.compiled; np = st.pipes; nd = st.from_disk; os = st.own_shaders; op = st.own_pipes;
+ }
+@@ -5641,8 +5647,19 @@ static void d3d12_print_stats(void)
+     fflush(stdout);
+ }
+ 
++/* Once, on the thread that draws. */
++static void drawing_thread_starts(void)
++{
++    PWSTR name = NULL;
++    if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &name)) && name && !*name)    /* a guest thread keeps its own */
++        SetThreadDescription(GetCurrentThread(), L"rsx draw");
++    LocalFree(name);
++    if (perf_on()) spu_lockline_time_this_thread();
++}
+ static void render_frame(void)
+ {
++    static int started;
++    if (!started) { started = 1; drawing_thread_starts(); }
+     double _rf0 = perf_on() ? perf_now() : 0.0;
+     u32 fi = s_d3d.frame_index;
+ 
+@@ -6807,12 +6824,17 @@ static void render_frame(void)
+             s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0; s_perf_dec = 0.0; s_perf_nup = 0;
+             s_perf_upm = s_perf_upc = s_perf_upb = s_perf_tgt = 0.0;
+             { const double k = 1000.0 / 20; const double* q = g_rsx_perf.s; const unsigned* c = g_rsx_perf.n;
++              static double lock_was; static unsigned locks_was; unsigned locks;
++              const double lock_s = spu_lockline_waited(&locks);
+               fprintf(stderr, "[PERF-T] ms a frame: walk %.2f (joins %.2f) | wait: empty %.2f x%.1f, semaphore %.2f x%.1f,"
+-                              " park %.2f x%.1f, other %.2f | gpu %.2f | record %.2f submit %.2f present %.2f%c",
++                              " park %.2f x%.1f, other %.2f | gpu %.2f | record %.2f submit %.2f present %.2f"
++                              " | of the walk: on a processor %.2f, SPU line lock %.3f x%.1f%c",
+                       q[RSX_PERF_WALK] * k, q[RSX_PERF_JOIN] * k,
+                       q[RSX_PERF_WAIT_EMPTY] * k, c[RSX_PERF_WAIT_EMPTY] / 20.0, q[RSX_PERF_WAIT_SEMA] * k, c[RSX_PERF_WAIT_SEMA] / 20.0,
+                       q[RSX_PERF_WAIT_PARK] * k, c[RSX_PERF_WAIT_PARK] / 20.0, q[RSX_PERF_WAIT_OTHER] * k,
+-                      q[RSX_PERF_GPU] * k, q[RSX_PERF_RECORD] * k, q[RSX_PERF_SUBMIT] * k, q[RSX_PERF_PRESENT] * k, 10);
++                      q[RSX_PERF_GPU] * k, q[RSX_PERF_RECORD] * k, q[RSX_PERF_SUBMIT] * k, q[RSX_PERF_PRESENT] * k,
++                      q[RSX_PERF_WALK_CPU] * k, (lock_s - lock_was) * k, (locks - locks_was) / 20.0, 10);
++              lock_was = lock_s; locks_was = locks;
+               memset(&g_rsx_perf, 0, sizeof g_rsx_perf); }
+         }
+     }
+diff --git a/libs/video/rsx_perf.h b/libs/video/rsx_perf.h
+index 621d5957..899b06d2 100644
+--- a/libs/video/rsx_perf.h
++++ b/libs/video/rsx_perf.h
+@@ -17,6 +17,8 @@ enum {
+     RSX_PERF_WAIT_OTHER,    /* idle wait: after a flip, or anything else      */
+     RSX_PERF_WALK,          /* in cellGcm_rsx_process_fifo                    */
+     RSX_PERF_JOIN,          /* of that: waiting for the vertex helpers        */
++    RSX_PERF_WALK_CPU,      /* of that: really on a processor. The rest is a
++                             * sleep, or ready to run with no processor free  */
+     RSX_PERF_GPU,           /* waiting for the GPU before a frame is recorded */
+     RSX_PERF_RECORD,        /* the pre-pass and the command list              */
+     RSX_PERF_SUBMIT,        /* closing and executing it                       */
+@@ -27,6 +29,7 @@ typedef struct { double s[RSX_PERF_N]; unsigned n[RSX_PERF_N]; } rsx_perf_times;
+ extern rsx_perf_times g_rsx_perf;
+ int    rsx_perf_on(void);           /* PERF is set and not 0 */
+ double rsx_perf_now(void);          /* seconds               */
++double rsx_perf_cpu(void);          /* seconds this thread was on a processor, only for differences */
+ static inline double rsx_perf_begin(void) { return rsx_perf_on() ? rsx_perf_now() : 0.0; }
+ static inline void rsx_perf_end(int what, double t0)
+ {
+diff --git a/libs/video/tests/test_d3d12_drop_stats.c b/libs/video/tests/test_d3d12_drop_stats.c
+index 5799809b..472c68ce 100644
+--- a/libs/video/tests/test_d3d12_drop_stats.c
++++ b/libs/video/tests/test_d3d12_drop_stats.c
+@@ -26,6 +26,8 @@ u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0
+ void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
+ void ps3_ms(const char* key) { (void)key; }
+ unsigned long long ps3_ms_now(void) { return 0; }
++void spu_lockline_time_this_thread(void) {}
++double spu_lockline_waited(unsigned* times) { *times = 0; return 0.0; }
+ 
+ static int failures, checks;
+ #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index b655f563..392ae25d 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -47,12 +47,28 @@ static volatile long g_lockline = 0;
+  * above the holder's priority could keep it off the CPU for tens of milliseconds.
+  * A normal wait is far under a microsecond and never gets here.
+  * SPU_LOCKLINE_SLEEP=0 keeps the plain spin. */
++/* For the drawing thread's statistics (PERF=1): how long one chosen thread waited here. Looked at only when the lock
++ * is taken, so a lock that is free costs what it did. Written and read by that thread alone. */
++static volatile unsigned long s_timed;      /* its id, 0: nobody */
++static long long s_timed_ticks;
++static unsigned s_timed_n;
++void spu_lockline_time_this_thread(void) { s_timed = GetCurrentThreadId(); }
++double spu_lockline_waited(unsigned* times)
++{
++    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
++    *times = s_timed_n;
++    return (double)s_timed_ticks / (double)f.QuadPart;
++}
+ void spu_lockline_lock(void)
+ {
+     static int s_sleep = -1;
+     unsigned spins = 0, rounds = 0;
+-    while (_InterlockedExchange(&g_lockline, 1)) {
+-        if (s_sleep < 0) { const char* e = getenv("SPU_LOCKLINE_SLEEP"); s_sleep = !(e && e[0] == '0'); }
++    if (!_InterlockedExchange(&g_lockline, 1)) return;
++    const int timed = s_timed && s_timed == GetCurrentThreadId();
++    LARGE_INTEGER t0, t1;
++    if (timed) QueryPerformanceCounter(&t0);
++    if (s_sleep < 0) { const char* e = getenv("SPU_LOCKLINE_SLEEP"); s_sleep = !(e && e[0] == '0'); }
++    do {
+         do {
+             _mm_pause();
+             if (++spins >= 4096) {
+@@ -60,7 +76,8 @@ void spu_lockline_lock(void)
+                 if (rounds++ < 6 || !s_sleep) SwitchToThread(); else Sleep(1);
+             }
+         } while (g_lockline);
+-    }
++    } while (_InterlockedExchange(&g_lockline, 1));
++    if (timed) { QueryPerformanceCounter(&t1); s_timed_ticks += t1.QuadPart - t0.QuadPart; s_timed_n++; }
+ }
+ void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+ #elif defined(_WIN32)
+@@ -69,6 +86,8 @@ void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+ static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
+ void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
+ void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
++void spu_lockline_time_this_thread(void) {}
++double spu_lockline_waited(unsigned* times) { *times = 0; return 0.0; }
+ #else
+ #include <pthread.h>
+ #include <time.h>
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,40 @@
+From dc01f18df847cd012205eb4f8b999928c7ff21ae Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:13:32 +0100
+Subject: [PATCH 57/58] cellPad: PAD_NO_CONTROLLER=1 for test runs beside a
+ game somebody plays
+
+XInput reads a pad and drives its motors whichever window is in front, so a
+test run took part in the player's presses.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/input/cellPad.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 7965cd63..21fce2e1 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -381,7 +381,9 @@ static void pad_poll_keyboard(void)
+  * called, and XInput9_1_0.dll exports both, so any of the three DLLs serves.
+  * Loaded once, from System32 only (not the exe folder, the working directory
+  * or PATH), and kept loaded until exit. No DLL, or one without the two entry
+- * points, means every slot reads as unplugged. */
++ * points, means every slot reads as unplugged. So does PAD_NO_CONTROLLER=1, for a
++ * test run beside a game somebody plays: XInput reads a pad and drives its
++ * motors whichever window is in front. */
+ typedef DWORD (WINAPI *pad_xi_get_state_fn)(DWORD, XINPUT_STATE*);
+ typedef DWORD (WINAPI *pad_xi_set_state_fn)(DWORD, XINPUT_VIBRATION*);
+ static pad_xi_get_state_fn p_xi_get_state;
+@@ -393,6 +395,7 @@ static int pad_xinput_load(void)
+     static const wchar_t* const names[] = { L"XInput1_4.dll", L"XInput1_3.dll", L"XInput9_1_0.dll" };
+     if (s_xi_tried) return p_xi_get_state != NULL;
+     s_xi_tried = 1;
++    if (getenv("PAD_NO_CONTROLLER")) { printf("[cellPad] PAD_NO_CONTROLLER: no controller is read\n"); return 0; }
+     for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+         HMODULE m = LoadLibraryExW(names[k], NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+         pad_xi_get_state_fn g;
+-- 
+2.56.1.windows.1
+

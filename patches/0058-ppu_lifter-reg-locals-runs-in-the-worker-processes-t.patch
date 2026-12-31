@@ -1,0 +1,179 @@
+From a169b8abb3d9bf497e1f51f77d4933c1ce722b22 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:22:05 +0100
+Subject: [PATCH 58/58] ppu_lifter: --reg-locals runs in the worker processes
+ too
+
+With --chunks, --reg-locals and --jobs > 1 the pass over the registers and the writing of a chunk
+go to other processes, one file each. The files are the same byte for byte as with one job.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/ppu_lifter.py             | 77 ++++++++++++++++++++++++++++++++-
+ tools/test_ppu_lifter_chunks.py | 20 +++++++++
+ 2 files changed, 96 insertions(+), 1 deletion(-)
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 50f5f06e..bd304306 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -1145,6 +1145,8 @@ class PPULifter:
+         # ppu_reglocal.py), and how many functions took / refused that form.
+         self.reg_locals: bool = False
+         self.reg_locals_done = self.reg_locals_left = 0
++        self.reg_locals_later = False
++        self.jobs = 1
+         # Guest setjmp/longjmp entries (--setjmp/--longjmp); see _lower_nonlocal.
+         self.setjmp_addrs: set[int] = set()
+         self.longjmp_addrs: set[int] = set()
+@@ -4291,7 +4293,10 @@ class PPULifter:
+                       for pc in resume_points]
+             lines += ["    default: break;", "    }", "    if (!handled) throw;",
+                       "    _nonlocal_pc = jump.pc;", "    g_trampoline_fn = 0;", "    }", "    }"]
+-        if getattr(self, "reg_locals", False):
++        if getattr(self, "reg_locals", False) and self.reg_locals_later:
++            lines.insert(head, _LATER)                  # _finish_file does it, in another process
++            lines.append(_LATER)
++        elif getattr(self, "reg_locals", False):
+             import ppu_reglocal
+             new = ppu_reglocal.localize(lines[head:])
+             if new is None:
+@@ -4400,6 +4405,48 @@ class PPULifter:
+         os.replace(tmp, path)
+         return True
+ 
++    def _write_chunks_parallel(self, groups, paths, preamble, max_lines, written, index) -> None:
++        """The chunk files with --reg-locals: that pass takes most of the time of
++        writing them and needs nothing but a function's own lines, so other
++        processes do it, a file each. Same files as one after another."""
++        import multiprocessing as mp
++        from collections import deque
++
++        self._chunks_changed, self.reg_locals_later = 0, True
++        waiting: deque = deque()
++        head = "\n".join(preamble)
++
++        def take() -> None:
++            k, res = waiting.popleft()
++            new, n_lines, ok, left = res.get()
++            self._chunks_changed += new
++            self.reg_locals_done += ok
++            self.reg_locals_left += left
++            written.append(paths[k])
++            if n_lines > max_lines:
++                print(f"  WARNING: chunk {k} has {n_lines} lines (> {max_lines}); raise --chunks for MSVC", flush=True)
++            print(f"  {'wrote' if new else 'unchanged'} {os.path.basename(paths[k])} ({n_lines} lines)", flush=True)
++
++        pool = mp.Pool(processes=min(self.jobs, len(groups)))       # close() and join(), as in _parallel_lift
++        try:
++            for k, group in enumerate(groups):
++                cur: list[str] = []
++                for func in group:
++                    cur += self._function_def_lines(func, *index)
++                waiting.append((k, pool.apply_async(_finish_file, (paths[k], head, "\n".join(cur)))))
++                while len(waiting) > self.jobs + 1:                 # no more in memory than the workers can take
++                    take()
++            while waiting:
++                take()
++            pool.close()
++            pool.join()
++        except BaseException:
++            pool.terminate()
++            pool.join()
++            raise
++        finally:
++            self.reg_locals_later = False
++
+     def write_source_files(self, out_dir: str, base: str = "ppu_recomp",
+                            ext: str = ".cpp", max_lines: int = 600_000,
+                            chunks: int = 0) -> list[str]:
+@@ -4458,6 +4505,11 @@ class PPULifter:
+                 groups[min(chunks - 1, acc * chunks // total)].append(func)
+                 acc += size(func)
+             done = 0
++            if self.reg_locals and self.jobs > 1:
++                self._write_chunks_parallel(groups, [os.path.join(out_dir, f"{base}_{k:03d}{ext}") for k in range(chunks)],
++                                            preamble, max_lines, written, (func_by_addr, sorted_addrs, addr_index))
++                changed = self._chunks_changed
++                groups = []
+             for k, group in enumerate(groups):
+                 cur: list[str] = []
+                 for func in group:
+@@ -5118,6 +5170,28 @@ def _worker_lift(task):
+     return idx0, results, lifter.call_targets, lifter.branch_targets
+ 
+ 
++_LATER = "\x01reg-locals"             # around the lines of a function that still needs the pass
++
++
++def _finish_file(path: str, head: str, body: str) -> tuple:
++    """--reg-locals for the marked functions of one chunk file, then the file.
++    Returns (written, lines, functions with locals, functions left as they were)."""
++    import ppu_reglocal
++    out, part, done, left = [], None, 0, 0
++    for line in body.split("\n"):
++        if line != _LATER:
++            (out if part is None else part).append(line)
++        elif part is None:
++            part = []
++        else:
++            new = ppu_reglocal.localize(part)
++            done, left = done + (new is not None), left + (new is None)
++            out += part if new is None else new
++            part = None
++    text = "\n".join([head] + out)
++    return PPULifter.write_if_changed(path, text), text.count("\n") + 1, done, left
++
++
+ def _parallel_lift(lifter, func_bounds, segs, big_endian, jobs):
+     import multiprocessing as mp
+ 
+@@ -5756,6 +5830,7 @@ def main() -> None:
+     lifter.jump_tables = jt_dispatchers
+     lifter.resv_open_count = args.resv_open_count
+     lifter.reg_locals = args.reg_locals
++    lifter.jobs = args.jobs
+     if args.insn_patches:
+         lifter.insn_patches = load_insn_patches(args.insn_patches)
+         print(f"  insn-patches: {len(lifter.insn_patches)} from {args.insn_patches}")
+diff --git a/tools/test_ppu_lifter_chunks.py b/tools/test_ppu_lifter_chunks.py
+index fbc5523f..90c24da9 100644
+--- a/tools/test_ppu_lifter_chunks.py
++++ b/tools/test_ppu_lifter_chunks.py
+@@ -12,6 +12,8 @@ synthetic functions with uneven guest sizes:
+    holds it; every other file keeps its content and its mtime.
+ 4. Chunk membership depends on the guest addresses only: the same functions
+    with longer C bodies land in the same files (a line-count cut would move).
++5. --reg-locals with several jobs writes the same files, paths and counts as
++   with one, and an identical relift of it leaves every file untouched.
+ 
+ Run: python tools/test_ppu_lifter_chunks.py
+ """
+@@ -114,6 +116,24 @@ def main() -> int:
+         moved = [f.name for f in lf.functions if chunk_of(s3, f.name) != chunk_of(s1, f.name)]
+         check(not moved, f"chunk membership follows addresses only ({len(moved)} functions moved)")
+ 
++    # The register pass in other processes: the same files as one after another.
++    with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as many:
++        runs = []
++        for out, jobs in ((one, 1), (many, 3), (many, 3)):
++            lf = make_lifter(long=True, bodies={7: ["asm(\"nop\");"]})
++            lf.reg_locals, lf.jobs = True, jobs
++            paths = lf.write_source_files(out, base="ppu_recomp", chunks=N_CHUNKS)
++            runs.append(([os.path.basename(p) for p in paths], lf.reg_locals_done, lf.reg_locals_left))
++            if len(runs) != 2:
++                continue
++            age(out)
++            s6 = snapshot(out)
++        s7 = snapshot(one)
++        check(runs[0] == runs[1] and {f: t for f, (_, t) in s6.items()} == {f: t for f, (_, t) in s7.items()},
++              f"--reg-locals with 3 jobs: the files of 1 job ({runs[1][1]} functions with locals, {runs[1][2]} without)")
++        check(runs[0][1] > 0 and "\x01" not in "".join(t for _, t in s6.values()), "the pass ran and left no mark behind")
++        check(snapshot(many) == s6, "--reg-locals with 3 jobs: identical relift leaves all files untouched")
++
+     print("PASS" if ok else "FAIL")
+     return 0 if ok else 1
+ 
+-- 
+2.56.1.windows.1
+

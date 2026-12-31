@@ -1,0 +1,823 @@
+From 56590be80721c6b63d06a848c8f204ef7aeca12f Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:10:49 +0100
+Subject: [PATCH 37/58] ppu_lifter: --reg-locals keeps guest registers in C
+ locals inside a function
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/ppu_lifter.py        |  21 +++
+ tools/ppu_reglocal.py      | 365 ++++++++++++++++++++++++++++++++++++
+ tools/test_ppu_reglocal.py | 368 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 754 insertions(+)
+ create mode 100644 tools/ppu_reglocal.py
+ create mode 100644 tools/test_ppu_reglocal.py
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 1c0b5a27..3587e96b 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -1139,6 +1139,10 @@ class PPULifter:
+             prefix += "_"
+         self.prefix = prefix
+         self.weak_emit = bool(weak_emit)
++        # Guest registers in C locals within each function (--reg-locals;
++        # ppu_reglocal.py), and how many functions took / refused that form.
++        self.reg_locals: bool = False
++        self.reg_locals_done = self.reg_locals_left = 0
+         # Guest setjmp/longjmp entries (--setjmp/--longjmp); see _lower_nonlocal.
+         self.setjmp_addrs: set[int] = set()
+         self.longjmp_addrs: set[int] = set()
+@@ -4285,6 +4289,14 @@ class PPULifter:
+                       for pc in resume_points]
+             lines += ["    default: break;", "    }", "    if (!handled) throw;",
+                       "    _nonlocal_pc = jump.pc;", "    g_trampoline_fn = 0;", "    }", "    }"]
++        if getattr(self, "reg_locals", False):
++            import ppu_reglocal
++            new = ppu_reglocal.localize(lines[head:])
++            if new is None:
++                self.reg_locals_left += 1
++            else:
++                self.reg_locals_done += 1
++                lines[head:] = new
+         lines.append("}")
+         lines.append("")
+         return lines
+@@ -5207,6 +5219,12 @@ def main() -> None:
+                              "PS3RECOMP_PPU_RESV_OPEN_COUNT=1 can skip "
+                              "reservation-break scans. Output is unchanged "
+                              "without it")
++    parser.add_argument("--reg-locals", action="store_true",
++                        help="Keep guest registers in C locals inside each "
++                             "function; the context in memory is brought up to "
++                             "date before every call and return "
++                             "(ppu_reglocal.py). Faster code; a crash dump taken "
++                             "inside a function shows older register values")
+     parser.add_argument("--weak", action="store_true",
+                         help="Emit lifted function definitions as weak symbols "
+                              "so a port's idiomatic overrides (strong symbols "
+@@ -5735,6 +5753,7 @@ def main() -> None:
+     lifter.function_entries = _func_entries
+     lifter.jump_tables = jt_dispatchers
+     lifter.resv_open_count = args.resv_open_count
++    lifter.reg_locals = args.reg_locals
+     if args.insn_patches:
+         lifter.insn_patches = load_insn_patches(args.insn_patches)
+         print(f"  insn-patches: {len(lifter.insn_patches)} from {args.insn_patches}")
+@@ -5832,6 +5851,8 @@ def main() -> None:
+             os.remove(stale)
+             print(f"  removed stale {os.path.basename(stale)}")
+     print(f"  {len(lifter.functions)} functions lifted")
++    if lifter.reg_locals:
++        print(f"  {lifter.reg_locals_done} with registers in locals, {lifter.reg_locals_left} left as they were")
+     print(f"  {len(lifter.call_targets)} unique call targets")
+ 
+ 
+diff --git a/tools/ppu_reglocal.py b/tools/ppu_reglocal.py
+new file mode 100644
+index 00000000..3d669d55
+--- /dev/null
++++ b/tools/ppu_reglocal.py
+@@ -0,0 +1,365 @@
++"""Keep guest registers in C locals inside a lifted PPU function (--reg-locals).
++
++The lifter writes every guest register as ctx->gpr[n] in memory. The compiler
++can hardly keep such a value in a host register: the slow path of each guest
++load and store is a call it cannot see into, and that call might change *ctx.
++This pass rewrites one emitted function so registers live in locals (_g3, _f1,
++_v2, _cr ...), and *ctx holds them only where somebody else can look:
++
++  flush   before a call, a return or a tail transfer, every register written
++          since the last flush is stored to *ctx (all of them, ABI-volatile
++          ones too, so *ctx is exactly what it was without the pass);
++  reload  after a call *ctx is the truth. A register is read back right before
++          its first use, or on the way into a block that expects it in its
++          local (for a loop without calls that is the way in, not each pass).
++
++What does not change: guest memory accesses, their order, fences, lwarx/stwcx.
++state, lr, fpscr. While a function runs, *ctx may lag behind; only diagnostics
++that dump registers from inside a load or store can see that.
++
++The input is the emitted text, one guest instruction a line. A line whose form
++is not known makes the function stay as it was (localize returns None).
++"""
++import re
++
++_REG = re.compile(r"ctx->(gpr|fpr|vr)\[(\d+)\]|ctx->(cr|ctr|xer|vscr)\b")
++# A register picked at run time (lswi, stswi), or any other use of a register file.
++_ANYREG = re.compile(r"\bctx->(?:gpr|fpr|vr)\b(?!\[\d+\])")
++_BARE = re.compile(r"\bctx\b(?!->)")
++_LABEL = re.compile(r"^(loc_\w+):\s*;?$")
++_GOTO = re.compile(r"\bgoto (loc_\w+);")
++_ASSIGN = re.compile(r"\s*(?:[-+*/|&^%]|<<|>>)?=(?!=)")
++_COND = re.compile(r"\b(?:if|for|while|switch|case|else)\b|\?|&&|\|\|")
++_COMMENT = re.compile(r"/\*.*?\*/")
++_TYPE = {"g": "uint64_t", "f": "double", "v": "ppu_vr", "cr": "uint32_t", "ctr": "uint64_t",
++         "xer": "uint32_t", "vscr": "uint32_t"}
++# Helpers whose first argument is the only one written.
++_DEST_FIRST = re.compile(r"\b(?:vmx_\w+|memcpy|vm_raw_ld16)\(\s*(?:\([^()]*\)\s*)?&?$")
++_SRC_CALL = re.compile(r"\b(?:vmx_\w+|memcpy|vm_raw_st16)\([^;]*,\s*(?:\([^()]*\)\s*)?&$")
++_PTR_DECL = re.compile(r"\bu?int\d+_t\s*\*\s*(\w+)\s*=\s*\(\s*u?int\d+_t\s*\*\s*\)\s*&$")
++
++
++def _key(m):
++    return ({"gpr": "g", "fpr": "f", "vr": "v"}[m[1]] + m[2]) if m[1] else m[3]
++
++
++def _mem(k):
++    return ("ctx->" + {"g": "gpr", "f": "fpr", "v": "vr"}[k[0]] + f"[{k[1:]}]") if k[-1].isdigit() else "ctx->" + k
++
++
++def _type(k):
++    return _TYPE[k[0]] if k[-1].isdigit() else _TYPE[k]
++
++
++def _loc(k):
++    return "_" + k
++
++
++def _sub(s):
++    return _REG.sub(lambda m: _loc(_key(m)), s)
++
++
++def _order(ks):
++    return sorted(ks, key=lambda k: (k[0], int(k[1:])) if k[-1].isdigit() else ("~" + k, 0))
++
++
++def _access(s):
++    """(used, written, killed) of plain code. `killed`: overwritten in full
++    before any read, whichever way the line runs."""
++    used, written, seen = set(), set(), {}
++    cond = _COND.search(s)
++    for m in _REG.finditer(s):
++        k, before, after = _key(m), s[:m.start()], s[m.end():]
++        full = False
++        am = _ASSIGN.match(after)
++        if am:                                       # ctx->gpr[3] = / +=
++            written.add(k)
++            full = am[0].strip() == "="
++            # its own right-hand side may read it: `r3 = r3 + 1`
++            if full and any(_key(x) == k for x in _REG.finditer(after[am.end():].split(";")[0])):
++                full = False
++        elif re.search(r"(?:\+\+|--)\s*\(?$", before) or re.match(r"\s*(?:\+\+|--)", after):
++            written.add(k)
++        elif before.endswith("&") and not before.endswith("&&"):
++            p = _PTR_DECL.search(before)
++            if _DEST_FIRST.search(before):
++                written.add(k)
++                full = not re.search(r"memcpy\(\s*&$", before) or k[0] == "v" and after.startswith(",") and \
++                    after.rstrip(" ;}").endswith("16)") or k[0] == "f" and bool(re.search(r",\s*8\)", after))
++                inner = after.split(";")[0]
++                if any(_key(x) == k for x in _REG.finditer(inner)):
++                    full = False
++            elif k[-1].isdigit() and (_SRC_CALL.search(before) or p and p[1] in ("a", "b", "c", "s")):
++                pass
++            else:
++                written.add(k)
++        if k not in seen:
++            seen[k] = full and not cond
++        if not seen[k]:
++            used.add(k)
++    # `used` holds a register from its first mention on, unless that one kills it
++    killed = {k for k, f in seen.items() if f}
++    return used - killed, written, killed
++
++
++class _L:
++    """One line: where it goes, what it touches, and how to print it."""
++    __slots__ = ("kind", "text", "cond", "body", "tail", "targets", "falls", "use", "wr", "kill", "esc")
++
++
++def _parse(raw):
++    """None for a line of unknown form."""
++    s = _COMMENT.sub("", raw).strip()
++    q = _L()
++    q.text, q.cond, q.body, q.tail = raw.strip(), None, None, None
++    q.targets, q.falls, q.esc = _GOTO.findall(s), True, None
++    q.use, q.wr, q.kill = set(), set(), set()
++    m = _LABEL.match(s)
++    if m:
++        q.kind = "label"
++        return q
++    ret, bare = re.search(r"\breturn\b", s), _BARE.search(s)
++    if s.startswith("switch ("):
++        # switch (EXPR) { case ..: goto ..; case ..: { tail transfer } default: CALL; return; } return;
++        m = re.match(r"^switch \((.*?)\) \{ ((?:case [^:]+: (?:goto loc_\w+;|\{ g_trampoline_fn = [^;]*; return; \})\s*)*)"
++                     r"default: (.*return;) \} return;$", s)
++        if not m or _GOTO.search(m[3]):
++            return None
++        q.kind, q.cond, q.body, q.tail = "switch", m[1], m[2], m[3]
++        q.use, q.wr, _ = _access(m[1])
++        q.falls, q.esc = False, "leave"
++        return None if q.wr else q
++    if _ANYREG.search(s):
++        # Such a line works on *ctx, like a call.
++        if ret or q.targets or "throw" in s or re.match(r"^(?:if|switch|for|while)\b", s):
++            return None
++        q.kind, q.esc = "esc", "call"
++        return q
++    if not ret and not bare:
++        if q.targets:
++            m = re.match(r"^goto loc_\w+;$", s)
++            if m:
++                q.kind, q.falls = "goto", False
++                return q
++            m = re.match(r"^if \((.*)\) goto loc_\w+;$", s)
++            if not m:
++                return None
++            q.kind, q.cond = "ifgoto", m[1]
++            q.use, q.wr, q.kill = _access(m[1])
++            q.use, q.kill = q.use | q.kill, set()
++            return q
++        q.kind = "plain"
++        q.use, q.wr, q.kill = _access(s)
++        return q
++    if q.targets or "_nonlocal" in s or "throw" in s:
++        return None
++    m = re.match(r"^if \((.*)\) return;$", s) or re.match(r"^if \(((?:[^{}])*)\) \{ (.*) \}$", s)
++    if m:
++        q.cond, q.body = m[1], m[2] if m.lastindex > 1 else "return;"
++        if _BARE.search(q.cond) or "{" in q.body or re.search(r"\bif\b", q.body):
++            return None
++        leaves = q.body.endswith("return;")
++        if not leaves and "return" in q.body:
++            return None
++        q.kind, q.esc = "ifesc", "leave" if leaves else "call"
++        q.use, q.wr, q.kill = _access(q.cond)
++        q.use, q.kill = q.use | q.kill, set()
++        return q
++    if re.match(r"^if\b", s):
++        return None
++    leaves = s.endswith("return;") or s.endswith("return; }")
++    if ret and not leaves:
++        return None
++    q.kind, q.esc, q.falls = "esc", "leave" if leaves else "call", not leaves
++    return q
++
++
++def localize(lines):
++    """Rewrite the body lines of one function (between the opening brace and
++    the closing one, PPU_MM_SNAP included). Returns the new lines, or None when
++    the function has a form this pass does not know."""
++    P = []
++    for raw in lines:
++        if not raw.strip() or raw.strip() == "PPU_MM_SNAP":
++            continue
++        if raw.lstrip().startswith("#") or raw.count("{") != raw.count("}"):
++            return None
++        q = _parse(raw)
++        if q is None:
++            return None
++        P.append(q)
++    n = len(P)
++    if not n:
++        return None
++    at = {}
++    for i, q in enumerate(P):
++        if q.kind == "label":
++            at[_LABEL.match(_COMMENT.sub("", q.text).strip())[1]] = i
++    succ, pred = [], [[] for _ in range(n + 1)]
++    for i, q in enumerate(P):
++        try:
++            t = [at[x] for x in q.targets]
++        except KeyError:
++            return None
++        if q.falls:
++            t.append(i + 1)
++        t = list(dict.fromkeys(t))
++        succ.append(t)
++        for j in t:
++            pred[j].append(i)
++    regs = set()
++    for q in P:
++        regs |= q.use | q.wr | q.kill
++    if not regs:
++        return None
++    order = _order(regs)
++    bit = {k: 1 << i for i, k in enumerate(order)}
++    mask = lambda ks: sum(bit[k] for k in ks)
++    names = lambda v: [k for k in order if v & bit[k]]
++    USE, WR, KILL = [mask(q.use) for q in P], [mask(q.wr) for q in P], [mask(q.kill) for q in P]
++    ALL = (1 << len(order)) - 1
++
++    # Falling off the end is a return: a pseudo line n that flushes.
++    def fix(seed, step):
++        work = list(seed)
++        while work:
++            work.extend(step(work.pop()))
++
++    # 1. live registers (backward, may): read before they are written. After a
++    #    call *ctx is the truth, so nothing is live across one in its local.
++    live = [0] * (n + 1)
++
++    def back(i):
++        o = 0
++        if P[i].kind != "esc":
++            for j in succ[i]:
++                o |= live[j]
++        v = (o & ~KILL[i]) | USE[i]
++        if v == live[i]:
++            return ()
++        live[i] = v
++        return pred[i]
++    fix(range(n), back)
++
++    # 2. which locals hold their register (forward). None does at entry. Where
++    #    ways meet, a register that will be read is loaded on the ways that lack
++    #    it, and so is one a loop writes again on each pass; any other is only
++    #    kept if every way in has it, else it goes back to *ctx on those that do.
++    loop = [any(p >= j for p in pred[j]) for j in range(n)] + [False]
++    good = [0] * (n + 1)
++
++    def gout(i):
++        return 0 if P[i].kind == "esc" else good[i] | USE[i] | WR[i] | KILL[i]
++
++    def meet(j):
++        a, o = ALL if j and pred[j] else 0, 0
++        for p in pred[j]:
++            a, o = a & gout(p), o | gout(p)
++        return a | (o if loop[j] else o & live[j])
++
++    def fwd(i):
++        r = []
++        for j in succ[i]:
++            v = meet(j)
++            if v != good[j]:
++                good[j] = v
++                if j < n:
++                    r.append(j)
++        return r
++    fix(range(n), fwd)
++
++    # 3. written since the last flush (forward, may); always a subset of 2.
++    din = [0] * (n + 1)
++
++    def dout(i):
++        return 0 if P[i].kind == "esc" else din[i] | WR[i]
++
++    def dirt(i):
++        r = []
++        for j in succ[i]:
++            v = din[j] | dout(i) & good[j]
++            if v != din[j]:
++                din[j] = v
++                if j < n:
++                    r.append(j)
++        return r
++    fix(range(n), dirt)
++
++    load = lambda v: " ".join(f"{_loc(k)} = {_mem(k)};" for k in names(v))
++    store = lambda v: " ".join(f"{_mem(k)} = {_loc(k)};" for k in names(v))
++
++    def edge(i, js):                                 # what the ways from i to js have to do
++        a = b = 0
++        for j in js:
++            a |= dout(i) & ~good[j]
++            b |= good[j] & ~gout(i)
++        return " ".join(x for x in (store(a), load(b)) if x)
++    out = []
++
++    def put(s):
++        if s:
++            out.append("        " + s)
++    put(load(good[0]))                               # line 0 may head a loop
++    for i, q in enumerate(P):
++        to = [at[t] for t in q.targets]
++        if q.kind == "label":
++            out.append(q.text)
++        put(load(USE[i] & ~good[i]))
++        f = store(din[i] | WR[i]) + " " if q.esc and din[i] | WR[i] else ""
++        if q.kind == "plain":
++            put(_sub(q.text))
++        elif q.kind == "goto":
++            put(edge(i, to))
++            put(q.text)
++        elif q.kind == "ifgoto":
++            e = edge(i, to)
++            put(f"if ({_sub(q.cond)}) " + (f"{{ {e} goto {q.targets[0]}; }}" if e else f"goto {q.targets[0]};"))
++        elif q.kind == "switch":
++            put(edge(i, to))
++            if "g_trampoline_fn" in q.body:
++                put(f.rstrip())
++                f = ""
++            put(f"switch ({_sub(q.cond)}) {{ {q.body}default: {f}{q.tail} }} return;")
++        elif q.kind == "ifesc":
++            # taken and back from a call: *ctx is the truth again, also for
++            # what the way on is about to store
++            r = load(gout(i) & (good[i + 1] | dout(i))) if q.esc == "call" else ""
++            put(f"if ({_sub(q.cond)}) {{ {f}{q.body}{' ' + r if r else ''} }}")
++        elif q.kind == "esc":
++            put(f.rstrip())
++            put(q.text)
++        if q.falls:
++            put(edge(i, [i + 1]))
++    put(store(din[n]))
++    decl = {}
++    for k in order:
++        decl.setdefault(_type(k), []).append(_loc(k))
++    head = ["    PPU_MM_SNAP"] + [f"    {t} {', '.join(v)};" for t, v in decl.items()]
++    return head + out
++
++
++def localize_text(text):
++    """Every function of an emitted source file; for tools and tests.
++    Returns (text, functions rewritten, functions left alone)."""
++    out, body, done, left = [], None, 0, 0
++    for line in text.split("\n"):
++        if body is None:
++            out.append(line)
++            if re.match(r"^void (?:__attribute__\(\(weak\)\) )?\w*func_[0-9A-Fa-f]+\(ppu_context\* ctx\) \{$", line):
++                body = []
++        elif line == "}":
++            new = localize(body)
++            done, left = done + (new is not None), left + (new is None)
++            out += (new if new is not None else body) + [line]
++            body = None
++        else:
++            body.append(line)
++    return "\n".join(out), done, left
++
++
++if __name__ == "__main__":
++    import sys
++    src, dst = sys.argv[1:3]
++    t, a, b = localize_text(open(src, encoding="latin-1", newline="").read().replace("\r\n", "\n"))
++    open(dst, "w", encoding="latin-1", newline="\n").write(t)
++    print(f"{dst}: {a} rewritten, {b} left alone")
+diff --git a/tools/test_ppu_reglocal.py b/tools/test_ppu_reglocal.py
+new file mode 100644
+index 00000000..fd647662
+--- /dev/null
++++ b/tools/test_ppu_reglocal.py
+@@ -0,0 +1,368 @@
++#!/usr/bin/env python3
++"""--reg-locals (ppu_reglocal.py) changes no result.
++
++Random functions are written in the line forms the lifter emits (plain
++register ops, compares, loads and stores, conditional and backward branches,
++switches, direct and indirect calls, conditional calls and tail transfers),
++rewritten by the pass, and both versions run from the same random registers.
++Every callee hashes the WHOLE register context it is handed and then scrambles
++it, so a register that was not brought up to date before a call, or not read
++back after one, shows. Compared: that trace, the final context and memory.
++
++REGLOCAL_LIFT=<file.cpp of a lift without --reg-locals> does the same with the
++functions of a real title: each is run against its rewritten form, all calls,
++transfers and guest memory accesses replaced by ones that record what they see,
++from random registers and memory, until it returns or has taken 4000 steps.
++
++The rewritten C is also compiled with -Wconditional-uninitialized (clang), so
++a local that some path reads before it holds its register is an error.
++"""
++from __future__ import annotations
++
++import os
++import random
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "tools"))
++import ppu_reglocal as R  # noqa: E402
++
++G, F, V = (lambda r: f"ctx->gpr[{r}]"), (lambda r: f"ctx->fpr[{r}]"), (lambda r: f"ctx->vr[{r}]")
++
++PRE = r"""
++#include <stdint.h>
++#include <string.h>
++#include <stdio.h>
++#include "ppu_vmx.h"
++typedef union { uint8_t b[16]; uint32_t w[4]; uint64_t d[2]; } ppu_vr;
++typedef struct { uint64_t gpr[32]; double fpr[32]; ppu_vr vr[32]; uint32_t cr; uint64_t lr, ctr; uint32_t xer, vscr; } ppu_context;
++static uint8_t mem[4096]; static uint64_t trace, seed; static int fuel;
++static void (*g_trampoline_fn)(void*);
++#define PPU_MM_SNAP
++#define DRAIN_TRAMPOLINE(ctx) do { while (g_trampoline_fn) { void (*_t)(void*) = g_trampoline_fn; g_trampoline_fn = 0; _t((void*)(ctx)); } } while (0)
++static int go(void) { return fuel-- > 0; }
++static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
++static void mix(uint64_t x) { trace = (trace ^ x) * 0x9E3779B97F4A7C15ull; trace ^= trace >> 29; }
++static uint32_t vm_read32(uint64_t a) { uint32_t v; memcpy(&v, mem + (a & 4088), 4); return v; }
++static uint64_t vm_read64(uint64_t a) { uint64_t v; memcpy(&v, mem + (a & 4088), 8); return v; }
++static void vm_write32(uint64_t a, uint32_t v) { memcpy(mem + (a & 4088), &v, 4); mix(a & 4088); mix(v); }
++static void vm_write64(uint64_t a, uint64_t v) { memcpy(mem + (a & 4088), &v, 8); mix(a & 4088); mix(v); }
++static void vm_raw_ld16(void* d, uint64_t a) { memcpy(d, mem + (a & 4080), 16); }
++static void vm_raw_st16(uint64_t a, const void* s) { memcpy(mem + (a & 4080), s, 16); mix(a & 4080); mix(mem[a & 4080]); }
++static uint64_t ppc_sraw(uint32_t* xer, int32_t s, uint32_t n) { n &= 31; *xer = (*xer & ~(1u << 29)) | ((s < 0 && (s & ((1u << n) - 1))) ? 1u << 29 : 0); return (uint64_t)(int64_t)(s >> n); }
++static void see(const ppu_context* c) { const uint32_t* p = (const uint32_t*)c; for (size_t i = 0; i < sizeof *c / 4; i++) mix(p[i]); }
++static void any_callee(ppu_context* c) { see(c); for (int k = 0; k < 9; k++) { c->gpr[rnd() % 12] = rnd(); c->fpr[rnd() % 4] = (double)(int)rnd(); c->vr[rnd() % 5].d[rnd() & 1] = rnd(); }
++    c->cr = (uint32_t)rnd(); if (rnd() & 1) c->ctr = rnd() % 5; if (rnd() & 1) c->xer = (uint32_t)rnd() & 0xE0000000u; }
++static void func_00000001(ppu_context* ctx) { any_callee(ctx); }
++static void tail_target(void* c) { any_callee((ppu_context*)c); }
++static void func_00000002(ppu_context* ctx) { any_callee(ctx); if (rnd() & 1) g_trampoline_fn = tail_target; }
++static void ps3_indirect_call(ppu_context* ctx) { any_callee(ctx); }
++static void lv2_syscall(ppu_context* ctx) { any_callee(ctx); }
++"""
++
++
++def body(rng):
++    """The body of one function, one emitted-style line an instruction."""
++    nl = rng.randint(1, 6)
++    labels = [f"loc_{i:08X}" for i in range(nl)]
++    g = lambda: G(rng.randrange(12))
++    f = lambda: F(rng.randrange(4))
++    v = lambda: V(rng.randrange(5))
++    bit = lambda: f"((ctx->cr >> {rng.randrange(32)}) & 1)"
++    ea = lambda: f"{g()} + 0x{rng.randrange(0, 512, 8):X}"
++    tail = "g_trampoline_fn = (void(*)(void*))tail_target; return;"
++    call = lambda: rng.choice(["ctx->lr = 0x00001234; func_00000001(ctx); DRAIN_TRAMPOLINE(ctx);",
++                               "ctx->lr = 0x00001238; func_00000002(ctx); DRAIN_TRAMPOLINE(ctx);",
++                               "ctx->lr = 0x0000123C; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);"])
++
++    def cmp():
++        n = rng.randrange(8) * 4
++        return (f"{{ int64_t a = (int32_t){g()}; int64_t b = (int64_t){rng.choice([g(), '3'])}; uint32_t cr_val = ((a < b) ? 8 : (a > b) ? 4 : 2)"
++                f" | ((ctx->xer >> 31) & 1u); ctx->cr = (ctx->cr & ~(0xFu << {n})) | (cr_val << {n}); }}")
++    r = lambda: rng.randrange(5)
++    plain = [
++        lambda: f"{g()} = {g()} + {g()};", lambda: f"{g()} = {g()} + (int64_t)({rng.randrange(-99, 99)});",
++        lambda: f"{g()} = (int64_t)(int32_t)({rng.randrange(999)});", lambda: f"{g()} = vm_read32({ea()});",
++        lambda: f"{g()} = vm_read64({ea()});", lambda: f"vm_write32({ea()}, {g()});", lambda: f"vm_write64({ea()}, {g()});",
++        lambda: f"vm_write64({(x := g())} + -0x10, {g()}); {x} += -0x10;", cmp, cmp,
++        lambda: f"{g()} = ppc_sraw(&ctx->xer, (int32_t){g()}, {rng.randrange(32)});",
++        lambda: f"ctx->ctr = {g()};", lambda: f"{g()} = ctx->ctr;", lambda: f"{g()} = ctx->cr & 0xFF00;",
++        lambda: f"{f()} = {f()} + {f()};", lambda: f"{f()} = {f()};",
++        lambda: f"{{ uint64_t tmp = vm_read64({ea()}); int64_t t2 = (int32_t)tmp; {f()} = (double)t2; }}",
++        lambda: f"{{ uint64_t tmp; memcpy(&tmp, &{f()}, 8); vm_write64({ea()}, tmp); }}",
++        lambda: f"{{ double tmp = 1.5; memcpy(&{f()}, &tmp, 8); }}",
++        lambda: f"{{ uint64_t ea = (({g()} + {g()})) & ~0xFULL; vm_raw_ld16(&{v()}, ea); }}",
++        lambda: f"{{ uint64_t ea = ({g()}) & ~0xFULL; vm_raw_st16(ea, &{v()}); }}",
++        lambda: f"vmx_vperm(&{v()}, &{v()}, &{v()}, &{v()});", lambda: f"vmx_vspltw(&{v()}, &{v()}, {rng.randrange(4)});",
++        lambda: f"vmx_vaddfp(&{v()}, &{v()}, &{v()}, ctx->vscr);", lambda: f"vmx_vadduws(&{v()}, &{v()}, &{v()}, &ctx->vscr);",
++        lambda: f"{{ uint32_t c6 = vmx_vcmpequw(&{v()}, &{v()}, &{v()}); ctx->cr = (ctx->cr & ~(0xFu << 4)) | (c6 << 4); }}",
++        lambda: f"{{ memset(&{v()}, (uint8_t){rng.randrange(16)}, 16); }}",
++        lambda: f"{{ uint64_t* d = (uint64_t*)&{V(r())}; uint64_t* a = (uint64_t*)&{V(r())}; d[1] = a[0]; }}",
++        lambda: f"{{ uint8_t tmp[32]; memcpy(tmp, &{V(r())}, 16); memcpy(tmp+16, &{V(r())}, 16); memcpy(&{V(r())}, tmp + 5, 16); }}",
++        # lswi and stswi: registers picked at run time
++        lambda: f"{{ uint64_t ea = {g()}; uint32_t n = {rng.randint(1, 16)}, rt = {rng.randrange(9)}; for (uint32_t i = 0; i < n; i++) {{ uint32_t r = (rt + i / 4) & 31, "
++                "k = i & 3; if (!k) ctx->gpr[r] = 0; ctx->gpr[r] |= (uint64_t)(vm_read32(ea + 8 * i) & 0xFF) << (24 - 8 * k); } }",
++        lambda: f"{{ uint64_t ea = {g()}; uint32_t n = {rng.randint(1, 16)}, rt = {rng.randrange(9)}; for (uint32_t i = 0; i < n; i++) {{ uint32_t r = (rt + i / 4) & 31, "
++                "k = i & 3; vm_write32(ea + 8 * i, (uint8_t)(ctx->gpr[r] >> (24 - 8 * k))); } }",
++        lambda: f"if ({bit()}) {g()} = {g()};", lambda: f"{g()} = {bit()} ? {g()} : 7;",
++    ]
++    flow = [
++        lambda i: call(), lambda i: call(), lambda i: "lv2_syscall(ctx);",
++        lambda i: f"if ({bit()}) goto {rng.choice(labels[i:] or labels[-1:])};" if i < nl else "/* nop */;",
++        lambda i: f"if ({bit()} && go()) goto {rng.choice(labels)};",
++        lambda i: f"if ((--ctx->ctr != 0) && go()) goto {rng.choice(labels)};",
++        lambda i: f"if ({bit()}) return;", lambda i: f"if ((!{bit()})) {{ {tail} }}",
++        lambda i: f"if ({bit()}) {{ ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx); }}",
++        lambda i: f"if ({bit()}) {{ ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx); return; }}",
++        lambda i: f"uint64_t _cs_{rng.getrandbits(40)} = {g()};",
++    ]
++    out = []
++    for i in range(nl + 1):
++        # labels[i:] are still ahead: a branch to them needs no fuel
++        for _ in range(rng.randint(0, 9)):
++            s = rng.choice(plain)() if rng.random() < .75 else rng.choice(flow)(i)
++            if "_cs_" in s and i:            # a declaration may not be jumped over
++                continue
++            out.append("        " + s)
++        k = rng.random()
++        if i < nl:
++            if k < .08:
++                out.append(f"        goto {rng.choice(labels[i:])};")
++            elif k < .14:
++                out.append(f"        switch ((uint32_t)ctx->ctr) {{ case 0x1u: goto {rng.choice(labels[i:])};case 0x2u: goto "
++                           f"{rng.choice(labels[i:])};{rng.choice(['', 'case 0x3u: { ' + tail + ' }'])} default: ps3_indirect_call(ctx); return; }} return;")
++            elif k < .17:
++                out.append("        return;")
++            out.append(f"{labels[i]}:")
++    if rng.random() < .5:
++        out.append("        " + rng.choice(["return;", "{ " + tail + " }"]))
++    elif out[-1].endswith(":"):
++        out.append("        /* nop */;")
++    return out
++
++
++def build(rng, n):
++    a, b = [], []
++    left = 0
++    for i in range(n):
++        x = body(rng)
++        y = R.localize(["    PPU_MM_SNAP"] + x)
++        if y is None:
++            if R._REG.search("\n".join(x)):
++                left += 1
++                print("refused:\n" + "\n".join(x))
++            y = x
++        a += [f"static void ref_{i}(ppu_context* ctx) {{"] + x + ["}"]
++        b += [f"static void loc_{i}(ppu_context* ctx) {{"] + y + ["}"]
++    assert left == 0, "the pass refused a function in a form the lifter emits"
++    tab = lambda p: f"static void (*const {p}T[])(ppu_context*) = {{" + ",".join(f"{p}_{i}" for i in range(n)) + "};"
++    run = f"""
++static void run(void (*f)(ppu_context*), ppu_context* c, uint64_t s) {{
++    seed = s; trace = 0; fuel = 40; g_trampoline_fn = 0; memset(c, 0, sizeof *c);
++    for (size_t i = 0; i < sizeof mem; i++) mem[i] = (uint8_t)rnd();
++    for (int i = 0; i < 32; i++) {{ c->gpr[i] = rnd(); c->fpr[i] = (double)(int)rnd(); c->vr[i].d[0] = rnd(); c->vr[i].d[1] = rnd(); }}
++    c->cr = (uint32_t)rnd(); c->ctr = rnd() % 4; c->xer = (uint32_t)rnd() & 0xE0000000u;
++    f(c); see(c); mix(g_trampoline_fn != 0); mix((uint64_t)(uint32_t)fuel); for (size_t i = 0; i < sizeof mem; i++) mix(mem[i]);
++}}
++int main(void) {{
++    static ppu_context c; int bad = 0;
++    for (int i = 0; i < {n}; i++) for (int k = 1; k < 60; k++) {{
++        run(refT[i], &c, 0x1234567ull * k + i); const uint64_t a = trace;
++        run(locT[i], &c, 0x1234567ull * k + i);
++        if (a != trace) {{ if (bad++ < 5) printf("function %d differs (seed %d)\\n", i, k); break; }}
++    }}
++    printf("%d of {n} functions differ\\n", bad); return bad != 0; }}
++"""
++    # goto labels are per function; the names loc_N of the functions do not clash with loc_XXXXXXXX
++    return PRE + "\n".join(a) + "\n#pragma clang diagnostic push\n#pragma clang diagnostic error \"-Wconditional-uninitialized\"\n" \
++        "#pragma clang diagnostic error \"-Wuninitialized\"\n#pragma clang diagnostic error \"-Wsometimes-uninitialized\"\n" + \
++        "\n".join(b) + "\n#pragma clang diagnostic pop\n" + tab("ref") + "\n" + tab("loc") + run
++
++
++def _cc():
++    for x in (os.environ.get("CC"), "clang", "cc", "gcc"):
++        if x and shutil.which(x) and "cl" != Path(x).stem:
++            return shutil.which(x)
++    return None
++
++
++def test_random_functions(n=None, seeds=(1, 2, 3)):
++    cc = _cc()
++    if cc is None:
++        if os.environ.get("CI"):
++            raise SystemExit("FAIL: no C compiler found")
++        print("skip test_random_functions: no C compiler")
++        return
++    n = n or int(os.environ.get("REGLOCAL_FUNCS", "250"))
++    for s in seeds:
++        with tempfile.TemporaryDirectory() as td:
++            c, exe = Path(td) / "t.c", Path(td) / ("t.exe" if os.name == "nt" else "t")
++            c.write_text(build(random.Random(s), n))
++            r = subprocess.run([cc, "-std=gnu11", "-O1", "-w" if "gcc" in cc else "-Wno-everything", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off",
++                                "-I" + str(ROOT / "runtime" / "ppu"), "-o", str(exe), str(c)], capture_output=True, text=True)
++            assert r.returncode == 0, "does not compile: " + r.stderr[:3000]
++            r = subprocess.run([str(exe)], capture_output=True, text=True)
++            assert r.returncode == 0, f"seed {s}: {r.stdout[-600:]} (exit {r.returncode})"
++
++
++LIFT = r"""
++#include <stdio.h>
++#include <setjmp.h>
++#include <stddef.h>
++extern "C" { PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = 0; }
++static uint8_t H[65536 + 16]; static uint64_t trace, seed; static int fuel; static jmp_buf out_of_fuel;
++static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
++static void mix(uint64_t x) { trace = (trace ^ x) * 0x9E3779B97F4A7C15ull; trace ^= trace >> 29; }
++static int step(int n) { fuel -= n; if (fuel < 0) longjmp(out_of_fuel, 1); return 1; }
++static void see(const ppu_context* c) { const uint32_t* p = (const uint32_t*)c; for (size_t i = 0; i < offsetof(ppu_context, cia) / 4; i++) if (i * 4 / 8 != offsetof(ppu_context, cr) / 8 || !(i & 1)) mix(p[i]); mix(c->reserve_addr); mix(c->reserve_value); mix((uint64_t)c->reserve_valid); }
++static void scramble(ppu_context* c) { for (int i = 0; i < 32; i++) { if (rnd() & 1) c->gpr[i] = rnd() >> (rnd() & 63); if (rnd() & 1) c->fpr[i] = (double)(int)rnd() / 64; if (rnd() & 1) { c->vr[i].d[0] = rnd(); c->vr[i].d[1] = rnd(); } }
++    c->cr = (uint32_t)rnd(); c->ctr = rnd() % 9; c->xer = (uint32_t)rnd() & 0xE0000000u; if (rnd() & 1) c->vscr ^= 0x10000; }
++static void tail(void* c) { see((ppu_context*)c); scramble((ppu_context*)c); }
++static void callee(ppu_context* c, uint64_t who) { step(20); mix(who); see(c); scramble(c); if (!(rnd() & 7)) g_trampoline_fn = tail; }
++static void (*tail_to(uint64_t who))(void*) { mix(who); return tail; }
++template <class T> static T rd(uint64_t a) { T v; step(1); mix(a); memcpy(&v, H + (a & 65535), sizeof v);
++    /* No signalling NaN: lfs is written as float -> double, stfs as double -> float, and whether the pair quiets one
++     * (hardware does not) is up to the compiler: it drops the pair when it sees both, as it does with locals. */
++    if (sizeof v == 4 && ((uint32_t)v & 0x7FC00000u) == 0x7F800000u) v |= (T)0x400000u;
++    return v; }
++template <class T> static void wr(uint64_t a, T v) { step(1); mix(a); mix((uint64_t)v); memcpy(H + (a & 65535), &v, sizeof v); }
++static void ld16(void* d, uint64_t a) { step(1); mix(a); memcpy(d, H + (a & 65520), 16); }
++static void st16(uint64_t a, const void* s) { uint64_t v[2]; step(1); memcpy(v, s, 16); mix(a); mix(v[0]); mix(v[1]); memcpy(H + (a & 65520), v, 16); }
++static void zero(uint64_t a) { step(1); mix(a); memset(H + (a & 65408), 0, 128); }
++static int cas(uint64_t a, uint64_t e, uint64_t v) { step(1); mix(a); mix(e); mix(v); return (int)(rnd() & 1); }
++static uint64_t now(void) { return rnd(); }
++#undef PPU_MM_SNAP
++#define PPU_MM_SNAP
++#undef vm_read8
++#undef vm_read16
++#undef vm_read32
++#undef vm_read64
++#undef vm_write8
++#undef vm_write16
++#undef vm_write32
++#undef vm_write64
++#undef VM_RAW_LD
++#undef VM_RAW_ST
++#define vm_read8 rd<uint8_t>
++#define vm_read16 rd<uint16_t>
++#define vm_read32 rd<uint32_t>
++#define vm_read64 rd<uint64_t>
++#define vm_write8 wr<uint8_t>
++#define vm_write16 wr<uint16_t>
++#define vm_write32 wr<uint32_t>
++#define vm_write64 wr<uint64_t>
++#define VM_RAW_LD(T, ea) rd<T>(ea)
++#define VM_RAW_ST(T, ea, v) wr<T>(ea, v)
++#define vm_raw_ld16 ld16
++#define vm_raw_st16 st16
++#define ppu_stwcx32 cas
++#define ppu_stdcx64 cas
++#define ppu_timebase_now now
++#define ps3_indirect_call(c) callee(c, 1)
++#define ps3_indirect_call_to(c, t) callee(c, t)
++#define ps3_hle_call(n, c) callee(c, n)
++#define lv2_syscall(c) callee(c, 2)
++"""
++
++LIFT_RUN = r"""
++static void run(void (*f)(ppu_context*), ppu_context* c, uint64_t s) {
++    seed = s * 0x9E3779B97F4A7C15ull; trace = 0; fuel = 4000; g_trampoline_fn = 0; memset((void*)c, 0, sizeof *c);
++    for (size_t i = 0; i < sizeof H; i++) H[i] = (uint8_t)(rnd() >> 7);
++    scramble(c); scramble(c); scramble(c);
++    if (!setjmp(out_of_fuel)) { f(c); see(c); mix(g_trampoline_fn != 0); done++; }
++    else cut++;
++    for (size_t i = 0; i < sizeof H; i++) mix(H[i]);
++}
++int main(void) {
++    static ppu_context c; int bad = 0, n = sizeof refT / sizeof *refT;
++    for (int i = 0; i < n; i++) for (int k = 1; k <= 16; k++) {
++        run(refT[i], &c, 77ull * i + k); const uint64_t a = trace; run(locT[i], &c, 77ull * i + k);
++        if (a != trace) { if (bad++ < 8) printf("%s differs (seed %d)\n", nameT[i], k); break; }
++    }
++    printf("%d functions, %d differ; runs to the end %ld, stopped %ld\n", n, bad, done / 2, cut / 2); return bad != 0; }
++"""
++
++
++def build_lift(path):
++    """One C++ file with every function of a lifted source in both forms."""
++    text = Path(path).read_text(encoding="latin-1")
++    head = text[:re.search(r"^void func_", text, re.M).start()]
++    a, b, names, refused = [], [], [], 0
++    for m in re.finditer(r"^void (func_[0-9A-F]+)\(ppu_context\* ctx\) \{\n(.*?)^\}$", text, re.M | re.S):
++        x = m[2].rstrip("\n").split("\n")
++        y = R.localize(x)
++        if y is None:
++            refused += bool(R._REG.search(m[2]))
++            continue
++        for lines, pre, out in ((x, "ref", a), (y, "loc", b)):
++            t = "\n".join(lines)
++            t = re.sub(r"\bfunc_([0-9A-F]+)\(ctx\)", r"callee(ctx, 0x\1u)", t)
++            t = re.sub(r"g_trampoline_fn = \(void\(\*\)\(void\*\)\)func_([0-9A-F]+);", r"g_trampoline_fn = tail_to(0x\1u);", t)
++            t = re.sub(r"memset\(vm_base \+ \(uint32_t\)ea, 0, 128\)", "zero(ea)", t)
++            t = re.sub(r"\bgoto ", "if (step(1)) goto ", t)
++            out.append(f"static void {pre}_{m[1]}(ppu_context* ctx) {{\n{t}\n}}")
++        names.append(m[1])
++    tab = "".join(f"static void (*const {p}T[])(ppu_context*) = {{" + ",".join(f"{p}_{n}" for n in names) + "};\n" for p in ("ref", "loc"))
++    tab += "static const char* const nameT[] = {" + ",".join(f'"{n}"' for n in names) + "};\nstatic long done, cut;\n"
++    print(f"  {Path(path).name}: {len(names)} functions, {refused} refused by the pass")
++    # the switches of --insn-patches, which the port defines
++    guards = "".join(f"static int {g} = 1;\n" for g in sorted(set(re.findall(r"^extern int (\w+);", text, re.M)) & set(re.findall(r"if \((\w+)\)", text))))
++    return head + LIFT + guards + "\n".join(a) + "\n" + "\n".join(b) + "\n" + tab + LIFT_RUN
++
++
++def test_lifted_file():
++    path = os.environ.get("REGLOCAL_LIFT")
++    if not path:
++        print("skip test_lifted_file: REGLOCAL_LIFT not set")
++        return
++    cc = shutil.which(os.environ.get("CXX", "clang++"))
++    assert cc, "needs clang++"
++    with tempfile.TemporaryDirectory() as td:
++        c, exe = Path(td) / "t.cpp", Path(td) / ("t.exe" if os.name == "nt" else "t")
++        c.write_text(build_lift(path), encoding="latin-1")
++        r = subprocess.run([cc, "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-march=x86-64-v3", "-I" + str(Path(path).parent),
++                            "-I" + str(ROOT / "runtime" / "ppu"), "-o", str(exe), str(c)], capture_output=True, text=True)
++        assert r.returncode == 0, "does not build: " + (r.stderr + r.stdout)[:2500]
++        r = subprocess.run([str(exe)], capture_output=True, text=True)
++        print("  " + r.stdout.strip().replace("\n", "\n  "))
++        assert r.returncode == 0, f"exit {r.returncode}"
++
++
++def _f(*lines):
++    return R.localize(["    PPU_MM_SNAP"] + ["        " + x if not x.endswith(":") else x for x in lines])
++
++
++def test_loop_is_loaded_once():
++    """A loop without calls reads its registers on the way in, not each pass."""
++    out = _f("ctx->gpr[9] = (int64_t)(int32_t)(0);", "loc_00000010:", "ctx->gpr[9] = ctx->gpr[9] + ctx->gpr[3];",
++             "if ((--ctx->ctr != 0)) goto loc_00000010;", "return;")
++    head = "\n".join(out).split("loc_00000010:")
++    assert "_g3 = ctx->gpr[3];" in head[0] and "= ctx->" not in head[1], out
++    assert "ctx->gpr[9] = _g9;" in head[1] and "ctx->ctr = _ctr;" in head[1], out
++
++
++def test_call_sees_every_write():
++    out = "\n".join(_f("ctx->gpr[0] = ctx->gpr[4] + ctx->gpr[5];", "ctx->lr = 0x00000014; func_00000100(ctx); DRAIN_TRAMPOLINE(ctx);",
++                       "ctx->gpr[6] = ctx->gpr[4];", "return;"))
++    before, after = out.split("ctx->lr = 0x00000014;")
++    assert "ctx->gpr[0] = _g0;" in before and "ctx->gpr[4] =" not in before, out
++    assert re.search(r"_g4 = ctx->gpr\[4\];\s+_g6 = _g4;", after), out
++
++
++def test_unknown_forms_are_left_alone():
++    for bad in ("for (;;) {", "switch (_nonlocal_pc) {", "throw ppu_nonlocal_jump{ctx, (uint32_t)ctx->lr, ctx->gpr[1]};",
++                "if (x) { if (ctx->gpr[3]) func_00000001(ctx); }", "goto loc_00000099;", "#ifdef X",
++                "if (x) ctx->gpr[r] = 0;"):
++        assert _f("ctx->gpr[3] = ctx->gpr[4];", bad, "return;") is None, bad
++
++
++if __name__ == "__main__":
++    for name, fn in list(globals().items()):
++        if name.startswith("test_") and callable(fn):
++            fn()
++            print("ok", name)
+-- 
+2.56.1.windows.1
+

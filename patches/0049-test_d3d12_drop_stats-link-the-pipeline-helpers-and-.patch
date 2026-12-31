@@ -1,0 +1,30 @@
+From bfb3b6d32d27911b2a1dc22759f3bd9a72b7005b Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:57:39 +0100
+Subject: [PATCH 49/58] test_d3d12_drop_stats: link the pipeline helpers and
+ the shader store
+
+The backend now uses rsx_d3d12_pipes.c and rsx_shader_store.c, so the fixture
+no longer linked without them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/test_d3d12_drop_stats.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/test_d3d12_drop_stats.py b/tools/test_d3d12_drop_stats.py
+index 421cfe63..d9c568e7 100644
+--- a/tools/test_d3d12_drop_stats.py
++++ b/tools/test_d3d12_drop_stats.py
+@@ -15,7 +15,7 @@ import tempfile
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ SOURCES = ["libs/video/tests/test_d3d12_drop_stats.c"] + ["libs/video/" + n + ".c" for n in (
+-    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_d3d12_pipes", "rsx_shader_store", "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
+     "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
+ 
+ 
+-- 
+2.56.1.windows.1
+

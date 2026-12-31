@@ -10,8 +10,8 @@ and all eight tracks can be raced, with faults. [STATE.md](STATE.md) has the det
 1. Get the zip from [Releases](https://github.com/Djassie18698/motorstorm-recomp/releases) and unpack it, or use RecompLauncher.
 2. Have your own disc copy of the USA release, BCUS-98137 version 1.00: a decrypted `.iso`, or the folder with `PS3_GAME`.
 3. Make `EBOOT.elf` from it with [RPCS3](https://rpcs3.net): Utilities, Decrypt PS3 Binaries, and choose `EBOOT.BIN`.
-   You also need Windows 10 or 11 (64-bit), a Direct3D 12 graphics card and about 18 GB of free space. A processor with AVX2
-   (most since 2013) is best: without it the sound may have gaps.
+   You also need Windows 10 or 11 (64-bit), a Direct3D 12 graphics card and about 18 GB of free space. A processor with AVX2 and
+   FMA (most since 2013) is best: without them the game is slower and the sound may have gaps.
 4. Drop both on `MotorStorm.exe` together. It builds the game on your PC, in minutes. After that, `MotorStorm.exe` starts the game.
 
 No game files, firmware, keys or translated game code are in this repository or in the download. Your PC makes the game's code from
@@ -19,7 +19,7 @@ your own copy.
 
 ## Building the download
 
-`port/` is the program around the translated code, `patches/` go on ps3recomp e85647a3 (`git am`), `release/` has the start-up
+`port/` is the program around the translated code, `patches/` go on ps3recomp e85647a3 (`git am --keep-cr`), `release/` has the start-up
 program, the setup script and `make_release.py`, which packs the zip.
 
 Listed on [recomp.fyi](https://recomp.fyi/game/motorstorm-ps3), the board of game recomp projects.

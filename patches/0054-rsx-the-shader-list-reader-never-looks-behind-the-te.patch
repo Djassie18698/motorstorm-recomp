@@ -1,0 +1,52 @@
+From 6667e8140097a8b28a3792261c34154c9171e0d7 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:50:05 +0100
+Subject: [PATCH 54/58] rsx: the shader list reader never looks behind the text
+
+With no line end in the last line and a file as large as the buffer it read
+one byte too far.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_shader_hints.c            |  2 +-
+ libs/video/tests/test_rsx_shader_hints.c | 11 +++++++++++
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/libs/video/rsx_shader_hints.c b/libs/video/rsx_shader_hints.c
+index de473d7b..e2cd35dc 100644
+--- a/libs/video/rsx_shader_hints.c
++++ b/libs/video/rsx_shader_hints.c
+@@ -107,7 +107,7 @@ static int parse_line(rsx_hints* h, const char* s, const char* end)
+ {
+     Draw d;
+     u32 sum;
+-    const char* star = end;
++    const char* star = end - 1;         /* never at end: nothing may lie behind the text */
+     while (star > s && *star != '*') star--;
+     if (star <= s + 2 || s[0] != 'D' || s[1] != ' ' || words_of(star + 1, end, &sum, 1) != 1 || sum != line_sum(s, (size_t)(star - s))) return 0;
+     memset(&d, 0, sizeof d);
+diff --git a/libs/video/tests/test_rsx_shader_hints.c b/libs/video/tests/test_rsx_shader_hints.c
+index 25a2832e..f6e04e23 100644
+--- a/libs/video/tests/test_rsx_shader_hints.c
++++ b/libs/video/tests/test_rsx_shader_hints.c
+@@ -138,6 +138,17 @@ int main(void)
+     rsx_hints_parse(h, "", 0);
+     CHECK(pass(h) == RSX_HINTS_DONE);
+     rsx_hints_free(h);
++    char* exact = (char*)malloc(n - 1);             /* no line end, and not one byte behind the text (for a memory checker) */
++    CHECK(exact != NULL && text[n - 1] == '\n');
++    if (exact) {
++        memcpy(exact, text, n - 1);
++        h = rsx_hints_new(&OPS);
++        rsx_hints_parse(h, exact, n - 1);
++        rsx_hints_get_stats(h, &st);
++        CHECK(st.draws == NP * 2 && st.bad_lines == 0);
++        rsx_hints_free(h);
++        free(exact);
++    }
+     printf("%s: %u bytes, %d entries\n", s_bad ? "FAILED" : "ok", (unsigned)n, NP * 2);
+     return s_bad != 0;
+ }
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,50 @@
+From 892a295679b2f1e38dbbdaca9700387e792fb23a Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:31:40 +0100
+Subject: [PATCH 50/58] test_gcm_flip_status runs on Windows with clang
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/test_gcm_flip_status.py | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/tools/test_gcm_flip_status.py b/tools/test_gcm_flip_status.py
+index 50469179..058d2555 100755
+--- a/tools/test_gcm_flip_status.py
++++ b/tools/test_gcm_flip_status.py
+@@ -3,22 +3,27 @@
+ (libs/video/tests/test_gcm_flip_status.c, which compiles cellGcmSys.c in)."""
+ import os
+ from pathlib import Path
++import shutil
+ import subprocess
+ import sys
+ import tempfile
+ 
+ root = Path(__file__).resolve().parents[1]
+-if os.name == 'nt':
+-    print('SKIP: the GCM flip status fixture uses POSIX linking')
++if os.name == 'nt' and shutil.which(os.environ.get('CC', 'clang')) is None:
++    print('SKIP: the GCM flip status fixture needs clang')
+     raise SystemExit(0)
+ with tempfile.TemporaryDirectory(prefix='gcm-flip-status-') as tmp:
+-    binary = Path(tmp) / 'test'
++    binary = Path(tmp) / ('test.exe' if os.name == 'nt' else 'test')
+     linker = ['-Wl,-dead_strip', '-pthread'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-lm']
+-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
++    if os.name == 'nt':   # link.exe wants the parts of the RSX this never calls as well
++        linker = ['-w', '-D_WIN32_WINNT=0x0A00', '-I' + str(root / 'runtime/platform'), '-lwinmm', '-Wl,/FORCE:UNRESOLVED']
++    built = subprocess.run([os.environ.get('CC', 'clang' if os.name == 'nt' else 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
+                     '-ffunction-sections', '-fdata-sections',
+                     '-I' + str(root / 'include'), '-I' + str(root / 'libs/video'),
+                     str(root / 'libs/video/tests/test_gcm_flip_status.c'), *linker,
+-                    '-o', str(binary)], check=True)
++                    '-o', str(binary)], check=os.name != 'nt', capture_output=os.name == 'nt', text=True)
++    if not binary.exists():
++        raise SystemExit(built.stdout + built.stderr)
+     result = subprocess.run([str(binary)], timeout=60, capture_output=True, text=True)
+     print(result.stdout.strip())
+     if result.returncode:
+-- 
+2.56.1.windows.1
+
