@@ -17,6 +17,16 @@ SDK = Path(os.environ["RECOMP_TOOLS"]) / os.environ.get("MS_TOOLKIT", "ps3recomp
 TC, PY = Path(os.environ["LLVM_MINGW"]), Path(os.environ["PY312"])
 OUT = P / "build/release/MotorStorm"
 ARCH = "x86_64-w64-mingw32"
+SHADERS = R / "shaders/list.txt"        # what the game's pipelines are, so that they are made while it loads; see tools/check_shader_list.py
+
+sys.path.insert(0, str(P / "tools"))
+import check_shader_list
+if not SHADERS.is_file():
+    sys.exit(f"missing: {SHADERS}")
+problem, n = check_shader_list.check(SHADERS)
+if problem:
+    sys.exit(f"{SHADERS}: {problem}")
+print(f"shader list: {n} pipelines")
 
 
 def tree(src, dst, *skip):
@@ -41,6 +51,7 @@ subprocess.run([TC / "bin/x86_64-w64-mingw32-windres.exe", "icon.rc", P / "build
 subprocess.run([clang, "-O2", "-s", "-static", "-municode", "-mwindows", "-Wall", f'-DVERSION="{V}"', R / "launcher.c", P / "build/icon.o",
                 "-lshell32", "-ladvapi32", "-o", OUT / "MotorStorm.exe"], check=True)
 files(R, OUT, "recomplauncher.json")
+files(SHADERS.parent, OUT / "shaders", SHADERS.name)        # launcher.c: RSX_SHADER_LIST
 (OUT / "README.txt").write_text((R / "README.txt").read_text(encoding="utf-8").replace("@VERSION@", V).replace(
     "@MINUTES@", "about 5 minutes on a 16-thread PC, longer on a smaller one"), encoding="utf-8", newline="\r\n")
 files(R, T, "setup.py", "cpu.c")

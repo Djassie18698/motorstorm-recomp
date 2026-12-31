@@ -1,2 +1,4 @@
 *.patch -text
 *.sh text eol=lf
+# the checker takes the list byte for byte as the game writes it
+release/shaders/list.txt -text
