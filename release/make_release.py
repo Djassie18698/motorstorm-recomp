@@ -44,17 +44,39 @@ files(R, OUT, "recomplauncher.json")
 (OUT / "README.txt").write_text((R / "README.txt").read_text(encoding="utf-8").replace("@VERSION@", V).replace(
     "@MINUTES@", "about 5 minutes on a 16-thread PC, longer on a smaller one"), encoding="utf-8", newline="\r\n")
 files(R, T, "setup.py")
-files(P / "tools", T, "lift.py", "discfiles.py")
+files(P / "tools", T, "discfiles.py")
+lift, here = (P / "tools/lift.py").read_text(encoding="utf-8"), r"I:\Claude Projects\_SDKs\Recomp tools"      # this PC's default folder
+if here not in lift:
+    sys.exit("tools/lift.py: the default for RECOMP_TOOLS changed")
+(T / "lift.py").write_text(lift.replace(here, "."), encoding="utf-8")
 files(P / "port", T / "port", "*.cpp", "*.h")
 files(P / "build/mingw", T / "port", "ppu_hle_nids.cpp")
 
 # the toolkit
 for d in ("include", "runtime", "libs", "tools"):
-    tree(SDK / d, T / "ps3recomp" / d, "tests", "test_*", "*.md", "host_window")
+    tree(SDK / d, T / "ps3recomp" / d, "tests", "test_*", "*.md", "host_window", "pkg_extract.py", "extract_jobmods.py")
 files(SDK, T / "ps3recomp", "LICENSE")
 tree(SDK / "third_party", T / "ps3recomp/third_party")
 files(P / "build/mingw/ps3recomp_sdk", T / "lib", "libps3recomp_runtime.a")
+# goes into the player's game program: file names in UTF-8, so a folder with any letters in its name works
+subprocess.run([TC / "bin/x86_64-w64-mingw32-windres.exe", "game.rc", T / "lib/manifest.o"], check=True, cwd=R)
 (T / "lib/libs.txt").write_text("dbghelp user32 gdi32 winmm ws2_32 ole32 bcrypt mfplat mfuuid d3d12 dxgi d3dcompiler_47 dxguid\n")
+
+# The toolkit's readers for protected files (EDAT, SDATA) have the console's keys in them. This game has no such files: the keys
+# become zeros, in the sources and in the library.
+KEY = re.compile(rb'((?:KEY\w*\[16\]\s*=|"NP_\w+",)\s*\{)([^}]*)\}')
+keys = set()
+for f in (T / "ps3recomp/libs/filesystem/edat.c", T / "ps3recomp/runtime/ppu/sdata_decrypt.h"):
+    b = f.read_bytes()
+    keys |= {bytes(int(x, 16) for x in re.findall(rb"0x(\w\w)", m[2])) for m in KEY.finditer(b)}
+    f.write_bytes(KEY.sub(lambda m: m[1] + re.sub(rb"0x\w\w", b"0x00", m[2]) + b"}", b))
+if len(keys) != 8 or {len(k) for k in keys} != {16}:
+    sys.exit("the keys in the toolkit's sources are not where they were: look at KEY in make_release.py")
+lib = T / "lib/libps3recomp_runtime.a"
+b = lib.read_bytes()
+for k in keys:
+    b = b.replace(k, bytes(16))
+lib.write_bytes(b)
 
 # the compiler
 L = T / "llvm"
@@ -94,10 +116,15 @@ for f in OUT.rglob("*"):
         continue
     if f.suffix.lower() in (".elf", ".self", ".sprx", ".prx", ".iso", ".m2v", ".rap", ".pkg", ".at3", ".pam") or re.search(r"ppu_recomp|spu_recomp|EBOOT\.", f.name, re.I) or "dev_flash" in f.parts:
         bad.append(f)
-    elif "llvm" not in f.parts and "python" not in f.parts and re.search(rb"[\\/]Users[\\/](?!Public)[a-z0-9_.]+[\\/]", f.read_bytes(), re.I):
+    elif "llvm" not in f.parts and "python" not in f.parts and re.search(rb"[\\/]Users[\\/](?!Public)[a-z0-9_.]+[\\/]|[a-z]:[\\/]+(?:Recomps|Claude|Emulators)", f.read_bytes(), re.I):
         bad.append(f)
+    else:
+        b = f.read_bytes()
+        t = b"" if len(b) > 4e6 else re.sub(rb"0x|[^0-9a-f]", b"", b.lower())
+        if any(k in b or k.hex().encode() in t for k in keys):
+            bad.append(f)
 if bad:
-    sys.exit("must not be in the download:\n" + "\n".join(map(str, bad)))
+    sys.exit("must not be in the download (the game, this PC's names, or keys):\n" + "\n".join(map(str, bad)))
 
 z = P / f"build/release/MotorStorm-v{V}-Windows-x64.zip"
 with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as o:

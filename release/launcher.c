@@ -209,6 +209,17 @@ static int outdated(void)
     return strcmp(id[0], id[1]) != 0;
 }
 
+/* One MotorStorm at a time from this folder: two would write the same saves, or build over each other. */
+static int running(void)
+{
+    wchar_t name[64];
+    unsigned long long h = 14695981039346656037ull;
+    for (const wchar_t* p = dir; *p; p++) h = (h ^ towlower(*p)) * 1099511628211ull;
+    _snwprintf(name, 64, L"Local\\MotorStorm-%016llx", h);
+    CreateMutexW(NULL, FALSE, name);                    /* kept until this program ends */
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR line, int show)
 {
     int n;
@@ -224,6 +235,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR line, int show)
         MessageBoxW(NULL, rc ? L"The setup stopped. The console window says why." : L"MotorStorm is set up. Start MotorStorm.exe to play.",
                     L"MotorStorm", rc ? MB_ICONERROR : MB_ICONINFORMATION);
         return (int)rc;
+    }
+    if (running()) {
+        if (!GetEnvironmentVariableW(L"RECOMPLAUNCHER", NULL, 0))
+            MessageBoxW(NULL, L"MotorStorm is already running, or is being built in another window.", L"MotorStorm", MB_ICONINFORMATION);
+        return 21;
     }
     if (outdated()) {
         if (setup_console(0, NULL, L"MotorStorm: building the game, a few minutes")) {

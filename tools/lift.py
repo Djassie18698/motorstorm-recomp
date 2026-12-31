@@ -106,8 +106,8 @@ def plugins(img, out):
     from build_spu_workloads import debase_includes
     from discfiles import Archive
     disc = ELF.parent
-    if not (disc / "cache_ps3.dat").exists():
-        print("plugins: no cache_ps3.dat beside the program, the sound effects stay interpreted (slower)", flush=True)
+    if not all((disc / f"cache_ps3.{x}").exists() for x in ("dat", "cnk", "txt")):
+        print("plugins: no cache_ps3.dat, .cnk and .txt beside the program, the sound effects stay interpreted (slower)", flush=True)
         return
     arc, seen, todo = Archive(disc, ELF), {}, []
     for name in sorted(n for n in arc.files if n.endswith(".pic")):

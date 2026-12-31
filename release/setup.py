@@ -6,7 +6,7 @@
 
 Prints "progress 0.4 Text" lines and "wrong-input <id> <reason>" for RecompLauncher.
 """
-import concurrent.futures as cf, ctypes, hashlib, os, shutil, struct, subprocess, sys, time
+import concurrent.futures as cf, ctypes, hashlib, msvcrt, os, shutil, struct, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,6 +94,25 @@ def check_serial(sfo):
         stop("wrong-input game This is not the USA disc of MotorStorm, BCUS-98137. Other versions do not work yet.")
 
 
+def alone():
+    """Two setups at a time would clear each other's work. The lock goes when this program ends, however it ends."""
+    try:
+        GAME.mkdir(exist_ok=True)
+        f = open(GAME / "setup.lock", "w")
+    except OSError:
+        stop(f"Cannot write in {ROOT}. Move the whole MotorStorm folder to a place you can write to, not Program Files.")
+    try:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        stop("MotorStorm is already being set up in another window. Wait until that one is ready.")
+    return f
+
+
+def program_last(files, name):
+    """EBOOT.elf comes last: a setup that was stopped halfway is then not taken for a whole copy."""
+    return sorted(files, key=lambda x: name(x).upper().endswith("/EBOOT.ELF"))
+
+
 def room(need):
     free = shutil.disk_usage(ROOT).free
     if free < need:
@@ -102,7 +121,7 @@ def room(need):
 
 def take_iso(src):
     with open(src, "rb") as f:
-        files = [x for x in iso_files(f) if wanted(x[0])]
+        files = program_last([x for x in iso_files(f) if wanted(x[0])], lambda x: x[0])
         sfo = next((x for x in files if x[0].upper() == "PS3_GAME/PARAM.SFO"), None)
         if not sfo:
             stop("wrong-input game No PS3_GAME folder in this image. Choose a MotorStorm disc image.")
@@ -139,7 +158,7 @@ def take_folder(src):
         check_serial((src / "PS3_GAME/PARAM.SFO").read_bytes())
     except OSError:
         stop("wrong-input game PS3_GAME has no PARAM.SFO. The copy is not complete.")
-    files = [p for p in src.rglob("*") if p.is_file() and wanted(p.relative_to(src).as_posix())]
+    files = program_last([p for p in src.rglob("*") if p.is_file() and wanted(p.relative_to(src).as_posix())], Path.as_posix)
     total, done, linked = sum(p.stat().st_size for p in files), 0, True
     for p in files:
         q, size = safe(p.relative_to(src).as_posix()), p.stat().st_size
@@ -167,7 +186,7 @@ def take_program(src):
         if hashlib.sha256(b).hexdigest() != SHA:
             stop("wrong-input program This is not the program of the USA disc, version 1.00. " + HOW)
         ELF.parent.mkdir(parents=True, exist_ok=True)
-        if not (ELF.exists() and os.path.samefile(src, ELF)):
+        if not (ELF.exists() and hashlib.sha256(ELF.read_bytes()).hexdigest() == SHA):
             ELF.unlink(missing_ok=True)                 # may be a link to the player's own file
             ELF.write_bytes(b)
     if not ELF.exists():
@@ -186,6 +205,7 @@ def run(cmd, what, **kw):
     r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
     if r.returncode:
         stop(r.stdout.decode("utf-8", "replace")[-3000:] + f"\n{what} failed (code {r.returncode}).")
+    return r.stdout.decode("utf-8", "replace")
 
 
 def jobs():
@@ -207,8 +227,11 @@ def build():
     gen.mkdir(parents=True)
     n = jobs()
     progress(0.41, "Translating the game's program (a few minutes)")
-    run([sys.executable, "-u", TOOLS / "lift.py"], "Translating the program",
-        env={**os.environ, "RECOMP_TOOLS": str(TOOLS), "MS_ELF": str(ELF), "MS_OUT": str(gen), "MS_JOBS": str(n)})
+    said = run([sys.executable, "-u", TOOLS / "lift.py"], "Translating the program",
+               env={**os.environ, "PYTHONUTF8": "1", "RECOMP_TOOLS": str(TOOLS), "MS_ELF": str(ELF), "MS_OUT": str(gen), "MS_JOBS": str(n)})
+    if "plugins: no cache_ps3" in said:
+        print("NOTE: this disc copy is not complete: cache_ps3.dat, .cnk or .txt is missing from PS3_GAME\\USRDIR. The game needs them. "
+              "The setup goes on, but the sound effects are left slow and the game will probably not start.", flush=True)
 
     sdk, port = TOOLS / "ps3recomp", TOOLS / "port"
     inc = [f"-I{gen / 'ppu'}", f"-I{sdk / 'include'}", *(f"-I{sdk / 'runtime' / d}" for d in ("ppu", "spu", "memory", "syscalls", "platform")),
@@ -242,7 +265,7 @@ def build():
     rsp = OBJ / "link.rsp"
     rsp.write_text("\n".join(f'"{o.as_posix()}"' for o in sorted(objs)), encoding="utf-8")
     EXE.parent.mkdir(parents=True, exist_ok=True)
-    run([clang / "clang++.exe", "-O2", "-static", "-s", f"@{rsp}", TOOLS / "lib/libps3recomp_runtime.a",
+    run([clang / "clang++.exe", "-O2", "-static", "-s", f"@{rsp}", TOOLS / "lib/manifest.o", TOOLS / "lib/libps3recomp_runtime.a",
          *(f"-l{x}" for x in (TOOLS / "lib/libs.txt").read_text().split()), "-o", EXE], "Linking")
     shutil.rmtree(OBJ, ignore_errors=True)
 
@@ -267,7 +290,7 @@ def main():
     for p, i in ((game, "game"), (program, "program")):
         if p and not p.exists():
             stop(f"wrong-input {i} {p} does not exist.")
-    t = time.time()
+    lock, t = alone(), time.time()
     if game:
         (take_folder if game.is_dir() else take_iso)(game)
     elif not (DISC / "PS3_GAME/PARAM.SFO").exists():
@@ -275,6 +298,7 @@ def main():
     take_program(program)
     if built:
         return progress(1, "Already built")
+    room(3e9)
     READY.unlink(missing_ok=True)
     build()
     READY.write_text(BUILD)
@@ -282,4 +306,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OSError as e:                                    # a full disk, a file in use, no permission
+        stop(f"The setup stopped: {e}")
