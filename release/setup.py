@@ -213,7 +213,8 @@ def jobs():
         _fields_ = [("n", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in "abcdefg"]
     m = Mem(n=ctypes.sizeof(Mem))
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    return max(1, min((os.cpu_count() or 2) - 1, int(m.b / 1.2e9)))      # b: free memory
+    # b: free memory. Measured: a compiler takes 0.35 GB at the most, the translation 2.1 GB and 0.1 GB more for each job.
+    return max(1, min((os.cpu_count() or 2) - 1, int((m.b - 1e9) / 0.5e9)))
 
 
 def avx2():
