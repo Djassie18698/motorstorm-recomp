@@ -208,13 +208,24 @@ def run(cmd, what, **kw):
     return r.stdout.decode("utf-8", "replace")
 
 
-def jobs():
+def memory():
+    """Free memory in bytes: in the chips, and with what Windows can still move to the disk."""
     class Mem(ctypes.Structure):
-        _fields_ = [("n", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in "abcdefg"]
+        _fields_ = [("n", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in ("all", "free", "all_disk", "free_disk", "v", "w", "x")]
     m = Mem(n=ctypes.sizeof(Mem))
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    # b: free memory. Measured: a compiler takes 0.35 GB at the most, the translation 2.1 GB and 0.1 GB more for each job.
-    return max(1, min((os.cpu_count() or 2) - 1, int((m.b - 1e9) / 0.5e9)))
+    return m.free, m.free_disk
+
+
+def jobs():
+    """How many programs at a time. Measured: a compiler takes 0.35 GB at the most, the translation 2.1 GB and 0.1 GB more a job."""
+    free, disk = memory()
+    use = min(free, disk)
+    if disk < 3e9:
+        stop(f"Not enough free memory: the setup needs about 3 GB, {disk / 1e9:.1f} GB is free. Close other programs, or restart the PC, and try again.")
+    if free < 3e9:
+        print(f"NOTE: only {free / 1e9:.1f} GB of memory is free, the setup needs about 3 GB. It will be slow. Closing other programs helps.", flush=True)
+    return max(1, min((os.cpu_count() or 2) - 1, int((use - 1e9) / 0.5e9)))
 
 
 def avx2():
