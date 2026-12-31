@@ -1,22 +1,32 @@
-"""Drives the player behind the computer drivers, from the 15 race records. autodrive.py PID PADFILE LOG SECS"""
+"""Drives the player behind the computer drivers, from the race records (up to 15). autodrive.py PID PADFILE LOG SECS"""
 import sys,time,math,os,numpy as np; sys.path.insert(0,"tools"); from guestmem import Mem
 pid,pad,secs=int(sys.argv[1]),sys.argv[2],float(sys.argv[4]); L=open(sys.argv[3],"w",buffering=1); m=Mem(pid); T0=time.time(); ME=14; N=15
 def say(*a): print("%7.1f"%(time.time()-T0),*a,file=L)
 def put(mask,lx=128):
     s=f"{mask:#06x} {lx} 128 128 128 .\n".ljust(40)
     with open(pad,"r+" if os.path.exists(pad) else "w") as f: f.write(s)
-R2,L2=0x0200,0x0100; put(R2)
-def find():
-    for a,z in m.reg:
-        if not 0x11000000<=a<0x1B000000: continue
-        f=np.frombuffer(m.read(a,z),">u4").astype("u4"); s=set(np.where((f[5:-2]==0xBF800000)|(f[5:-2]==0xFFFFFFFF))[0].tolist())&set(np.where((f[7:]==0x41A00000)|(f[7:]==20))[0].tolist())
-        for h in sorted(s):
-            if h-0x30 not in s:
-                n=1
-                while h+0x30*n in s: n+=1
-                if n>=8: globals()["N"]=n; return a+4*h
-b0=None
-while not b0 and time.time()-T0<120: b0=find(); time.sleep(.5)
+R2,L2=0x0200,0x0100; put(0)                       # nothing pressed while the menus and the loading screen run
+g4=lambda a:int.from_bytes(m.read(a,4),"big")
+def ready(look,limit=120,still=3,step=.5):
+    """The game fills the records in while it loads: wait until list, count and player have stood still for `still` seconds and make sense."""
+    old=None; t=t0=time.time()
+    while time.time()-t0<limit:
+        try: new=look()
+        except Exception: new=None
+        if new!=old: old=new; t=time.time()
+        elif new and time.time()-t>=still: return new
+        time.sleep(step)
+    return None
+def look():
+    """(records, vehicles, player, laps) from the game's own pointer to the race: vehicle count at +4, records at +0x5170, player's number at +0x60a0.
+    Nothing inside a record marks it as in use for a whole race: words 5 and 7 are clocks. Positions are checked, as 1..20."""
+    o=g4(0x101380f8); n=g4(o+4) if o else 0
+    if not 2<=n<=20: return None
+    pos=np.frombuffer(m.read(o+0x5170,n*0xC0),">u4").reshape(n,48)[:,1]; laps=g4(g4(0x10138098)+0xC4); me=g4(o+0x60a0)
+    return (o+0x5170,n,me,laps) if me<n and 1<=laps<=9 and ((pos>=1)&(pos<=20)).all() else None
+got=ready(look)
+if not got: say("no usable records: not driving"); print("AUTODRIVE FAILED: no usable records"); put(0); sys.exit(1)
+b0,N=got[:2]; put(R2); TR=time.time()
 say("records",hex(b0 or 0))
 def recs():
     d=m.read(b0,N*0xC0)
@@ -25,13 +35,12 @@ def recs():
 Q=np.zeros((0,3)); D=np.zeros((0,2)); W=[]; prev=None; tp=0
 hist=[]; H=np.array([1.,0]); sign=int(os.environ.get("SIGN","1")); SC=0.; Hp=H; stp=0.; tc=last=back=0.; stuck=time.time(); lapw=None; pb=-99; same=0; sp=np.zeros(3); rs=0.
 poke=int(os.environ.get("LAPS","0")); done=0
-g4=lambda a:int.from_bytes(m.read(a,4),"big")
 total=g4(g4(0x10138098)+0xC4) if b0 else 0; ME=g4(b0-0x5170+0x60a0) if b0 else ME; say("total laps",total,"vehicles",N,"player",ME)
 if not 1<=total<=9: total=2
 if poke: poke=total
 while time.time()-T0<secs:
     P,U=recs(); now=time.time()
-    if P is not None and poke and now-T0>40:
+    if P is not None and poke and now-TR>40:
         import ctypes as C; from guestmem import k
         h=C.c_void_p(k.OpenProcess(0x438,0,pid)); g=C.c_size_t(); r=k.WriteProcessMemory(h,C.c_uint64(m.base+b0+0xC0*ME+8),poke.to_bytes(4,"big")*2,C.c_size_t(8),C.byref(g)); say("lap counter set",r); poke=0
     if P is not None and not done and hist and int(U[ME][2])>total and int(U[ME][2])<19: done=now; say("FINISHED",int(U[ME][2]),"at",P[ME].round(0))

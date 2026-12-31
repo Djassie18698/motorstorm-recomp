@@ -300,12 +300,23 @@ endif()
 #     default; a PPC fmadd is spelt as one where the lifter means one.
 #   - /bigobj on MSVC. A single lifted file routinely passes the 65,536-section
 #     limit of the default object format.
-if(MSVC)
+# x86-64-v3 (AVX2, FMA, BMI, MOVBE: the PCs the SPU code already asks for) turns
+# a guest fused multiply-add and a byte-swapped load into one instruction each.
+# PPU_V3=OFF for a PC without it: same results, slower.
+option(PPU_V3 "Build the PPU code for x86-64-v3" ON)
+# The guest space is backed in full here (main.cpp), so loads and stores can do
+# with the short checks of PPU_MM_FLAT. OFF to use the memory diagnostics
+# (PPU_WWATCH, PPU_HOTMAP, ...), which that code does not see.
+option(PPU_FLAT "Build the PPU code with the flat memory model" ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    # clang-cl belongs here too, although CMake sets MSVC for it: it knows these
+    # flags, some only behind /clang:, and /bigobj comes on top.
+    set(_x $<$<BOOL:${MSVC}>:/clang:>)
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "/w;/bigobj")
+        COMPILE_OPTIONS "-w;${_x}-ffp-contract=off$<$<BOOL:${MSVC}>:;/bigobj>$<$<BOOL:${PPU_V3}>:;${_x}-march=x86-64-v3>$<$<BOOL:${PPU_FLAT}>:;-DPPU_MM_FLAT>")
 else()
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "-w;-ffp-contract=off")
+        COMPILE_OPTIONS "/w;/bigobj$<$<BOOL:${PPU_FLAT}>:;-DPPU_MM_FLAT>")
 endif()
 
 # ---------------------------------------------------------------------------
