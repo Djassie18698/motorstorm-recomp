@@ -10,7 +10,7 @@ from pathlib import Path
 
 P = Path(__file__).resolve().parent.parent
 SDK = Path(os.environ.get("RECOMP_TOOLS", r"I:\Claude Projects\_SDKs\Recomp tools"))
-T = SDK / "ps3recomp/tools"
+T = SDK / os.environ.get("MS_TOOLKIT", "ps3recomp") / "tools"
 ELF = Path(os.environ.get("MS_ELF", P / "game/disc/PS3_GAME/USRDIR/EBOOT.elf"))
 SHA = "8e0abf4f611752f74f0f726f77f25e7bfef043c964451b96cffe5cf2089f3886"
 G = Path(os.environ.get("MS_OUT", P / "generated"))
@@ -64,7 +64,7 @@ def ppu():
         {"addr": hex(a), "orig": hex(o), "new": hex(n), "guard": g} for a, (o, n, g) in SWITCHES.items()]}))
     run("ppu", T / "ppu_lifter.py", elf, "--functions", G / "meta/found.json", "--hle-stubs", G / "meta/EBOOT.imports.json",
         "--code-end", CODE_END, "--source-name", "ppu_recomp.cpp", "--chunks", 64, "--jobs", os.environ.get("MS_JOBS", 12),
-        "--setjmp", SETJMP, "--longjmp", LONGJMP, "--insn-patches", G / "meta/switches.json", "-o", G / "ppu")
+        "--setjmp", SETJMP, "--longjmp", LONGJMP, "--insn-patches", G / "meta/switches.json", "--reg-locals", "-o", G / "ppu")
 
 
 def spu():

@@ -1,7 +1,7 @@
 """Packs the download: python release/make_release.py VERSION. Leaves build/release/MotorStorm and the zip.
 
 Needs a finished build/mingw (the runtime library comes from there) and these folders:
-  RECOMP_TOOLS  the folder with ps3recomp (branch motorstorm)
+  RECOMP_TOOLS  the folder with ps3recomp (branch motorstorm); MS_TOOLKIT names another folder in there
   LLVM_MINGW    llvm-mingw-20261117-ucrt-x86_64
   PY312         an installed Python 3.12
 
@@ -13,7 +13,7 @@ from pathlib import Path
 V = sys.argv[1]
 R = Path(__file__).resolve().parent
 P = R.parent
-SDK = Path(os.environ["RECOMP_TOOLS"]) / "ps3recomp"
+SDK = Path(os.environ["RECOMP_TOOLS"]) / os.environ.get("MS_TOOLKIT", "ps3recomp")
 TC, PY = Path(os.environ["LLVM_MINGW"]), Path(os.environ["PY312"])
 OUT = P / "build/release/MotorStorm"
 ARCH = "x86_64-w64-mingw32"
@@ -43,7 +43,7 @@ subprocess.run([clang, "-O2", "-s", "-static", "-municode", "-mwindows", "-Wall"
 files(R, OUT, "recomplauncher.json")
 (OUT / "README.txt").write_text((R / "README.txt").read_text(encoding="utf-8").replace("@VERSION@", V).replace(
     "@MINUTES@", "about 5 minutes on a 16-thread PC, longer on a smaller one"), encoding="utf-8", newline="\r\n")
-files(R, T, "setup.py")
+files(R, T, "setup.py", "cpu.c")
 files(P / "tools", T, "discfiles.py")
 lift, here = (P / "tools/lift.py").read_text(encoding="utf-8"), r"I:\Claude Projects\_SDKs\Recomp tools"      # this PC's default folder
 if here not in lift:
@@ -105,7 +105,7 @@ for f in (TC / "share").rglob("COPYING*"):
 
 # the build id changes when anything that makes the game does
 h = hashlib.sha256()
-for f in sorted(p for d in ("port", "ps3recomp", "lib") for p in (T / d).rglob("*") if p.is_file()) + [T / "lift.py", T / "discfiles.py", T / "setup.py"]:
+for f in sorted(p for d in ("port", "ps3recomp", "lib") for p in (T / d).rglob("*") if p.is_file()) + [T / "lift.py", T / "discfiles.py", T / "setup.py", T / "cpu.c"]:
     h.update(f.relative_to(T).as_posix().encode() + f.read_bytes())
 (T / "build-id.txt").write_text(h.hexdigest()[:16])
 

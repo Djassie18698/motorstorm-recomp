@@ -218,7 +218,19 @@ def jobs():
 
 def avx2():
     # PF_AVX2_INSTRUCTIONS_AVAILABLE: the processor has it and Windows saves its registers. Older Windows 10 says no.
-    return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+    return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40)) and os.environ.get("MS_CPU") != "plain"
+
+
+def v3():
+    """AVX2, FMA, BMI, LZCNT and MOVBE, all of them: cpu.c asks the processor. MS_CPU=plain: build for any PC, slower."""
+    if not avx2():
+        return False
+    exe = OBJ / "cpu.exe"
+    try:
+        run([TOOLS / "llvm/bin/clang.exe", "-O1", "-static", TOOLS / "cpu.c", "-o", exe], "The processor check")
+        return subprocess.run([str(exe)]).returncode == 3
+    except (OSError, SystemExit):                       # a virus scanner in the way: the slower build works too
+        return False
 
 
 def build():
@@ -237,8 +249,13 @@ def build():
     inc = [f"-I{gen / 'ppu'}", f"-I{sdk / 'include'}", *(f"-I{sdk / 'runtime' / d}" for d in ("ppu", "spu", "memory", "syscalls", "platform")),
            f"-I{sdk / 'libs/video'}", f"-I{port}"]
     base = ["-D_WIN32_WINNT=0x0A00", "-DNDEBUG", "-O2", "-w", "-fno-strict-aliasing", "-fwrapv", "-msse4.1", *inc]
+    fast = v3()
+    print("Building for this processor's fast instructions (AVX2, FMA)." if fast else
+          "This processor has no AVX2 or FMA: building for any processor, the game will be slower.", flush=True)
     cxx, cc = ["-std=gnu++20", *base], ["-std=gnu17", "-DSPU_USE_DISPATCH_MT", *base]
-    todo = [(p, cxx + ["-ffp-contract=off"]) for p in (gen / "ppu").glob("*.cpp")]
+    # As in port/CMakeLists.txt (PPU_V3, PPU_FLAT). Never without -ffp-contract=off: with FMA there clang would round differently.
+    ppu = cxx + ["-ffp-contract=off", "-DPPU_MM_FLAT"] + (["-march=x86-64-v3"] if fast else [])
+    todo = [(p, ppu) for p in (gen / "ppu").glob("*.cpp")]
     todo += [(p, cxx) for p in port.glob("*.cpp")]
     todo += [(sdk / f"runtime/ppu/{x}.cpp", cxx) for x in ("ppu_loader", "ppu_hle", "ppu_fs", "ppu_sysprx")]
     # The SPU code, with AVX2 where there is: the sound mixer has a deadline. The interpreter runs the sound plugins, so it is
