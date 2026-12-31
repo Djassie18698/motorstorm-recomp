@@ -29,6 +29,7 @@ CONTROLS AND SETTINGS
   data\settings.ini has full screen and the keys. It appears after the first start. In RecompLauncher they are on the game's page.
 
 Saves and logs are in the folder "data". When you report a fault, add data\logs\motorstorm.log.
+It says how fast the game ran and what is in the PC (processor, memory, graphics card, Windows), not your name.
 
 SOURCE AND LICENSES
   https://github.com/Djassie18698/motorstorm-recomp

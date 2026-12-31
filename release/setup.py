@@ -256,7 +256,7 @@ def build():
     # As in port/CMakeLists.txt (PPU_V3, PPU_FLAT). Never without -ffp-contract=off: with FMA there clang would round differently.
     ppu = cxx + ["-ffp-contract=off", "-DPPU_MM_FLAT"] + (["-march=x86-64-v3"] if fast else [])
     todo = [(p, ppu) for p in (gen / "ppu").glob("*.cpp")]
-    todo += [(p, cxx) for p in port.glob("*.cpp")]
+    todo += [(p, cxx + (["-DMS_V3"] if fast else [])) for p in port.glob("*.cpp")]
     todo += [(sdk / f"runtime/ppu/{x}.cpp", cxx) for x in ("ppu_loader", "ppu_hle", "ppu_fs", "ppu_sysprx")]
     # The SPU code, with AVX2 where there is: the sound mixer has a deadline. The interpreter runs the sound plugins, so it is
     # built here too; the linker then leaves the runtime library's copy out.

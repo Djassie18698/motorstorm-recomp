@@ -16,6 +16,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "log.h"
+
 #define N 4096
 static wchar_t dir[N], data[N];
 
@@ -35,7 +37,7 @@ static void quote(wchar_t* out, const wchar_t* arg)     /* paths: no quotes insi
     wcsncat(out, L"\"", N - wcslen(out) - 1);
 }
 
-/* Runs a command and waits. Everything it starts ends with this program. */
+/* Runs a command and waits. Everything it starts ends with this program. log: the pipe it writes to, closed here. */
 static DWORD run(wchar_t* cmd, const wchar_t* cwd, HANDLE log)
 {
     STARTUPINFOW si = { sizeof si };
@@ -50,8 +52,12 @@ static DWORD run(wchar_t* cmd, const wchar_t* cwd, HANDLE log)
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     si.hStdOutput = log ? log : GetStdHandle(STD_OUTPUT_HANDLE);
     si.hStdError = log ? log : GetStdHandle(STD_ERROR_HANDLE);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED | (log ? CREATE_NO_WINDOW : 0), NULL, cwd, &si, &pi))
-        return GetLastError();
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED | (log ? CREATE_NO_WINDOW : 0), NULL, cwd, &si, &pi)) {
+        rc = GetLastError();
+        if (log) CloseHandle(log);
+        return rc;
+    }
+    if (log) CloseHandle(log);                          /* the game has its own; the pipe ends when that one closes */
     AssignProcessToJobObject(job, pi.hProcess);
     ResumeThread(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -156,6 +162,7 @@ static DWORD play(void)
                               L"Not made or approved by Sony Interactive Entertainment or Evolution Studios.\n\n"
                               L"More PC versions of console games: https://recomp.fyi/\nOpen that page now?" },
         { L"PS3RECOMP_ABOUT_URL", L"https://recomp.fyi/" },
+        { L"PS3_STATUS", L"5" },                 /* every 5 seconds a line in the log: pictures, sound */
         { L"SPU_INTERP_UNLIFTED", L"1" },
         { L"PS3RECOMP_SPURS_WORKER_WAKE", L"1" },
         { L"PS3RECOMP_SPURS_STORE_WAKE", L"1" },
@@ -172,11 +179,13 @@ static DWORD play(void)
 
     settings();
 
-    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     wcsncat(p, L"\\motorstorm.log", N - wcslen(p) - 1);
-    HANDLE log = CreateFileW(p, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, NULL);
+    HANDLE reader = NULL, log = log_open(p, dir, &reader);
+    const ULONGLONG t = GetTickCount64();
     _snwprintf(cmd, N * 2, L"\"%ls\\game\\bin\\MotorStorm-game.exe\" \"%ls\\game\\disc\\PS3_GAME\\USRDIR\\EBOOT.elf\"", dir, dir);
-    return run(cmd, dir, log == INVALID_HANDLE_VALUE ? NULL : log);
+    const DWORD rc = run(cmd, dir, log);
+    if (reader) log_close(reader, rc, GetTickCount64() - t);
+    return rc;
 }
 
 /* Set up in a console window of our own, so the player sees the progress. */

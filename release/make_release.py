@@ -38,8 +38,8 @@ T.mkdir(parents=True)
 # our own part
 clang = TC / "bin/clang.exe"
 subprocess.run([TC / "bin/x86_64-w64-mingw32-windres.exe", "icon.rc", P / "build/icon.o"], check=True, cwd=R)
-subprocess.run([clang, "-O2", "-s", "-static", "-municode", "-mwindows", "-Wall", R / "launcher.c", P / "build/icon.o",
-                "-lshell32", "-o", OUT / "MotorStorm.exe"], check=True)
+subprocess.run([clang, "-O2", "-s", "-static", "-municode", "-mwindows", "-Wall", f'-DVERSION="{V}"', R / "launcher.c", P / "build/icon.o",
+                "-lshell32", "-ladvapi32", "-o", OUT / "MotorStorm.exe"], check=True)
 files(R, OUT, "recomplauncher.json")
 (OUT / "README.txt").write_text((R / "README.txt").read_text(encoding="utf-8").replace("@VERSION@", V).replace(
     "@MINUTES@", "about 5 minutes on a 16-thread PC, longer on a smaller one"), encoding="utf-8", newline="\r\n")

@@ -487,6 +487,15 @@ int main(int argc, char** argv)
 #endif
 
     printf("=== ps3recomp game runner ===\n");
+#ifdef MS_V3   /* release/setup.py: the game's code is built for this processor's fast instructions */
+    printf("[boot] built for AVX2 and FMA\n");
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) {
+        MessageBoxW(NULL, L"This copy of MotorStorm was set up on another PC, with a newer processor.\n\n"
+                          L"Delete the file game\\ready.txt and start MotorStorm.exe again: it then builds the game for this PC.",
+                    L"MotorStorm", MB_ICONERROR);
+        return 22;
+    }
+#endif
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);
