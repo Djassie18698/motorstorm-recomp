@@ -82,6 +82,21 @@ Not done or not checked:
 - The 0.5.0 zip itself: setup 184 s on 16 threads, first and second start of The Grizzly 29.8 to 30.0 fps per 5 s, no lost sound; it starts
   with a damaged list and without one. The graphics driver keeps its own cache here, so a first start on another PC can still stutter.
 - Not tried with 0.5.0: sound by ear, an AMD or Intel graphics card, a PC without AVX2, setup from an .iso, RecompLauncher.
+
+## Speed on fewer processor threads (version 0.5.1)
+
+SPU threads that spin on a cache line nobody writes now give their core away (runtime/spu/spu_line_spin.h; SPU_LINE_SPIN=0 turns it off).
+Havok's helpers wait for each other that way; on a small processor they held the cores the thread with the work needed. 15 vehicles,
+this PC limited to so many threads (each faster than one of an older PC), one race each; first 40 s / rest, off -> on:
+
+| Race | fps | sound missing | Havok wait a picture | longest |
+|---|---|---|---|---|
+| The Mudpool, 6 threads | 26.7 / 27.5 -> 29.4 / 30.0 | 3.0-4.6% -> 0% | 16.0 -> 5.5 ms | 262 -> 35 ms |
+| Rain God Mesa, 6 threads | 27.5 / 28.4 -> 29.7 / 30.0 | 1.7-5.3% -> 0% | 12.7 -> 5.1 ms | 169 -> 25 ms |
+| The Mudpool, 4 threads | 1.5 / 1.1 -> 23.6 / 26.9 | 65-73% -> 0-0.1% | 794 -> 19.1 ms | 1693 -> 96 ms |
+
+An earlier Mudpool pair on 6 threads gave the same (27.4 / 28.4 -> 29.7 / 29.9). 16 threads: no difference, 58.2 / 58.9 fps without the
+frame lock. Not tried: a real PC with 4 or 6 threads.
 - The Mudpool (15 vehicles, the heaviest), frames per second in the first 40 s / later: 22.1 / 28.9 in the morning, 29.9 / 30.0 with a
   filled shader cache now. Lost sound there: up to 33% before, 0% now.
 - What made it faster: x86-64-v3 and one address check instead of up to six in the PPU code (PPU_MM_FLAT); guest registers in C

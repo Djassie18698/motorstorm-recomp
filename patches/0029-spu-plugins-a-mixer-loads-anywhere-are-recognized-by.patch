@@ -1,7 +1,7 @@
 From 9bc4b593f54f1a8d83804d35ab4523dd7f4257af Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 00:16:24 +0100
-Subject: [PATCH 29/58] spu: plugins a mixer loads anywhere are recognized by
+Subject: [PATCH 29/59] spu: plugins a mixer loads anywhere are recognized by
  content and run lifted
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

@@ -21,8 +21,8 @@ WHAT WORKS AND WHAT DOES NOT
   All eight tracks were raced on. The menu after a race hides itself after five seconds: the first press only brings it back.
   Not tried yet: most of the later tickets. Expect faults there.
   Speed: races are made for 30 frames a second. The PC it was made on (Ryzen 7 9800X3D, 16 threads) keeps that nearly all the time.
-  A PC with 6 processor threads is still slower: about 17 to 28 in our tests. A processor with AVX2 and FMA (most since 2013) is
-  best: without them the game is slower and the sound may have gaps.
+  Limited to 6 threads it still ran at 29 to 30 in our tests, limited to 4 at about 24 to 27; an older processor can be slower.
+  A processor with AVX2 and FMA (most since 2013) is best: without them the game is slower and the sound may have gaps.
 
 CONTROLS AND SETTINGS
   An Xbox controller works as it is. Keyboard: arrows steer, 2 gas, 1 brake, Z cross, X circle, A square, S triangle, Q and W L1

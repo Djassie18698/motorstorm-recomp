@@ -4,7 +4,7 @@ A static recompilation: the game's PS3 program is translated to C/C++ and built 
 ps3recomp toolkit. Read `STATE.md` next: what works, what does not, how to build, test and measure, and why each fix was made.
 `PLAN.md` is the original plan, `README.md` is for players.
 
-Repository: https://github.com/Djassie18698/motorstorm-recomp. Latest release: v0.5.0 (31 December 2026).
+Repository: https://github.com/Djassie18698/motorstorm-recomp. Latest release: v0.5.1 (31 December 2026).
 
 ## Rules
 

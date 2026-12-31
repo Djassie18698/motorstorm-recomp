@@ -1,7 +1,7 @@
 From 9dfc831260d107b214a75def41517c55a1505371 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 09:09:35 +0100
-Subject: [PATCH 35/58] 4 changes together, from: build_spu_workloads:
+Subject: [PATCH 35/59] 4 changes together, from: build_spu_workloads:
  --merge-chunks no longer fails for an image without extra functions
 
 - build_spu_workloads: --merge-chunks no longer fails for an image without extra functions

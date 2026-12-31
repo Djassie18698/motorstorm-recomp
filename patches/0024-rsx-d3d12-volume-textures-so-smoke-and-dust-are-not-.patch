@@ -1,7 +1,7 @@
 From b43fe5c924aa921380c7e752d079ed141658cf43 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 21:59:23 +0100
-Subject: [PATCH 24/58] rsx d3d12: volume textures, so smoke and dust are not
+Subject: [PATCH 24/59] rsx d3d12: volume textures, so smoke and dust are not
  squares
 
 The backend bound every texture as 2D. MotorStorm's smoke and dust are

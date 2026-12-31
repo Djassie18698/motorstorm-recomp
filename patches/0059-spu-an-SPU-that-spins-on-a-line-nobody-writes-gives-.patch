@@ -1,0 +1,599 @@
+From b6a29fe0764e8abf0c942f19072130dc8a95aa78 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:16:08 +0100
+Subject: [PATCH 59/59] spu: an SPU that spins on a line nobody writes gives
+ its core away
+
+Havok's four tasks poll their ticket lock and their empty queue with GETLLAR
+alone. With fewer cores than threads the one that has to write the line waits
+for a core that a spinner holds. After 100 us of the same unchanged line GETLLAR
+now yields, after 2 ms it sleeps until the line is written. The guest re-reads
+and decides for itself, so its lock order stays.
+
+The Mudpool on 6 of 16 threads, 30 fps lock: the main thread's wait for Havok
+11.3 -> 5.4 ms a picture, waits over 15 ms on the lock 1271 -> 0 and on the queue
+523 -> 0, 27.9 -> 29.8 fps. On all 16 threads the wait stays 1.2 ms.
+
+SPU_LINE_SPIN=0 turns it off, SPU_LINE_SPIN_STATS=1 counts.
+test_spu_line_spin.py: a held-up holder, a write between the last read and the
+sleep, order of the turns, on all, 3 and 1 cores.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ runtime/spu/spu_channels.c             |  12 ++
+ runtime/spu/spu_dma.h                  |   6 +-
+ runtime/spu/spu_line_spin.h            | 168 +++++++++++++++++
+ runtime/spu/tests/test_spu_line_spin.c | 239 +++++++++++++++++++++++++
+ tools/test_spu_line_spin.py            |  36 ++++
+ 5 files changed, 460 insertions(+), 1 deletion(-)
+ create mode 100644 runtime/spu/spu_line_spin.h
+ create mode 100644 runtime/spu/tests/test_spu_line_spin.c
+ create mode 100644 tools/test_spu_line_spin.py
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 269a2b92..e147e998 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -12,6 +12,10 @@
+  * embed one), in a small lazily-populated registry.
+  */
+ 
++#include <stdint.h>
++static int s_spin_stats;                        /* spu_line_spin.h */
++static void spu_line_spin_wrote(uint32_t ea);
++#define SPU_LINE_WRITTEN(line) do { if (s_spin_stats) spu_line_spin_wrote(line); } while (0)
+ #include "spu_dma.h"
+ #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
+ #include "ps3emu/ps3_float_mode.h"
+@@ -626,6 +630,8 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
+  * completion. Chosen above the context/descriptor we park near the top of LS. */
+ #define SPU_JOB_RETURN_LS   0x3FF00u
+ 
++#include "spu_line_spin.h"
++
+ /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
+ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+ {
+@@ -634,6 +640,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+      * ORDINARY DMA as `[spu-atomic]`. A plain put (0x20) to a garbage EA read
+      * as an atomic spin, which is a genuinely misleading place to start
+      * debugging from. Non-atomic commands belong to the DMA engine. */
++    if (cmd != MFC_GETLLAR_CMD) spu_line_spin_reset();
+     if (cmd != MFC_GETLLAR_CMD && cmd != MFC_PUTLLC_CMD &&
+         cmd != MFC_PUTLLUC_CMD && cmd != MFC_PUTQLLUC_CMD)
+         return 0;
+@@ -772,6 +779,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * policy-module poll -- publishes its reservation and copies without
+          * the lock; any write the copy misses ends that reservation (see
+          * spu_coh_reserve_fast). Anything else takes the lock as before. */
++        const int llar_again = __atomic_load_n(&ctx->resv_valid, __ATOMIC_RELAXED) && ctx->resv_ea == ea;
+         const int llar_fast = spu_coh_reserve_fast(ctx, ea);
+         if (!llar_fast) {
+             spu_lockline_lock();
+@@ -809,6 +817,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * the new value, finds no difference, and never raises the event. Nobody
+          * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
+          * stale, which is exactly what makes the lost-reservation event fire. */
++        const int llar_same = llar_again && !memcmp(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* see spu_line_spin.h */
+         memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
+         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
+          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
+@@ -885,6 +894,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+                   fflush(stderr);
+               }
+           } }
++        if (llar_same) spu_line_spin(ctx, ea); else spu_line_spin_reset();
+         return 1;
+ 
+     case MFC_PUTLLC_CMD:
+@@ -929,6 +939,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+                                         " line=%08X %08X %08X %08X %08X %08X %08X %08X\n",
+                                 n, ctx->image_id, (void*)ctx, ea,
+                                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]); } } }
++            SPU_LINE_WRITTEN(ea);
+             spu_coh_notify_write(ea);
+             ctx->atomic_stat = 0;                      /* PUTLLC_SUCCESS */
+         } else {
+@@ -1001,6 +1012,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * bookkeeping below rather than after it. A peer left holding a
+          * reservation here would commit a PUTLLC against a snapshot this store
+          * has already overwritten. */
++        SPU_LINE_WRITTEN(ea);
+         spu_coh_notify_write(ea);
+         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
+         spu_coh_live_end(ctx);
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 2a9ffd13..3ea72217 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -15,6 +15,9 @@
+ #ifndef SPU_DMA_H
+ #define SPU_DMA_H
+ 
++#ifndef SPU_LINE_WRITTEN                        /* spu_channels.c counts who writes a line others spin on */
++#define SPU_LINE_WRITTEN(line) ((void)0)
++#endif
+ #include "spu_context.h"
+ #include "../../include/ps3emu/log_first.h"
+ #include "spu_coherency.h"
+@@ -772,6 +775,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                     const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
+                     if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
+                         memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
++                        SPU_LINE_WRITTEN(a);
+                         spu_coh_notify_write_except(a, spu);
+                     } else if (spu_coh_is_reserved(a)) {
+                         spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
+@@ -783,7 +787,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                 spu_lockline_lock();
+                 memcpy(ea_ptr, ls_ptr, size);
+                 for (uint32_t a = a0; ; a += 128u) {
+-                    if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
++                    if (spu_coh_is_reserved(a)) { SPU_LINE_WRITTEN(a); spu_coh_notify_write_except(a, spu); }
+                     if (a == a1) break;
+                 }
+                 spu_lockline_unlock();
+diff --git a/runtime/spu/spu_line_spin.h b/runtime/spu/spu_line_spin.h
+new file mode 100644
+index 00000000..dc10c621
+--- /dev/null
++++ b/runtime/spu/spu_line_spin.h
+@@ -0,0 +1,168 @@
++/*
++ * ps3recomp - an SPU that spins on a line nobody writes gives its core away.
++ * Part of spu_channels.c, which includes it once.
++ *
++ * A guest ticket lock or an empty work queue is polled with GETLLAR, over and
++ * over, and nothing else. On the console every SPU has its own core. Here the
++ * thread that has to write the line may be the one without a core while the
++ * others spin, for as long as the host's scheduler likes.
++ *
++ * So GETLLAR, once it has read the same line unchanged (this SPU's reservation
++ * on it still stood, and the bytes are the same) for SPU_LINE_SPIN_YIELD_US,
++ * hands the core to a ready thread, and after SPU_LINE_SPIN_SLEEP_US it sleeps
++ * until the line is written. It then returns as it would have done, only later:
++ * the guest re-reads and decides for itself, so no lock order, no value and no
++ * event changes. Any other MFC command, another line, or a gap of 50 us between
++ * two reads (the guest is computing) starts the count again.
++ *
++ * No lost wake: a writer ends the reservation (resv_valid = 0) and then passes
++ * through ch_wait_lock in spu_ch_wake; the sleeper tests resv_valid under that
++ * lock. A write before the test is seen by it, one after it finds the sleeper
++ * on the condition variable. A write between the copy of the line and the test
++ * has ended the reservation too (spu_coh_reserve_fast). The time limit on the
++ * sleep is for what does not write the line, such as a stop request.
++ *
++ * SPU_LINE_SPIN=0 turns it off. SPU_LINE_SPIN_STATS=1 counts, also when off,
++ * and tells for each wait over 2 ms how much processor time the thread that
++ * ended it had meanwhile.
++ */
++#define SPU_SPIN_GAP_NS 50000u
++#ifndef SPU_SPIN_BEFORE_SLEEP                   /* the test writes the line just here */
++#define SPU_SPIN_BEFORE_SLEEP(ctx) ((void)0)
++#endif
++
++typedef struct {
++    const spu_context* ctx;
++    uint32_t ea, n;
++    uint64_t first, last;                       /* ns: the count's first read, the latest one */
++    int      marked;                            /* statistics: snapshot taken */
++    uint64_t mark_ns, mark_tsc, self_cycles;
++    uint32_t yields, sleeps;
++    int      image, task; uint32_t lr;          /* of ctx, which may be gone when the wait is reported */
++} spu_line_spin_state;
++static SPU_TLS spu_line_spin_state t_spin;
++
++static int s_spin_on = -1;                      /* s_spin_stats: spu_channels.c */
++static DWORD s_spin_limit_ms = 2;               /* the longest sleep before the guest looks again */
++static uint64_t s_spin_yield_ns, s_spin_sleep_ns;
++static void spu_line_spin_init(void)
++{
++    const char* e = getenv("SPU_LINE_SPIN_YIELD_US");
++    s_spin_yield_ns = (e ? strtoull(e, 0, 0) : 100u) * 1000u;
++    e = getenv("SPU_LINE_SPIN_SLEEP_US");
++    s_spin_sleep_ns = (e ? strtoull(e, 0, 0) : 2000u) * 1000u;
++    e = getenv("SPU_LINE_SPIN_STATS"); s_spin_stats = e && *e == '1';
++    e = getenv("SPU_LINE_SPIN");
++    __atomic_store_n(&s_spin_on, !(e && *e == '0'), __ATOMIC_RELEASE);
++}
++
++/* ---- statistics ---- */
++#if defined(_WIN32) && defined(__x86_64__)
++enum { SPIN_THREADS = 48, SPIN_LINES = 65536 };
++static HANDLE s_spin_thread[SPIN_THREADS];
++static volatile LONG s_spin_threads;
++static SPU_TLS int t_spin_thread;               /* index + 1 */
++static struct { uint32_t line; int thread; uint64_t tsc; } s_spin_writer[SPIN_LINES];   /* under the lock-line lock */
++static SPU_TLS uint64_t t_spin_cycles[SPIN_THREADS];
++static volatile LONG64 s_spin_waits, s_spin_yields, s_spin_sleeps, s_spin_wait_ns, s_spin_sleep_total_ns, s_spin_timeouts;
++
++static int spu_spin_thread(void)
++{
++    if (!t_spin_thread) {
++        const LONG i = InterlockedIncrement(&s_spin_threads) - 1;
++        if (i < SPIN_THREADS) {
++            DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_spin_thread[i], 0, FALSE, DUPLICATE_SAME_ACCESS);
++            t_spin_thread = i + 1;
++        } else t_spin_thread = -1;
++    }
++    return t_spin_thread - 1;
++}
++static uint64_t spu_spin_cycles(int i)
++{
++    ULONG64 c = 0;
++    if (i >= 0 && i < SPIN_THREADS && s_spin_thread[i]) QueryThreadCycleTime(s_spin_thread[i], &c);
++    return c;
++}
++/* An atomic or a DMA write of a reserved line, with the lock-line lock held. */
++static void spu_line_spin_wrote(uint32_t ea)
++{
++    const unsigned h = (ea >> 7) % SPIN_LINES;
++    s_spin_writer[h].line = ea; s_spin_writer[h].thread = spu_spin_thread(); s_spin_writer[h].tsc = __builtin_ia32_rdtsc();
++}
++static void spu_spin_mark(spu_line_spin_state* s, uint64_t now)
++{
++    s->marked = 1; s->mark_ns = now; s->yields = s->sleeps = 0;
++    s->image = s->ctx->image_id; s->task = s->ctx->resident_task; s->lr = s->ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++    const int me = spu_spin_thread();
++    for (int i = 0; i < SPIN_THREADS && i < s_spin_threads; i++) t_spin_cycles[i] = spu_spin_cycles(i);
++    s->self_cycles = me >= 0 ? t_spin_cycles[me] : 0;
++    s->mark_tsc = __builtin_ia32_rdtsc();
++}
++static void spu_spin_ended(spu_line_spin_state* s)
++{
++    s->marked = 0;
++    const uint64_t tsc = __builtin_ia32_rdtsc(), now = spu_host_ns(), dt = now - s->mark_ns;
++    const LONG64 n = InterlockedIncrement64(&s_spin_waits), w = InterlockedAdd64(&s_spin_wait_ns, (LONG64)dt);
++    if ((n % 1024) == 0)
++        fprintf(stderr, "[line-spin] %lld waits over %llu us, %.1f ms in all | %lld yields, %lld sleeps, %.1f ms asleep, %lld ran out\n",
++                (long long)n, (unsigned long long)(s_spin_yield_ns / 1000u), w / 1e6, (long long)s_spin_yields,
++                (long long)s_spin_sleeps, s_spin_sleep_total_ns / 1e6, (long long)s_spin_timeouts);
++    if (dt < 2000000u) return;
++    const unsigned h = (s->ea >> 7) % SPIN_LINES;
++    const int by = s_spin_writer[h].line == s->ea && s_spin_writer[h].tsc >= s->mark_tsc ? s_spin_writer[h].thread : -1;
++    const double ms = dt / 1e6, per = ms / (double)(tsc - s->mark_tsc);
++    const int me = spu_spin_thread();
++    fprintf(stderr, "[line-spin] long: thread %d img=%d task=%d lr=0x%05X line 0x%08X %.2f ms, itself on a core %.2f ms, %u yields %u sleeps | "
++                    "ended by thread %d, on a core %.2f ms of it\n",
++            me, s->image, s->task, (unsigned)s->lr, s->ea, ms,
++            me >= 0 ? (double)(spu_spin_cycles(me) - s->self_cycles) * per : 0.0, s->yields, s->sleeps, by,
++            by >= 0 ? (double)(spu_spin_cycles(by) - t_spin_cycles[by]) * per : -1.0);
++}
++#define SPIN_COUNT(counter, by) do { if (s_spin_stats) InterlockedAdd64(&(counter), (LONG64)(by)); } while (0)
++#else
++static void spu_line_spin_wrote(uint32_t ea) { (void)ea; }
++static void spu_spin_mark(spu_line_spin_state* s, uint64_t now) { s->marked = 1; s->mark_ns = now; }
++static void spu_spin_ended(spu_line_spin_state* s) { s->marked = 0; }
++#define SPIN_COUNT(counter, by) ((void)0)
++#endif
++
++/* The count starts again: the line was written, or the guest does something else. */
++static inline void spu_line_spin_reset(void)
++{
++    if (t_spin.marked) spu_spin_ended(&t_spin);
++    t_spin.n = 0;
++}
++
++/* After a GETLLAR of `ea` that found the line as the one before it did, with no lock held. */
++static void spu_line_spin(spu_context* ctx, uint32_t ea)
++{
++    spu_line_spin_state* s = &t_spin;
++    if (s->ctx != ctx || s->ea != ea) { spu_line_spin_reset(); s->ctx = ctx; s->ea = ea; }
++    if (++s->n < 8) return;                     /* most reads: no clock */
++    if (__atomic_load_n(&s_spin_on, __ATOMIC_ACQUIRE) < 0) spu_line_spin_init();
++    if (!s_spin_on && !s_spin_stats) return;
++    const uint64_t now = spu_host_ns();
++    if (s->n == 8 || (s_spin_on && now - s->last > SPU_SPIN_GAP_NS)) {   /* off: a gap is the scheduler's, and counts */
++        if (s->marked) spu_spin_ended(s);
++        s->first = s->last = now; s->n = 8 + (s->n > 8);
++        return;
++    }
++    s->last = now;
++    const uint64_t waited = now - s->first;
++    if (waited < s_spin_yield_ns) return;
++    if (s_spin_stats && !s->marked) spu_spin_mark(s, now);
++    if (!s_spin_on || g_yz_lockstep_on > 0) return;
++    if (waited < s_spin_sleep_ns) {
++        SwitchToThread();
++        s->yields++; SPIN_COUNT(s_spin_yields, 1);
++    } else {
++        BOOL woken = TRUE;
++        SPU_SPIN_BEFORE_SLEEP(ctx);
++        AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
++        if (__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) && !ctx->stop_request)
++            woken = SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv, (SRWLOCK*)&ctx->ch_wait_lock, s_spin_limit_ms, 0);
++        ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
++        s->sleeps++; SPIN_COUNT(s_spin_sleeps, 1); SPIN_COUNT(s_spin_timeouts, !woken); SPIN_COUNT(s_spin_sleep_total_ns, spu_host_ns() - now);
++    }
++    s->last = spu_host_ns();                    /* the time away is not the guest's */
++}
+diff --git a/runtime/spu/tests/test_spu_line_spin.c b/runtime/spu/tests/test_spu_line_spin.c
+new file mode 100644
+index 00000000..30167272
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_line_spin.c
+@@ -0,0 +1,239 @@
++/*
++ * runtime/spu/spu_line_spin.h: an SPU that re-reads an unchanged line gives its
++ * core away and sleeps until the line is written.
++ *
++ *  - a write exactly between the last read and the sleep, and one while the
++ *    sleeper's lock is taken: no sleep, or a wake; never the time limit, which
++ *    is set to 5 s here so that a lost wake cannot hide;
++ *  - only a pure re-read counts: a write, even of the same bytes, another MFC
++ *    command, another line or a gap starts the count again;
++ *  - a guest's ticket lock with more SPUs than cores and a holder that is held
++ *    up on purpose: served in ticket order, nobody skipped, nobody hangs.
++ *
++ * Built and run by tools/test_spu_line_spin.py. Exit code 0: all passed.
++ */
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static uint8_t g_guest_mem[1u << 20];
++uint8_t* vm_base = g_guest_mem;
++uint32_t ppu_vm_size = 0;
++
++struct spu_context;
++static void before_sleep(struct spu_context* ctx);
++#define SPU_SPIN_BEFORE_SLEEP(ctx) before_sleep(ctx)
++#include "../spu_channels.c"
++#ifdef _WIN32
++#include <mmsystem.h>   /* timeBeginPeriod */
++#endif
++
++static int g_pass, g_fail;
++#define CHECK(cond) do { if (cond) g_pass++; else { g_fail++; printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
++
++enum { LINE = 0x20000, OTHER = 0x20180, LSA = 0x1000, TASKS = 12 };
++static spu_context g_ctx[TASKS + 1];
++static void (*g_hook)(void);
++static atomic_int g_sleeps;
++static void before_sleep(spu_context* ctx) { (void)ctx; atomic_fetch_add(&g_sleeps, 1); if (g_hook) g_hook(); }
++
++static void wrch(spu_context* c, uint32_t ch, uint32_t v) { spu_wrch(c, ch, spu_make_preferred_u32(v)); }
++static uint32_t atomic_op(spu_context* c, uint32_t ea, uint32_t cmd)
++{
++    wrch(c, MFC_LSA, LSA); wrch(c, MFC_EAH, 0); wrch(c, MFC_EAL, ea); wrch(c, MFC_Cmd, cmd);
++    return spu_rdch(c, MFC_RdAtomicStat)._u32[0];
++}
++static void dma(spu_context* c, uint32_t lsa, uint32_t ea, uint32_t size, uint32_t cmd)
++{
++    wrch(c, MFC_LSA, lsa); wrch(c, MFC_EAH, 0); wrch(c, MFC_EAL, ea); wrch(c, MFC_Size, size); wrch(c, MFC_TagID, 0); wrch(c, MFC_Cmd, cmd);
++}
++static uint32_t* word(spu_context* c, int i) { return (uint32_t*)(c->ls + LSA) + i; }
++static double ms_now(void) { return spu_host_ns() / 1e6; }
++static void fresh(void)
++{
++    for (int i = 0; i <= TASKS; i++) { spu_context_init(&g_ctx[i], 0); g_ctx[i].spu_id = (uint32_t)i; }
++    memset(g_guest_mem + LINE, 0, 0x400);
++    spu_line_spin_reset(); g_hook = 0; atomic_store(&g_sleeps, 0);
++}
++static void spin_reads(spu_context* c, int n) { while (n--) atomic_op(c, LINE, MFC_GETLLAR_CMD); }
++
++/* ---- the write lands between the last read and the sleep ---- */
++static spu_context* g_writer;
++static int g_kind;
++static void write_line(void)
++{
++    g_hook = 0;
++    if (g_kind == 0) { do { atomic_op(g_writer, LINE, MFC_GETLLAR_CMD); ++*word(g_writer, 0); } while (atomic_op(g_writer, LINE, MFC_PUTLLC_CMD)); }
++    else if (g_kind == 1) { ++*word(g_writer, 0); atomic_op(g_writer, LINE, MFC_PUTLLUC_CMD); }
++    else { ++*word(g_writer, 0); dma(g_writer, LSA, LINE, 128, MFC_PUT_CMD); }
++}
++static void* write_thread(void* a) { (void)a; write_line(); return 0; }
++static void write_from_a_thread(void)       /* the sleeper's own thread waits here until the write is complete */
++{
++    pthread_t t; g_hook = 0;
++    pthread_create(&t, 0, write_thread, 0); pthread_join(t, 0);
++}
++static void test_write_before_sleep(void)
++{
++    for (g_kind = 0; g_kind < 3; g_kind++) {
++        fresh(); g_writer = &g_ctx[1];
++        s_spin_yield_ns = 0; s_spin_sleep_ns = 0;
++        for (int i = 0; i < 20; i++) {
++            const uint32_t was = *(uint32_t*)(g_guest_mem + LINE);
++            g_hook = write_from_a_thread;
++            const double t0 = ms_now();
++            while (g_hook) atomic_op(&g_ctx[0], LINE, MFC_GETLLAR_CMD);
++            CHECK(ms_now() - t0 < 1000);                                  /* did not sleep through it */
++            CHECK(g_ctx[0].event_status & SPU_EVENT_LR);                  /* the guest's event as before */
++            atomic_op(&g_ctx[0], LINE, MFC_GETLLAR_CMD);
++            CHECK(*word(&g_ctx[0], 0) == was + 1);
++        }
++    }
++}
++
++/* ---- the sleeper waits for its own lock while the write comes; then real sleeps ---- */
++static atomic_int g_stop, g_seen;
++static void* sleeper(void* a)
++{
++    spu_context* c = a;
++    while (!atomic_load(&g_stop)) { atomic_op(c, LINE, MFC_GETLLAR_CMD); atomic_store(&g_seen, (int)*word(c, 0)); }
++    return 0;
++}
++static double g_wake_worst, g_wake_sum;
++static void test_wake(int hold_lock, int n)
++{
++    fresh(); g_writer = &g_ctx[1]; g_kind = 1; s_spin_yield_ns = 0; s_spin_sleep_ns = 0;
++    atomic_store(&g_stop, 0); atomic_store(&g_seen, 0);
++    pthread_t s, w;
++    pthread_create(&s, 0, sleeper, &g_ctx[0]);
++    g_wake_worst = g_wake_sum = 0;
++    for (int i = 1; i <= n; i++) {
++        const int before = atomic_load(&g_sleeps);
++        if (hold_lock) AcquireSRWLockExclusive((SRWLOCK*)&g_ctx[0].ch_wait_lock);
++        while (!hold_lock && atomic_load(&g_sleeps) == before && i == 1) Sleep(0);
++        Sleep(hold_lock ? 1 : 3);
++        *word(g_writer, 0) = (uint32_t)i - 1;
++        const double t0 = ms_now();
++        if (hold_lock) {
++            pthread_create(&w, 0, write_thread, 0);
++            while (__atomic_load_n(&g_ctx[0].resv_valid, __ATOMIC_ACQUIRE) && ms_now() - t0 < 3000) Sleep(0);
++            ReleaseSRWLockExclusive((SRWLOCK*)&g_ctx[0].ch_wait_lock);
++            pthread_join(w, 0);
++        } else write_line();
++        while (atomic_load(&g_seen) != i && ms_now() - t0 < 4000) YieldProcessor();
++        const double d = ms_now() - t0;
++        CHECK(atomic_load(&g_seen) == i && d < 1000);
++        g_wake_sum += d; if (d > g_wake_worst) g_wake_worst = d;
++    }
++    CHECK(atomic_load(&g_sleeps) > 0);
++    atomic_store(&g_stop, 1); write_line();
++    pthread_join(s, 0);
++}
++
++/* ---- what counts as a spin ---- */
++static void test_only_a_spin(void)
++{
++    s_spin_yield_ns = 0; s_spin_sleep_ns = 0; s_spin_limit_ms = 1;
++    fresh(); spin_reads(&g_ctx[0], 40); CHECK(atomic_load(&g_sleeps) > 0);
++    fresh(); for (int i = 0; i < 40; i++) { spin_reads(&g_ctx[0], 6); dma(&g_ctx[0], 0x4000, 0x30000, 128, MFC_GET_CMD); } CHECK(!atomic_load(&g_sleeps));
++    fresh(); for (int i = 0; i < 40; i++) { spin_reads(&g_ctx[0], 6); atomic_op(&g_ctx[0], OTHER, MFC_GETLLAR_CMD); } CHECK(!atomic_load(&g_sleeps));
++    fresh(); g_writer = &g_ctx[1]; g_kind = 1;
++    for (int i = 0; i < 40; i++) { spin_reads(&g_ctx[0], 6); atomic_op(g_writer, LINE, MFC_PUTLLUC_CMD); } CHECK(!atomic_load(&g_sleeps));   /* the same bytes */
++    s_spin_yield_ns = 0; s_spin_sleep_ns = 1000000;
++    fresh(); for (int i = 0; i < 40; i++) { spin_reads(&g_ctx[0], 1); const double t = ms_now(); while (ms_now() - t < 0.1) { } } CHECK(!atomic_load(&g_sleeps));   /* computes between reads */
++    s_spin_on = 0; s_spin_sleep_ns = 0; fresh(); spin_reads(&g_ctx[0], 1000); CHECK(!atomic_load(&g_sleeps)); s_spin_on = 1;
++    s_spin_limit_ms = 5000;
++}
++
++/* ---- the ticket lock ---- */
++static int g_rounds, g_served;                  /* g_served: written by the holder only */
++static atomic_int g_inside, g_wrong;
++static double g_longest[TASKS];
++static void* ticket_task(void* a)
++{
++    spu_context* c = a; const int me = (int)c->spu_id; uint32_t rng = 0x9E3779B9u * (uint32_t)(me + 1);
++    for (int r = 0; r < g_rounds; r++) {
++        uint32_t my;
++        do { atomic_op(c, LINE, MFC_GETLLAR_CMD); my = *word(c, 0); *word(c, 0) = my + 1; } while (atomic_op(c, LINE, MFC_PUTLLC_CMD));
++        const double t0 = ms_now();
++        do atomic_op(c, LINE, MFC_GETLLAR_CMD); while (*word(c, 1) != my);
++        const double d = ms_now() - t0; if (d > g_longest[me]) g_longest[me] = d;
++        if (atomic_fetch_add(&g_inside, 1) || g_served != (int)my) atomic_fetch_add(&g_wrong, 1);
++        g_served++;
++        rng = rng * 1664525u + 1013904223u;
++        if ((rng >> 24) < 6) Sleep((rng >> 16) & 7);                      /* the holder is held up */
++        else for (volatile uint32_t k = (rng >> 20) & 1023; k; k--) { }
++        atomic_fetch_sub(&g_inside, 1);
++        do { atomic_op(c, LINE, MFC_GETLLAR_CMD); ++*word(c, 1); } while (atomic_op(c, LINE, MFC_PUTLLC_CMD));
++    }
++    return 0;
++}
++static double ticket(int on, int rounds)
++{
++    fresh(); s_spin_on = on; s_spin_yield_ns = 100000; s_spin_sleep_ns = 2000000;
++    g_rounds = rounds; g_served = 0; atomic_store(&g_inside, 0); atomic_store(&g_wrong, 0); memset(g_longest, 0, sizeof g_longest);
++    printf("ticket lock, step %s, %d turns each: ", on ? "on" : "off", rounds);   /* first, so that a hang names itself */
++    pthread_t t[TASKS]; const double t0 = ms_now();
++    for (int i = 0; i < TASKS; i++) pthread_create(&t[i], 0, ticket_task, &g_ctx[i]);
++    for (int i = 0; i < TASKS; i++) pthread_join(t[i], 0);
++    const double ms = ms_now() - t0;
++    CHECK(g_served == TASKS * rounds); CHECK(!atomic_load(&g_wrong));
++    CHECK(((uint32_t*)(g_guest_mem + LINE))[0] == (uint32_t)(TASKS * rounds) && ((uint32_t*)(g_guest_mem + LINE))[1] == (uint32_t)(TASKS * rounds));
++    double longest = 0; for (int i = 0; i < TASKS; i++) if (g_longest[i] > longest) longest = g_longest[i];
++    printf("%d SPUs, %d turns in order, %.0f ms = %.2f ms a turn, longest wait %.1f ms, %d sleeps\n", TASKS, g_served, ms, ms / g_served, longest, atomic_load(&g_sleeps));
++    if (on) CHECK(longest < 4000);              /* a lost wake costs the 5 s limit */
++    s_spin_on = 1;
++    return ms;
++}
++
++int main(int argc, char** argv)
++{
++    const int rounds = argc > 1 ? atoi(argv[1]) : 400;
++    setvbuf(stdout, NULL, _IONBF, 0);
++#ifdef _WIN32
++    timeBeginPeriod(1);
++    if (argc > 2) SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)strtoull(argv[2], 0, 16));
++    { double t = ms_now(); for (int i = 0; i < 50; i++) Sleep(1); printf("Sleep(1) takes %.2f ms", (ms_now() - t) / 50);
++      t = ms_now(); for (int i = 0; i < 100000; i++) SwitchToThread(); printf(", SwitchToThread %.0f ns with nobody ready\n", (ms_now() - t) * 10); }
++#endif
++    spu_line_spin_init();
++    CHECK(s_spin_on == 1 && s_spin_yield_ns == 100000 && s_spin_sleep_ns == 2000000 && s_spin_limit_ms == 2);
++    s_spin_limit_ms = 5000;
++    test_write_before_sleep();
++    test_wake(1, 200);
++    test_wake(0, 200); printf("asleep, line written: seen after %.3f ms on average, %.3f at worst\n", g_wake_sum / 200, g_wake_worst);
++    test_only_a_spin();
++    ticket(1, rounds);
++    ticket(0, argc > 2 ? rounds / 20 : rounds);     /* for comparison; with too few cores it takes minutes */
++    printf("test_spu_line_spin: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail != 0;
++}
++
++void ppu_resv_break_store(uint64_t ea)                 { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w)
++{
++    (void)a; (void)v; (void)w;
++}
++unsigned long long ps3_ms_now(void)                    { return 0; }
++uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
++int      g_resv_store_active = 0;
++uint32_t g_barrier_sync_watch = 0;
++
++void (*g_spurs_kernel_hook)(uint32_t) = 0;
++uint32_t g_ydkj_spurs_ctx_ea = 0;
++uint32_t g_ydkj_real_spurs_ea = 0;
++uint32_t g_ydkj_real_taskset_ea = 0;
++uint32_t g_ydkj_real_taskid = 0;
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
++void ydkj_wake_all_event_flags(void)                   { }
++void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d)
++{
++    (void)c; (void)a; (void)b; (void)d;
++}
++
++/* Loader diagnostics and worker publication are outside this fixture. */
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++void spu_thread_publish_ctx(uint32_t tid, void* ctx) { (void)tid; (void)ctx; }
+diff --git a/tools/test_spu_line_spin.py b/tools/test_spu_line_spin.py
+new file mode 100644
+index 00000000..a865e280
+--- /dev/null
++++ b/tools/test_spu_line_spin.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""Build and run runtime/spu/tests/test_spu_line_spin.c: the step for an SPU that spins on an unchanged line.
++   --damage: also against copies of spu_line_spin.h with one line spoilt; the test has to notice each."""
++import os,subprocess,sys,tempfile
++from pathlib import Path
++nt=os.name=='nt'
++root=Path(__file__).resolve().parents[1];spu=root/'runtime/spu'
++common=['spu_drain.c','spu_lockstep.c','spu_coherency.c','spu_workload.c','spurs_policy.c','spurs_job.c','spu_tsp_weak.c','spu_vm_pagemap.c','spurs_policy_blob_weak.c','spu_interp.c']
++DAMAGE={'sleeps without a look at the reservation':('if (__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) && !ctx->stop_request)\n','if (!ctx->stop_request)\n'),
++        'another command does not restart the count':('    t_spin.n = 0;\n','    if (t_spin.n > 60) t_spin.n = 0;\n'),
++        'a gap does not restart the count':('now - s->last > SPU_SPIN_GAP_NS','now - s->last > 100000000u')}
++with tempfile.TemporaryDirectory(prefix='spu-line-spin-') as tmp:
++ tmp=Path(tmp)
++ def build(name,header=None):
++  exe=tmp/(name+('.exe' if nt else ''));src=spu
++  if header is not None:
++   src=tmp/name;(src/'tests').mkdir(parents=True)
++   for f in ('spu_channels.c',):(src/f).write_text((spu/f).read_text(encoding='utf-8').replace('#include "../platform/',f'#include "{(root/"runtime/platform").as_posix()}/'),encoding='utf-8')
++   (src/'spu_line_spin.h').write_text(header,encoding='utf-8');(src/'tests/t.c').write_text((spu/'tests/test_spu_line_spin.c').read_text(encoding='utf-8'),encoding='utf-8')
++  test=src/'tests/t.c' if header is not None else spu/'tests/test_spu_line_spin.c'
++  subprocess.run([os.environ.get('CC','clang' if nt else 'cc'),'-std=gnu17','-O2','-UNDEBUG','-w','-I'+str(root/'include'),'-I'+str(spu),'-I'+str(root/'runtime/platform'),str(test),*[str(spu/c) for c in common],str(root/'runtime/platform/win32_compat.c'),*(['-I'+str(spu/'tests/win32'),'-lws2_32','-lwinmm','-ladvapi32'] if nt else ['-pthread','-lm']),'-o',str(exe)],check=True)
++  return exe
++ def run(exe,*args):
++  env={k:v for k,v in os.environ.items() if not k.startswith('SPU_LINE_SPIN')}
++  try:p=subprocess.run([str(exe),*args],env=env,capture_output=True,text=True,timeout=170)
++  except subprocess.TimeoutExpired as e:return 99,(e.stdout or b'').decode() if isinstance(e.stdout,bytes) else str(e.stdout)
++  return p.returncode,p.stdout+(p.stderr[-600:] if p.returncode else '')
++ bad=0;exe=build('spin')
++ for args in ([],['400','15'],['150','1']) if nt else ([],):          # all cores; 3 cores; one core for 12 SPUs
++  r,out=run(exe,*args);print('cores',args[1] if args else 'all','exit',r);print(out,flush=True);bad|=r!=0
++ if '--damage' in sys.argv:
++  h=(spu/'spu_line_spin.h').read_text(encoding='utf-8')
++  for i,(n,(a,b)) in enumerate(DAMAGE.items()):
++   assert h.count(a)==1,(n,h.count(a))
++   r,out=run(build(f'd{i}',h.replace(a,b)),'20');print(f"damage '{n}':",'noticed' if r else 'NOT NOTICED');bad|=not r
++ print('FAIL' if bad else 'PASS');raise SystemExit(bad)
+-- 
+2.56.1.windows.1
+

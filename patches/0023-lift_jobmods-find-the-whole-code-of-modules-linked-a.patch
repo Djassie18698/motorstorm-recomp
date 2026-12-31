@@ -1,7 +1,7 @@
 From 4743e36e13a246ba07fdef4043d26baadcd34c07 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 21:42:21 +0100
-Subject: [PATCH 23/58] lift_jobmods: find the whole code of modules linked at
+Subject: [PATCH 23/59] lift_jobmods: find the whole code of modules linked at
  their load address
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
