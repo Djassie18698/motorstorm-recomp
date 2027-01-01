@@ -317,14 +317,16 @@ static void derive_vfs_root(const char* eboot)
  * -----------------------------------------------------------------------*/
 /* Switches in the lifted code (SWITCHES in tools/lift.py). MS_FPS60=1: the race runs
  * at 60 pictures a second instead of 30. MS_COMPENSATE=1: the game's clock follows the
- * time a picture really took, so a slow picture does not slow the race down. */
-extern "C" { int ms_fps60, ms_compensate; }
+ * time a picture really took, so a slow picture does not slow the race down.
+ * MS_SHADOWS=0: the game's own switch for shadows is off (a setting of the launcher). */
+extern "C" { int ms_fps60, ms_compensate, ms_no_shadows; }
 
 /* Defaults for runtime switches; a value already in the environment wins. */
 static void title_defaults(void)
 {
     if (const char* v = getenv("MS_FPS60")) ms_fps60 = atoi(v);
     if (const char* v = getenv("MS_COMPENSATE")) ms_compensate = atoi(v);
+    if (const char* v = getenv("MS_SHADOWS")) ms_no_shadows = !strcmp(v, "0");
     static const struct { const char* name; const char* value; } d[] = {
         /* The PPU reads the 64x64 brightness surface back for auto exposure. */
         { "RSX_LAND_TARGETS", "02A30480" },

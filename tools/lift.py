@@ -33,6 +33,9 @@ SWITCHES = {
     0x013030: (0x38C00000, 0x38C00001, "ms_compensate"),  # li r6,0 -> li r6,1  for each of the three clocks
     0x400400: (0x38C00000, 0x38C00001, "ms_compensate"),
     0x40044C: (0x38C00000, 0x38C00001, "ms_compensate"),
+    # ShadowsEnabled(true) in scripts/globalparams.lua: the game stores 0 instead of what the script says. Ten places of the game
+    # read it, so it does not build, cull or draw the shadow map at all.
+    0x3DC7B8: (0x54000FFE, 0x38000000, "ms_no_shadows"),  # srwi r0,r0,31 -> li r0,0
 }
 IMAGES = (("spu_multistream_E4C180", 0xE4C180, 57200), ("spu_havok_E75380", 0xE75380, 124150))
 

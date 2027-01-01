@@ -65,6 +65,7 @@
       "file": [{ "path": "{data}/settings.ini" }],
       "new": {
         "fullscreen": "0",
+        "shadows": "1",
         "key.up": "Up",
         "key.down": "Down",
         "key.left": "Left",
@@ -103,6 +104,28 @@
       ],
       "defaults": {
         "fullscreen": "0"
+      }
+    },
+    {
+      "id": "shadows",
+      "label": "Shadows",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "shadows": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "shadows": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "shadows": "1"
       }
     },
     {
