@@ -69,6 +69,7 @@
         "anisotropy": "0",
         "antialiasing": "0",
         "render_scale": "100",
+        "window": "1280x720",
         "key.up": "Up",
         "key.down": "Down",
         "key.left": "Left",
@@ -234,6 +235,47 @@
       ],
       "defaults": {
         "render_scale": "100"
+      }
+    },
+    {
+      "id": "window",
+      "label": "Window Size",
+      "help": "When not in full screen.",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "1280x720",
+          "set": {
+            "window": "1280x720"
+          }
+        },
+        {
+          "label": "1600x900",
+          "set": {
+            "window": "1600x900"
+          }
+        },
+        {
+          "label": "1920x1080",
+          "set": {
+            "window": "1920x1080"
+          }
+        },
+        {
+          "label": "2560x1440",
+          "set": {
+            "window": "2560x1440"
+          }
+        },
+        {
+          "label": "3840x2160",
+          "set": {
+            "window": "3840x2160"
+          }
+        }
+      ],
+      "defaults": {
+        "window": "1280x720"
       }
     },
     {
