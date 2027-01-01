@@ -66,6 +66,7 @@
       "new": {
         "fullscreen": "0",
         "shadows": "1",
+        "anisotropy": "0",
         "key.up": "Up",
         "key.down": "Down",
         "key.left": "Left",
@@ -126,6 +127,47 @@
       ],
       "defaults": {
         "shadows": "1"
+      }
+    },
+    {
+      "id": "anisotropy",
+      "label": "Anisotropic Filtering",
+      "help": "Sharper ground in the distance.",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "anisotropy": "0"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "anisotropy": "2"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "anisotropy": "4"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "anisotropy": "8"
+          }
+        },
+        {
+          "label": "16x",
+          "set": {
+            "anisotropy": "16"
+          }
+        }
+      ],
+      "defaults": {
+        "anisotropy": "0"
       }
     },
     {

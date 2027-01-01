@@ -20,6 +20,7 @@ static const struct setting {
 } setting[] = {
     { "fullscreen", "0", L"PS3RECOMP_FULLSCREEN", { "0", "1" }, "Full screen: 0 = off, 1 = on. F11 or Alt+Enter also switches it while you play." },
     { "shadows", "1", L"MS_SHADOWS", { "0", "1" }, "Shadows: 1 = on, 0 = off." },
+    { "anisotropy", "0", L"RSX_ANISO", { "0", "2", "4", "8", "16" }, "Anisotropic filtering, sharper ground in the distance: 0 = as the game asks for it, 2, 4, 8 or 16." },
     { "key.up", "Up", NULL, { NULL }, "Keys: letters, digits, F2 to F12, Space, Return, Tab, Backspace, Shift, Ctrl, Alt, Up, Down, Left, Right,\n"
       "; Mouse Left, Mouse Right, Mouse Middle, Mouse 4, Mouse 5. Two keys for one button: key.cross=Z|Space" },
     { "key.down", "Down" }, { "key.left", "Left" }, { "key.right", "Right" },
