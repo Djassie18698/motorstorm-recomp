@@ -9,6 +9,7 @@ YOU NEED
   2. EBOOT.elf, the decrypted program from that disc. RPCS3 (rpcs3.net) makes it: Utilities, Decrypt PS3 Binaries, then choose
      EBOOT.BIN from PS3_GAME\USRDIR. EBOOT.elf appears beside it.
   Windows 10 or 11 (64-bit), a graphics card with Direct3D 12, about 18 GB of free space, and for the setup 3 GB of free memory.
+  The game itself uses about 1.6 GB.
 
 SET UP
   With RecompLauncher: pick both, press Set Up, then Play.
