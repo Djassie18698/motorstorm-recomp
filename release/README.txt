@@ -21,8 +21,8 @@ WHAT WORKS AND WHAT DOES NOT
   All eight tracks were raced on. The menu after a race hides itself after five seconds: the first press only brings it back.
   Not tried yet: most of the later tickets. Expect faults there.
   Speed: races are made for 30 frames a second. The PC it was made on (Ryzen 7 9800X3D, 16 threads) keeps that nearly all the time.
-  Limited to 6 threads it still kept 30 in our tests, and 29 to 30 with 4. A thread of an older processor does less work than one of
-  that PC, so expect less there.
+  Limited to 6 threads it still kept 30 in our tests. Limited to 4 it ran at 29 to 30 on The Grizzly and 23 to 30 at a crowded start
+  of The Mudpool. A thread of an older processor does less work than one of that PC, so expect less there.
   A processor with AVX2 and FMA (most since 2013) is best: without them the game is slower and the sound may have gaps.
 
 CONTROLS AND SETTINGS

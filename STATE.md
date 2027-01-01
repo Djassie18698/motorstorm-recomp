@@ -148,6 +148,19 @@ There is room for 16384 draws now, and a picture that fills any of its tables is
 (make_room in rsx_d3d12_backend.c; RSX_MAX_DRAWS=700 forces parts for a test). The [status] line now ends with "draws lost ..." or
 "not shown ..., longest ... ms" when that happens, and a device that is gone is named with its error code.
 
+Measured with the package 0.5.2-test1 beside 0.5.1 (with only the counter added), the first half minute of each race:
+
+| Race | 0.5.1: pictures stood still in | 0.5.2-test1 | fps of both |
+|---|---|---|---|
+| The Mudpool, 16 threads | 0 of 2 starts | 0 of 5 | 30 |
+| The Mudpool, 6 threads | 2 of 2 (81 and 108 not shown) | 0 of 2 | 30 |
+| The Mudpool, 4 threads | 3 of 6 (46 to 97) | 0 of 7 | 0.5.1 24 to 29, new 23 to 30 |
+| Rockhopper, 16 and 6 threads | 2 of 2 (97 and 92) | 0 of 2 | 30 |
+
+Ten of the 16 new starts went over 4096 draws by the window title, up to 4602. On 4 threads the new one is not slower at the same number
+of draws: above 3000 draws a picture 27.2 fps before and 27.1 after (4 starts each), 16.5 and 16.7 ms of the drawing thread. Crowded pictures
+take longer there because everything in them is drawn now (4000 draws and more: 23 to 25 fps). Memory is the same within the spread.
+
 The log itself stopped at 1.8 MB, [status] lines included. Since then those lines, a failed Present and a crash have a reserve of
 their own (release/log.h); tools/dev/logtest.py tests that. Below 2 MB in all, which is what RecompLauncher sends.
 
