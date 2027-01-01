@@ -1,7 +1,7 @@
 From 7357518aa46e10087a88ff3f676aa449c52e69ee Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 04:55:51 +0100
-Subject: [PATCH 33/66] rsx: indexed batches keep their vertex list and
+Subject: [PATCH 33/70] rsx: indexed batches keep their vertex list and
  triangles between frames
 
 Numbering the vertices of an indexed batch and turning its strips into a list

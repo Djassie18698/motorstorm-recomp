@@ -1,0 +1,206 @@
+From f4889bc788fd78b3983345d9b9c968c7b13d55f5 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 09:49:55 +0100
+Subject: [PATCH 67/70] D3D12: one helper for the mapped upload buffers,
+ RSX_UPLOAD_MEM picks their memory
+
+With Resizable BAR NVIDIA's driver puts UPLOAD heaps in the card's own memory; in its saving states the drawing thread fills them at half the speed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 75 +++++++++++++++++-----------------
+ 1 file changed, 37 insertions(+), 38 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 37bf3487..4c036ad7 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1014,6 +1014,34 @@ static int d3d12_vsync_off(void)
+     return off;
+ }
+ 
++/* A mapped buffer the processor fills and the card reads. On a PC with Resizable BAR NVIDIA's driver puts an
++ * UPLOAD heap, and a write-combined one in L0 too, in the card's own memory. Writing there goes at the pace of that
++ * memory: in the card's saving states (P5, P8: a light game) filling MotorStorm's vertices took twice the time.
++ * CPU-cached L0 stays in the PC's memory. RSX_UPLOAD_MEM: 0 = UPLOAD, 1 = write-combined L0, 2 = CPU-cached L0. */
++static HRESULT upload_buffer(const D3D12_RESOURCE_DESC* bd, ID3D12Resource** out)
++{
++    static int kind = -1;
++    if (kind < 0) {
++        const char* e = getenv("RSX_UPLOAD_MEM");
++        kind = e && *e >= '0' && *e <= '2' ? *e - '0' : 0;
++        fprintf(stderr, "[D3D12] upload buffers: %s%c", kind == 2 ? "CPU-cached, in the PC's memory" : kind ? "write-combined L0" : "UPLOAD heap", 10);
++    }
++    D3D12_HEAP_PROPERTIES hp = {0};
++    *out = NULL;
++    if (kind) {
++        hp.Type = D3D12_HEAP_TYPE_CUSTOM;
++        hp.CPUPageProperty = kind == 2 ? D3D12_CPU_PAGE_PROPERTY_WRITE_BACK : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
++        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
++        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, bd,
++                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)out))) return S_OK;
++        *out = NULL;
++        memset(&hp, 0, sizeof hp);
++    }
++    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
++    return s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, bd,
++        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)out);
++}
++
+ /* One more buffer of vertex constant slots for a half. 0 = there are VP_CB_CHUNKS, or no memory. */
+ static int vp_cb_grow(u32 half)
+ {
+@@ -1681,7 +1709,6 @@ static int init_d3d12(u32 width, u32 height)
+         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
+ 
+         /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
+-        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+         D3D12_RESOURCE_DESC bd = {0};
+         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+         bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+@@ -1700,17 +1727,13 @@ static int init_d3d12(u32 width, u32 height)
+          * MAX_VERTICES * 256 * 2 bytes and grows fast. */
+         fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
+                 (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
+-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_vb)))
+             s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
+         else
+             fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
+ 
+         bd.Width = (u64)VP_MAX_INDICES * 4 * 2;   /* u32 indices, x2 parity */
+-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.vp_ib)))
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_ib)))
+             s_d3d.vp_ib->lpVtbl->Map(s_d3d.vp_ib, 0, &nr, &s_d3d.vp_ib_mapped);
+         else
+             fprintf(stderr, "[VPIB] allocation failed -- indexed draws are expanded to lists%c", 10);
+@@ -1724,9 +1747,7 @@ static int init_d3d12(u32 width, u32 height)
+         s_d3d.vp_cb_last = -1;
+ 
+         bd.Width = (u64)VP_FPCB_BYTES * 2;  /* the draws' FP constants (b1), x2 parity */
+-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb)))
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_fpcb)))
+             s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+ 
+         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
+@@ -1886,15 +1907,13 @@ static void up_ready(void)
+     static int failed;
+     for (int i = 0; i < UP_N && !failed; i++) {
+         if (!s_up[i].res) {
+-            D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+             D3D12_RESOURCE_DESC bd = {0};
+             D3D12_RANGE nr = {0, 0};
+             void* p = NULL;
+             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+             bd.Width = UP_BYTES; bd.Height = 1; bd.DepthOrArraySize = 1;
+             bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-            if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+-                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&s_up[i].res))) { s_up[i].res = NULL; failed = 1; return; }
++            if (FAILED(upload_buffer(&bd, &s_up[i].res))) { s_up[i].res = NULL; failed = 1; return; }
+             if (FAILED(s_up[i].res->lpVtbl->Map(s_up[i].res, 0, &nr, &p)) || !p) {
+                 s_up[i].res->lpVtbl->Release(s_up[i].res); s_up[i].res = NULL; failed = 1; return;
+             }
+@@ -3906,17 +3925,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+     const u64 up_bytes = (u64)face_up * (cube ? 6 : 1);
+     const u32 fi = s_d3d.frame_index;
+     if (!s_d3d.tex_ring) {
+-        D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+         D3D12_RESOURCE_DESC bd = {0};
+         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+         bd.Width = (u64)TEX_RING_PART * FRAME_COUNT;
+         bd.Height = 1; bd.DepthOrArraySize = 1;
+         bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+         void* rp = NULL; D3D12_RANGE nr0 = {0, 0};
+-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(
+-                s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+-                D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.tex_ring))) {
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.tex_ring))) {
+             if (SUCCEEDED(s_d3d.tex_ring->lpVtbl->Map(s_d3d.tex_ring, 0, &nr0, &rp)) && rp)
+                 s_d3d.tex_ring_ptr = (u8*)rp;
+             else { s_d3d.tex_ring->lpVtbl->Release(s_d3d.tex_ring); s_d3d.tex_ring = NULL; }
+@@ -3937,16 +3952,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+         u64 at = (s_tex_more_used + 511u) & ~(u64)511u;
+         if (!s_tex_more || at + up_bytes > s_tex_more_size) {
+             ID3D12Resource* more = NULL; void* mp = NULL; D3D12_RANGE nr0 = {0, 0};
+-            D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+             D3D12_RESOURCE_DESC bd = {0};
+             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+             bd.Width = up_bytes > TEX_RING_PART ? up_bytes : TEX_RING_PART;
+             bd.Height = 1; bd.DepthOrArraySize = 1;
+             bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-            if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+-                    s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+-                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                    &IID_ID3D12Resource, (void**)&more)))
++            if (FAILED(upload_buffer(&bd, &more)))
+                 return -1;
+             retire(more);       /* goes when this picture is through the GPU */
+             if (FAILED(more->lpVtbl->Map(more, 0, &nr0, &mp)) || !mp) return -1;
+@@ -4766,7 +4777,6 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+             u64 up_at = 0;
+             u8* mp = up_take((u64)pitch * h, &up, &up_at);
+             if (!mp) {          /* a buffer of its own, for this picture */
+-                D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+                 D3D12_RESOURCE_DESC bd = {0};
+                 D3D12_RANGE nr = {0,0};
+                 void* m = NULL;
+@@ -4775,10 +4785,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+                 bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+                 bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                 up_at = 0;
+-                if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(
+-                        s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+-                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                        &IID_ID3D12Resource, (void**)&up))) {
++                if (SUCCEEDED(upload_buffer(&bd, &up))) {
+                     retire(up);
+                     if (SUCCEEDED(up->lpVtbl->Map(up, 0, &nr, &m))) mp = (u8*)m;
+                 }
+@@ -5531,17 +5538,13 @@ static void guest_fb_present(u32 fi)
+         if (!e || sscanf(e, "%i,%u,%u,%u", &a, &b, &c, &d) != 4 || !b || !c) return;
+         off = a; gw = b; gh = c; gpitch = d;
+         up_pitch = (gw * 4u + 255u) & ~255u;      /* D3D12 wants 256-byte rows */
+-        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+         D3D12_RESOURCE_DESC bd = {0};
+         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+         bd.Width  = (u64)up_pitch * gh; bd.Height = 1;
+         bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+         bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+-                s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+-                D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&up)))
++        if (FAILED(upload_buffer(&bd, &up)))
+             up = NULL;
+         fprintf(stderr, "[GUESTFB] presenting guest 0x%08X %ux%u pitch %u -> backbuffer%c",
+                 off, gw, gh, gpitch, 10);
+@@ -5630,17 +5633,13 @@ static void scanout_auto_present(u32 fi)
+     static u32 up_w = 0, up_h = 0;
+     if (!up || up_w != gw || up_h != gh) {
+         if (up) { up->lpVtbl->Release(up); up = NULL; }
+-        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+         D3D12_RESOURCE_DESC bd = {0};
+         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+         bd.Width  = (u64)up_pitch * gh; bd.Height = 1;
+         bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+         bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+-                s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+-                D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&up)))
++        if (FAILED(upload_buffer(&bd, &up)))
+             return;
+         up_w = gw; up_h = gh;
+     }
+-- 
+2.56.1.windows.1
+

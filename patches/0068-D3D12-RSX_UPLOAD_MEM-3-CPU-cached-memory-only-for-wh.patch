@@ -1,0 +1,125 @@
+From 5ab8d6505e97551e00f03703cce595e95d43c8de Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:30:53 +0100
+Subject: [PATCH 68/70] D3D12: RSX_UPLOAD_MEM=3, CPU-cached memory only for
+ what every draw fills
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c | 31 ++++++++++++++++---------------
+ 1 file changed, 16 insertions(+), 15 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 4c036ad7..bc1c0bf5 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1017,20 +1017,21 @@ static int d3d12_vsync_off(void)
+ /* A mapped buffer the processor fills and the card reads. On a PC with Resizable BAR NVIDIA's driver puts an
+  * UPLOAD heap, and a write-combined one in L0 too, in the card's own memory. Writing there goes at the pace of that
+  * memory: in the card's saving states (P5, P8: a light game) filling MotorStorm's vertices took twice the time.
+- * CPU-cached L0 stays in the PC's memory. RSX_UPLOAD_MEM: 0 = UPLOAD, 1 = write-combined L0, 2 = CPU-cached L0. */
+-static HRESULT upload_buffer(const D3D12_RESOURCE_DESC* bd, ID3D12Resource** out)
++ * CPU-cached L0 stays in the PC's memory. RSX_UPLOAD_MEM: 0 = UPLOAD, 1 = write-combined L0, 2 = CPU-cached L0,
++ * 3 = CPU-cached for what every draw fills (vertices, indices, constants), UPLOAD for textures and targets. */
++static HRESULT upload_buffer(const D3D12_RESOURCE_DESC* bd, ID3D12Resource** out, int every_draw)
+ {
+     static int kind = -1;
+     if (kind < 0) {
+         const char* e = getenv("RSX_UPLOAD_MEM");
+-        kind = e && *e >= '0' && *e <= '2' ? *e - '0' : 0;
+-        fprintf(stderr, "[D3D12] upload buffers: %s%c", kind == 2 ? "CPU-cached, in the PC's memory" : kind ? "write-combined L0" : "UPLOAD heap", 10);
++        kind = e && *e >= '0' && *e <= '3' ? *e - '0' : 0;
++        fprintf(stderr, "[D3D12] upload buffers: %s%c", kind == 3 ? "CPU-cached for vertices, indices and constants" : kind == 2 ? "CPU-cached, in the PC's memory" : kind ? "write-combined L0" : "UPLOAD heap", 10);
+     }
+     D3D12_HEAP_PROPERTIES hp = {0};
+     *out = NULL;
+-    if (kind) {
++    if (kind && (kind != 3 || every_draw)) {
+         hp.Type = D3D12_HEAP_TYPE_CUSTOM;
+-        hp.CPUPageProperty = kind == 2 ? D3D12_CPU_PAGE_PROPERTY_WRITE_BACK : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
++        hp.CPUPageProperty = kind >= 2 ? D3D12_CPU_PAGE_PROPERTY_WRITE_BACK : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+         hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+         if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, bd,
+                 D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)out))) return S_OK;
+@@ -1727,13 +1728,13 @@ static int init_d3d12(u32 width, u32 height)
+          * MAX_VERTICES * 256 * 2 bytes and grows fast. */
+         fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
+                 (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
+-        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_vb)))
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_vb, 1)))
+             s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
+         else
+             fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
+ 
+         bd.Width = (u64)VP_MAX_INDICES * 4 * 2;   /* u32 indices, x2 parity */
+-        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_ib)))
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_ib, 1)))
+             s_d3d.vp_ib->lpVtbl->Map(s_d3d.vp_ib, 0, &nr, &s_d3d.vp_ib_mapped);
+         else
+             fprintf(stderr, "[VPIB] allocation failed -- indexed draws are expanded to lists%c", 10);
+@@ -1747,7 +1748,7 @@ static int init_d3d12(u32 width, u32 height)
+         s_d3d.vp_cb_last = -1;
+ 
+         bd.Width = (u64)VP_FPCB_BYTES * 2;  /* the draws' FP constants (b1), x2 parity */
+-        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_fpcb)))
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_fpcb, 1)))
+             s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+ 
+         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
+@@ -1913,7 +1914,7 @@ static void up_ready(void)
+             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+             bd.Width = UP_BYTES; bd.Height = 1; bd.DepthOrArraySize = 1;
+             bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-            if (FAILED(upload_buffer(&bd, &s_up[i].res))) { s_up[i].res = NULL; failed = 1; return; }
++            if (FAILED(upload_buffer(&bd, &s_up[i].res, 0))) { s_up[i].res = NULL; failed = 1; return; }
+             if (FAILED(s_up[i].res->lpVtbl->Map(s_up[i].res, 0, &nr, &p)) || !p) {
+                 s_up[i].res->lpVtbl->Release(s_up[i].res); s_up[i].res = NULL; failed = 1; return;
+             }
+@@ -3931,7 +3932,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+         bd.Height = 1; bd.DepthOrArraySize = 1;
+         bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+         void* rp = NULL; D3D12_RANGE nr0 = {0, 0};
+-        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.tex_ring))) {
++        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.tex_ring, 0))) {
+             if (SUCCEEDED(s_d3d.tex_ring->lpVtbl->Map(s_d3d.tex_ring, 0, &nr0, &rp)) && rp)
+                 s_d3d.tex_ring_ptr = (u8*)rp;
+             else { s_d3d.tex_ring->lpVtbl->Release(s_d3d.tex_ring); s_d3d.tex_ring = NULL; }
+@@ -3957,7 +3958,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+             bd.Width = up_bytes > TEX_RING_PART ? up_bytes : TEX_RING_PART;
+             bd.Height = 1; bd.DepthOrArraySize = 1;
+             bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-            if (FAILED(upload_buffer(&bd, &more)))
++            if (FAILED(upload_buffer(&bd, &more, 0)))
+                 return -1;
+             retire(more);       /* goes when this picture is through the GPU */
+             if (FAILED(more->lpVtbl->Map(more, 0, &nr0, &mp)) || !mp) return -1;
+@@ -4785,7 +4786,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+                 bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+                 bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                 up_at = 0;
+-                if (SUCCEEDED(upload_buffer(&bd, &up))) {
++                if (SUCCEEDED(upload_buffer(&bd, &up, 0))) {
+                     retire(up);
+                     if (SUCCEEDED(up->lpVtbl->Map(up, 0, &nr, &m))) mp = (u8*)m;
+                 }
+@@ -5544,7 +5545,7 @@ static void guest_fb_present(u32 fi)
+         bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+         bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-        if (FAILED(upload_buffer(&bd, &up)))
++        if (FAILED(upload_buffer(&bd, &up, 0)))
+             up = NULL;
+         fprintf(stderr, "[GUESTFB] presenting guest 0x%08X %ux%u pitch %u -> backbuffer%c",
+                 off, gw, gh, gpitch, 10);
+@@ -5639,7 +5640,7 @@ static void scanout_auto_present(u32 fi)
+         bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+         bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-        if (FAILED(upload_buffer(&bd, &up)))
++        if (FAILED(upload_buffer(&bd, &up, 0)))
+             return;
+         up_w = gw; up_h = gh;
+     }
+-- 
+2.56.1.windows.1
+

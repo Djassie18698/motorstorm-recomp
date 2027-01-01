@@ -1,7 +1,7 @@
 From bede2f90bb0537b6efc8a7efa09e5a7a9e30fa47 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 05:47:55 +0100
-Subject: [PATCH 64/66] D3D12: room for 16384 draws in a picture, and no lost
+Subject: [PATCH 64/70] D3D12: room for 16384 draws in a picture, and no lost
  end when a table is full
 
 The list of draws was 4096 long and dropped what came after without a word. A

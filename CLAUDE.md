@@ -4,7 +4,8 @@ A static recompilation: the game's PS3 program is translated to C/C++ and built 
 ps3recomp toolkit. Read `STATE.md` next: what works, what does not, how to build, test and measure, and why each fix was made.
 `PLAN.md` is the original plan, `README.md` is for players.
 
-Repository: https://github.com/Djassie18698/motorstorm-recomp. Latest release: v0.5.1 (1 January 2027).
+Repository: https://github.com/Djassie18698/motorstorm-recomp. Latest release: v0.5.3 (January 2027). 0.5.2 was packed and tested but not put online; 0.5.3 has
+everything of it.
 
 ## Rules
 
@@ -48,7 +49,7 @@ with clang-cl, CMake, Ninja, ffmpeg and a Python environment in `.venv` are need
     sh tools/dev/tk.sh NAME TICKET RACE SECS another ticket (needs a save with all tickets in build/sv/all)
     NOPROF=1 sh tools/dev/bench.sh NAME      frame rate and missing sound in a race
     sh tools/dev/bench.sh NAME               the same with a profile of the sound and drawing threads (this slows the sound)
-    tools\dev\ttv.bat                        the toolkit's 60 tests
+    tools\dev\ttv.bat                        the toolkit's 61 tests
     python tools\dev\logtest.py              the launcher's log: what it keeps when it gets full (in the environment of tools\env.bat)
 
 Several scripts in `tools/dev` have this PC's paths in them (`I:\Recomps\MotorStorm`, the toolchains): change those on another PC.
@@ -61,8 +62,8 @@ pictures, then `gh release create`.
 
 ## Next, in this order
 
-1. **Older processors with 4 or 6 threads** (i5-8400, i5-9600K, Ryzen 5 5600): 0.5.1 keeps 30 with 6 threads of the development PC, but
-   a real one is slower for each thread. Ask players for the log of 0.5.1. Next gains, on toolkit branches, not raced yet: cheaper calls
+1. **Older processors with 4 or 6 threads** (i5-8400, i5-9600K, Ryzen 5 5600): 0.5.3 keeps 30 with 6 threads of the development PC and
+   27 to 29 with 4, but a real one is slower for each thread. Ask players for the log of 0.5.3. Next gains, on toolkit branches, not raced yet: cheaper calls
    in the PPU code, careful waits for the other short locks, a native particle routine, a profile-guided build. Measure only builds made
    with the package's compiler (llvm-mingw), and test with affinity 0x555 and 0x55.
 2. **Toolkit commit eba74648** (branch `motorstorm-dark`, not merged): each vehicle's rendered reflection cube is read as a cube. Ran

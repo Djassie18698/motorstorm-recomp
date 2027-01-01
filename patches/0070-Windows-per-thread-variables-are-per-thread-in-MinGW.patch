@@ -1,0 +1,211 @@
+From 49d74547555b701e9057458f7379fd5dd16abd62 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 21:00:55 +0100
+Subject: [PATCH 70/70] Windows: per-thread variables are per thread in MinGW
+ builds too
+
+MinGW compilers skip __declspec(thread) with only a warning, and every thread
+then shares the variable. Three places had it: the timer behind
+sys_timer_usleep with PS3_USLEEP_WAIT_US, the timer of the signalled flip wait,
+and the fault retry count of vm_watch. They use _Thread_local now, and a MinGW
+clang stops at an attribute it does not know.
+
+test_usleep_timer: six threads that sleep at the same time. With llvm-mingw the
+old code stopped for good after 2395 of 2400 sleeps, because the shared timer
+wakes one waiter; now all of them end, none too early.
+
+The sync primitive tests also link with llvm-mingw now: it skips the linker
+pragma that names a fallback in sys_semaphore.c.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                        |  6 +++++
+ libs/video/cellGcmSys.c               |  2 +-
+ libs/video/tests/test_gcm_flip_wait.c |  2 +-
+ runtime/memory/vm_watch.c             |  9 ++-----
+ runtime/syscalls/sys_timer.c          |  2 +-
+ tests/sync_stress/CMakeLists.txt      |  6 +++++
+ tests/sync_stress/main.c              |  4 +--
+ tests/syscalls/CMakeLists.txt         |  9 +++++++
+ tests/syscalls/test_usleep_timer.c    | 37 +++++++++++++++++++++++++++
+ 9 files changed, 65 insertions(+), 12 deletions(-)
+ create mode 100644 tests/syscalls/test_usleep_timer.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 292ed45e..e6332fd3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -440,6 +440,12 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+     # PRIVATE: lifted PPU code makes every guest access a volatile move and
+     # carries its own fences.
+     if(WIN32 AND NOT MSVC)
++        # MinGW ignores __declspec(thread) with only a warning, and every thread
++        # then shares the variable. Write _Thread_local; this stops the other.
++        check_c_compiler_flag(-Werror=unknown-attributes PS3RECOMP_HAS_WERROR_ATTRIBUTES)
++        if(PS3RECOMP_HAS_WERROR_ATTRIBUTES)
++            target_compile_options(ps3recomp_runtime PRIVATE -Werror=unknown-attributes)
++        endif()
+         check_c_compiler_flag(-fms-volatile PS3RECOMP_HAS_MS_VOLATILE)
+         if(PS3RECOMP_HAS_MS_VOLATILE)
+             set(PS3RECOMP_VOLATILE_ORDER -fms-volatile)
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 06d5ee15..74e0b2fa 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1131,7 +1131,7 @@ static int gcm_wait_flip_signalled(void)
+         if (e && InterlockedCompareExchangePointer((PVOID volatile*)&s_flip_wait_ev, e, NULL) != NULL) CloseHandle(e);
+         if (!s_flip_wait_ev) return 0;
+     }
+-    static __declspec(thread) HANDLE timer; static __declspec(thread) int tried;
++    static _Thread_local HANDLE timer; static _Thread_local int tried;   /* MinGW ignores __declspec(thread) */
+     if (!tried) { tried = 1; timer = CreateWaitableTimerExW(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS); }
+ 
+     const u64 t0 = get_timestamp_ns();
+diff --git a/libs/video/tests/test_gcm_flip_wait.c b/libs/video/tests/test_gcm_flip_wait.c
+index d16ca1d5..701e5c2c 100644
+--- a/libs/video/tests/test_gcm_flip_wait.c
++++ b/libs/video/tests/test_gcm_flip_wait.c
+@@ -53,7 +53,7 @@ static void callback(uint32_t opd, uint64_t a, uint64_t b, uint64_t c,
+ }
+ static void sleep_us(unsigned us)
+ {
+-    static __declspec(thread) HANDLE t;
++    static _Thread_local HANDLE t;
+     if (!t) t = CreateWaitableTimerExW(NULL, NULL, 0x2, TIMER_ALL_ACCESS);
+     LARGE_INTEGER d; d.QuadPart = -(LONGLONG)us * 10 - 1;
+     SetWaitableTimer(t, &d, 0, NULL, NULL, FALSE); WaitForSingleObject(t, INFINITE);
+diff --git a/runtime/memory/vm_watch.c b/runtime/memory/vm_watch.c
+index cf8c3fb1..6eebe183 100644
+--- a/runtime/memory/vm_watch.c
++++ b/runtime/memory/vm_watch.c
+@@ -175,13 +175,8 @@ static void wait_not_busy(size_t p)
+     }
+ }
+ 
+-#ifdef _WIN32
+-static __declspec(thread) uintptr_t t_last_fault;
+-static __declspec(thread) unsigned t_retries;
+-#else
+-static __thread uintptr_t t_last_fault;
+-static __thread unsigned t_retries;
+-#endif
++static _Thread_local uintptr_t t_last_fault;   /* MinGW ignores __declspec(thread) */
++static _Thread_local unsigned t_retries;
+ 
+ /* Whether a write fault at host address `at` was ours (the write may retry). */
+ static int claim(uintptr_t at)
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index e34f133a..0d4616f2 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -304,7 +304,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+ #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+ #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+ #endif
+-            static __declspec(thread) HANDLE t_timer;
++            static _Thread_local HANDLE t_timer;   /* MinGW ignores __declspec(thread) */
+             if (!t_timer)
+                 t_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                  TIMER_ALL_ACCESS);
+diff --git a/tests/sync_stress/CMakeLists.txt b/tests/sync_stress/CMakeLists.txt
+index e5f1206c..426a09e8 100644
+--- a/tests/sync_stress/CMakeLists.txt
++++ b/tests/sync_stress/CMakeLists.txt
+@@ -50,6 +50,12 @@ if(NOT DEFINED RUNTIME_SYNC_DIR)
+     set(RUNTIME_SYNC_DIR "${PS3RECOMP_TREE_ROOT}/runtime/syscalls")
+ endif()
+ 
++if(MINGW AND CMAKE_C_COMPILER_ID MATCHES "Clang")
++    # sys_semaphore.c names its fallback for a program without cellGcmSys.c in a
++    # linker pragma, which MinGW compilers skip. The same words for lld.
++    add_link_options("-Wl,-Xlink=/alternatename:ppu_gcm_wait_pump=ppu_gcm_wait_pump_absent")
++endif()
++
+ add_executable(sync_stress
+     main.c
+     test_shims.c
+diff --git a/tests/sync_stress/main.c b/tests/sync_stress/main.c
+index 46a3ca2b..8649b5a1 100644
+--- a/tests/sync_stress/main.c
++++ b/tests/sync_stress/main.c
+@@ -16,7 +16,7 @@
+ /* Win32 threads and interlocked ops on every host: a passthrough to
+  * <windows.h> on Windows, the runtime's own shim elsewhere. */
+ #include "../../runtime/platform/win32_compat.h"
+-#include "../../runtime/platform/msvc_compat.h"   /* __declspec(thread), __stdcall */
++#include "../../runtime/platform/msvc_compat.h"   /* __stdcall */
+ #ifdef _WIN32
+ #include <process.h>
+ #endif
+@@ -62,7 +62,7 @@ static uint32_t guest_alloc(uint32_t size)
+ /* Per-host-thread guest thread id (the runtime keys mutex ownership / cond
+  * ownership checks off ppu_context.thread_id, and sys_cond.c / sys_semaphore.c
+  * / sys_event.c's diagnostic levers key off yz_thread_current_id()). */
+-static __declspec(thread) uint32_t t_tid = 0;
++static _Thread_local uint32_t t_tid = 0;
+ uint32_t yz_thread_current_id(void) { return t_tid; }
+ 
+ static LONG volatile g_next_tid = 1;
+diff --git a/tests/syscalls/CMakeLists.txt b/tests/syscalls/CMakeLists.txt
+index 50c22ad7..5ebde297 100644
+--- a/tests/syscalls/CMakeLists.txt
++++ b/tests/syscalls/CMakeLists.txt
+@@ -102,3 +102,12 @@ set_tests_properties(ppu_thread_join PROPERTIES
+     LABELS "runtime;syscalls"
+     TIMEOUT 120
+ )
++
++if(WIN32)
++    # One timer per thread behind sys_timer_usleep, whatever the compiler.
++    add_executable(test_usleep_timer test_usleep_timer.c "${PS3RECOMP_ROOT}/runtime/syscalls/sys_timer.c")
++    target_include_directories(test_usleep_timer PRIVATE
++        "${PS3RECOMP_ROOT}/runtime/syscalls" "${PS3RECOMP_ROOT}/runtime" "${PS3RECOMP_ROOT}/include")
++    add_test(NAME usleep_timer COMMAND test_usleep_timer)
++    set_tests_properties(usleep_timer PROPERTIES LABELS "runtime;syscalls" TIMEOUT 60)
++endif()
+diff --git a/tests/syscalls/test_usleep_timer.c b/tests/syscalls/test_usleep_timer.c
+new file mode 100644
+index 00000000..a9d54dc5
+--- /dev/null
++++ b/tests/syscalls/test_usleep_timer.c
+@@ -0,0 +1,37 @@
++/* sys_timer_usleep with PS3_USLEEP_WAIT_US (Windows): every thread waits on a
++ * timer of its own. Shared by all threads, as in a MinGW build that ignored
++ * __declspec(thread), a wait ended by another thread's time, or never: the
++ * timer's signal wakes one waiter. */
++#include <windows.h>
++#include <process.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "sys_timer.h"
++
++uint8_t* vm_base;
++void ppu_log_host_chain(const char* t) { (void)t; }
++void ppu_thread_note_block(uint64_t tid) { (void)tid; }
++unsigned long long ps3_qpc_us(void) { return 0; }
++int sys_event_queue_push_periodic_by_id(void) { return 0; }
++
++enum { THREADS = 6, SLEEPS = 400 };
++static volatile LONG s_early, s_done;
++static double us(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return 1e6 * (double)t.QuadPart / (double)f.QuadPart; }
++static unsigned __stdcall sleeper(void* a)
++{
++    ppu_context* c = calloc(1, sizeof *c); const unsigned want = 400u + 90u * (unsigned)(uintptr_t)a;
++    for (int i = 0; i < SLEEPS; i++) {
++        c->gpr[3] = want; const double t0 = us(); sys_timer_usleep(c);
++        if (us() - t0 < want * 0.9) InterlockedIncrement(&s_early);
++        InterlockedIncrement(&s_done);
++    }
++    free(c); return 0;
++}
++int main(void)
++{
++    _putenv_s("PS3_USLEEP_WAIT_US", "1"); freopen("NUL", "w", stderr);
++    HANDLE h[THREADS]; for (int i = 0; i < THREADS; i++) h[i] = (HANDLE)_beginthreadex(0, 0, sleeper, (void*)(uintptr_t)i, 0, 0);
++    const int hung = WaitForMultipleObjects(THREADS, h, TRUE, 20000) == WAIT_TIMEOUT, bad = hung || s_early;
++    printf("%ld of %d sleeps done%s, %ld too short\n%s\n", s_done, THREADS * SLEEPS, hung ? ", then no thread woke any more" : "", s_early, bad ? "FAIL" : "PASS");
++    fflush(stdout); _exit(bad);
++}
+-- 
+2.56.1.windows.1
+

@@ -1,7 +1,7 @@
 From e5a431c607d467bf08b398bf0ae6d1b00f2829c1 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 16:36:52 +0100
-Subject: [PATCH 18/66] d3d12: borderless full screen (F11, Alt+Enter,
+Subject: [PATCH 18/70] d3d12: borderless full screen (F11, Alt+Enter,
  PS3RECOMP_FULLSCREEN), and the picture keeps its shape
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

@@ -137,6 +137,34 @@ seconds of a race, clearly less than this PC on 6 threads, so 30 there is not a 
 The index buffer of a frame was full (2,097,152; Dust Devil needs up to 2.4 million). Draws then took a path that cannot carry
 strips across batches. VP_MAX_INDICES is now 1 << 23, and the log says "index buffer full" if it ever happens again.
 
+## Version 0.5.3, 1 January
+
+0.5.2 was packed and tested but not put online. 0.5.3 has everything of it (next section) and three changes, each with a switch back:
+
+| Change | In release/launcher.c | As before |
+|---|---|---|
+| What the draws use is kept in the PC's own memory (CPU-cached upload buffers) | RSX_UPLOAD_MEM=2 | 0 |
+| The sound threads really sleep their waits of 150 us and more | PS3_USLEEP_WAIT_US=150 | 0 |
+| A draw that samples its own target reads a copy of it: mud on the screen | on by itself | RSX_SELF_COPY=0 |
+
+- **Upload memory.** With Resizable BAR the driver puts upload heaps in the card's own memory. While the card saved power (P8, P5) the drawing
+  thread then took much longer; why is not known. The Mudpool, card left alone, lowest 5 seconds of each start: with 0 26.8 and 27.8 fps (16
+  threads), 22.8 and 26.6 (6 threads); with 2 29.8 or more in 6 of 6. RSX_UPLOAD_MEM=3 keeps only vertices, indices and constants in the PC's
+  memory: as fast, 130 to 240 MB less, but it had single long pictures 2 did not have. Cost of 2: about 1,600 MB of the PC's memory in use
+  instead of 800, and 400 MB of the card's instead of 1,200. A card without Resizable BAR is untested.
+- **Short sleeps.** The Mudpool, two starts each, on / off, above 3,000 draws: 6 threads 30 / 30 fps and 98 / 122 ms of processor time a
+  picture; 4 threads 29.6 and 28.8 / 26.7 and 27.0 fps, 102 / 132 ms. Gaps in the sound the same. The first package with it stood still in
+  the menu, without sound: the timer was kept in `__declspec(thread)`, which MinGW clang ignores with only a warning, so all threads shared
+  one. Write `_Thread_local`. The library build and the player's build now stop at an unknown attribute; for that setup.py compiles with
+  `-Wno-everything -Werror=unknown-attributes`, because `-w` silences the error too.
+- **Mud.** RSX_TEST_STAMP=2AE1080:90 puts test patches on the screen every 90 pictures (in a picture drawn in parts only now and then, because
+  the count goes up with every part).
+- The package: one start on each of the eight tracks at 29.4 to 30.0 fps per 5 s, nothing lost; 17 starts on The Mudpool and Rockhopper in which
+  no picture stood still; update over 0.5.1 and 0.5.2 with the saves kept. Single long pictures are left: 163 ms once on 4 threads, 124 ms
+  once on Coyote Rage, cause open (perhaps the test driver, which rewrites its control file 40 times a second).
+- Not tested: sound by ear, full screen, a real controller, a race to the finish, AMD and Intel cards in a race (the toolkit's pixel tests pass on
+  AMD graphics), a PC without AVX2, a really old PC.
+
 ## The picture stood still while the game went on (fixed in 0.5.2)
 
 A picture had room for 4096 draws. What came after them was dropped without a word: first the instruments, then the draw that
@@ -163,7 +191,7 @@ take longer there because everything in them is drawn now (4000 draws and more: 
 
 **Slower while the PC is in use.** All starts in that table ran while the screen of the development PC was locked. While the PC was in use, the
 busiest seconds on The Mudpool went down to about 25 frames a second with 16 threads and about 20 with 6; while nobody used it they stayed
-at 30. Version 0.5.1 did the same. On our PC this happens when the graphics card goes into its power saving state; we are working on a fix.
+at 30. Version 0.5.1 did the same. On our PC this happens when the graphics card goes into its power saving state; fixed in 0.5.3, see above.
 Measured with PERF=1 on 16 threads, two starts each, in turns: card left alone (P8 and P5, memory at 405 to 810 MHz) the drawing thread's walk took
 16.7 to 21.2 ms a picture at 3,000 to 4,000 draws, lowest 5 seconds 27.2 fps; card kept awake by a small copy program (P3, 7001 MHz) 9.9 to 11.8 ms
 and 29.8 fps. Nobody logged the card's state in the older starts. With Resizable BAR the driver puts upload heaps in the card's own memory.

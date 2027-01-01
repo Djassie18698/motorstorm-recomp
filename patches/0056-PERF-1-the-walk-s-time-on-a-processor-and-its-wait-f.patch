@@ -1,7 +1,7 @@
 From b947c57a590522cdbf839e1ffd86ea1daaf7049c Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 16:04:08 +0100
-Subject: [PATCH 56/66] PERF=1: the walk's time on a processor and its wait for
+Subject: [PATCH 56/70] PERF=1: the walk's time on a processor and its wait for
  the SPU line lock; a name for the drawing thread
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

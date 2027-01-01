@@ -1,0 +1,1341 @@
+From 7cff95756a37d7961c1559f785066dc67e6b5f60 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 11:22:22 +0100
+Subject: [PATCH 69/70] 4 changes together, from: D3D12: a draw that samples
+ its own target reads a copy of it
+
+- D3D12: a draw that samples its own target reads a copy of it
+- D3D12: a switch that puts mud on MotorStorm's lens, and a count of old depth copies
+- D3D12: the copy of a target that draws into it sample is renewed only where something was drawn
+- D3D12: where a draw into a copied target goes is worked out from guest memory, in up to eight boxes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c          | 393 +++++++++++++++++-
+ libs/video/rsx_vp_decompiler.c          |  71 ++++
+ libs/video/rsx_vp_decompiler.h          |  12 +
+ libs/video/tests/test_d3d12_self_read.c | 517 ++++++++++++++++++++++++
+ tools/test_d3d12_self_read.py           |  61 +++
+ 5 files changed, 1044 insertions(+), 10 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_self_read.c
+ create mode 100644 tools/test_d3d12_self_read.py
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index bc1c0bf5..543fdeed 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -20,6 +20,7 @@
+ #include <stdarg.h>
+ #include "ps3emu/log_first.h"
+ #include "rsx_fp_decompiler.h"
++#include "rsx_vp_decompiler.h"
+ #include "rsx_d3d12_backend.h"
+ #include "rsx_present_policy.h"
+ #include "rsx_gpu_wait.h"
+@@ -207,11 +208,14 @@ typedef struct {
+     int   indexed;
+     u32   ib_first, index_count;
+     int   fp_prog;              /* s_fp_prog entry of the fragment program, -1 = none */
++    int   self_win;             /* pre-pass: s_self_win entry when it samples its own target, -1 = none */
++    int   place;                /* s_place entry: where it draws, -1 = not known (anywhere) */
+     ID3D12PipelineState* pso;   /* built by the pre-pass, NULL = none */
+ } D3D12DrawRecord;
+ /* An indexed run (upload_vp_ix) may take the next batch; cleared with the records. */
+ static int s_ix_run_valid;
+ 
++#define SELF_BOXES 8
+ /* Offscreen render target (render-to-texture). Persistent across frames --
+  * pass N's output is sampled by pass N+1 and possibly by later frames. */
+ typedef struct {
+@@ -222,6 +226,9 @@ typedef struct {
+     int                   used;        /* referenced this frame */
+     u32                   dma;         /* context DMA the offset was set with */
+     int                   stale;       /* written since its half-float copy was made */
++    ID3D12Resource*       self;        /* what a draw into this target that also samples it reads (self_copy) */
++    u32                   drawn_n;     /* where that copy may be older than the target: boxes in pixels */
++    float                 drawn[SELF_BOXES][4];    /* x0, y0, x1, y1 */
+ } OffRT;
+ /* A half-float copy of an RGBA8 target sits in the same table: its key is the
+  * target's offset | 1 (surfaces are 64-byte aligned), its format this code. */
+@@ -253,7 +260,10 @@ typedef struct {
+ #define DRAW_SRV_BASE 512
+ _Static_assert(DS_SRV_BASE + MAX_OFF_DS * 2 <= DRAW_SRV_BASE, "SRV heap ranges overlap");
+ #define DRAW_SRV_STRIDE 16
+-#define SRV_HEAP_SIZE (DRAW_SRV_BASE + TEX_SETS * DRAW_SRV_STRIDE)
++/* ... and windows for draws that sample their own target: the set's, with the target's copy in its place. */
++#define SELF_WINDOWS  256
++#define SELF_SRV_BASE (DRAW_SRV_BASE + TEX_SETS * DRAW_SRV_STRIDE)
++#define SRV_HEAP_SIZE (SELF_SRV_BASE + SELF_WINDOWS * DRAW_SRV_STRIDE)
+ 
+ /* Per-frame VP texture slot: a guest texture uploaded for this frame's VP
+  * draws (re-uploaded every frame -- gcm/cube's plasma animates in guest
+@@ -301,6 +311,7 @@ typedef struct {
+     u32 hash, size, head;   /* of the ucode; head: rsx_hint_head_vp */
+     rsx_shader* vs;         /* may still be compiling (rsx_d3d12_pipes.h) */
+     int uses_c03;
++    rsx_vp_short place;     /* n = 0 when the processor cannot work out its positions (draw_place) */
+ } VPVSEntry;
+ #define VP_VS_CACHE 512 /* wave uses 5+ distinct VPs; at 4 the cache
+                          * thrashed every frame and eviction shifted slots
+@@ -549,6 +560,7 @@ static TexSet* tex_set_now(void)
+ }
+ static void tex_set_take(D3D12DrawRecord* dr) { tex_set_point(dr, tex_set_now()); }
+ 
++static u32 s_place_n;               /* places of this frame's draws (draw_place) */
+ /* The records and all they use start again. vp_parity says which half takes them. */
+ static void records_start(void)
+ {
+@@ -556,6 +568,7 @@ static void records_start(void)
+     s_ix_run_valid = 0;
+     s_d3d.merge_prev_draw = 0;
+     s_d3d.draw_count   = 0;
++    s_place_n = 0;
+     s_d3d.vb_offset    = 0;
+     s_d3d.vp_vb_offset = 0;
+     s_d3d.vp_ib_offset = 0;
+@@ -2523,6 +2536,7 @@ static int vp_get_vs(const rsx_state* st)
+     s_d3d.vp_vs[slot].size = vlen;
+     s_d3d.vp_vs[slot].head = rsx_hint_head_vp(vuc);
+     s_d3d.vp_vs[slot].vs   = vb;
++    rsx_vp_short_make(vuc, vlen, &s_d3d.vp_vs[slot].place);
+     s_d3d.vp_vs[slot].uses_c03 =
+         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
+          strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;
+@@ -4350,9 +4364,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 dept
+ /* Snapshot the VP constant bank + viewport epilogue for one draw into its
+  * vp_cb slot. Runs at record time so every draw keeps the constants that
+  * were live when the guest issued it. */
++static float s_vpx[8]; static int s_vpx_ok;     /* scale and offset of the last record's position; not ok = its constants are not the title's */
+ static void vp_record_cb(int vs_idx, D3D12DrawRecord* dr)
+ {
+     const u32 half = s_d3d.vp_parity, slot = s_d3d.vp_cb_used;      /* make_room saw to it that there is one */
++    s_vpx_ok = 0;
++    dr->place = -1;
+     const rsx_state* st = s_d3d.current_rsx_state;
+     /* RSX_FP_KEEP=0: read the program anew for every draw. */
+     static int keep = -1;
+@@ -4455,6 +4472,8 @@ static void vp_record_cb(int vs_idx, D3D12DrawRecord* dr)
+                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
+                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
+ 
++    memcpy(s_vpx, vpx, sizeof s_vpx); s_vpx_ok = 1;
++
+     /* Fallback projection: only if explicitly requested via VP_FIXPROJ=1 or when
+      * all 16 matrix elements are zero (uninitialized). Never clobber valid matrices
+      * with negative elements (e.g. rotation/mirroring transforms where c00 <= 0). */
+@@ -4480,7 +4499,7 @@ static void vp_record_cb(int vs_idx, D3D12DrawRecord* dr)
+         memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
+         memcpy(dst, fb, sizeof fb);
+         last = NULL;
+-        s_d3d.vp_cb_last = -1;
++        s_d3d.vp_cb_last = -1; s_vpx_ok = 0;
+     } else if (last && !memcmp(last + RSX_MAX_VERTEX_CONSTANTS * 16, vpx, sizeof vpx)) {
+         dr->vpc_slot = (u32)s_d3d.vp_cb_last;
+         return;
+@@ -4708,6 +4727,13 @@ static void rt_fill(const u8* from, u8* to, u32 w, u32 h, u32 bpp, u32 pitch, DX
+     if (work) { WaitForThreadpoolWorkCallbacks(work, TRUE); CloseThreadpoolWork(work); }
+ }
+ 
++static void off_rt_retire(int slot)
++{
++    OffRT* r = &s_d3d.off_rt[slot];
++    retire(r->res); r->res = NULL; s_rt_key[slot] = 0;
++    if (r->self) { retire(r->self); r->self = NULL; }
++}
++
+ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+ {
+     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
+@@ -4727,7 +4753,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+         OffRT* r = &s_d3d.off_rt[slot];
+         if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; r->dma = dma; return slot; }
+         /* Dims or format changed. The frame being built may still use it. */
+-        retire(r->res); r->res = NULL; s_rt_key[slot] = 0;
++        off_rt_retire(slot);
+     } else {
+         for (int i = 0; i < MAX_OFF_RTS; i++)
+             if (!s_d3d.off_rt[i].res) { slot = i; break; }
+@@ -4735,7 +4761,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 dma)
+             for (int i = 0; i < MAX_OFF_RTS; i++)
+                 if (!s_d3d.off_rt[i].used) { slot = i; break; }
+             if (slot < 0) return -1;
+-            retire(s_d3d.off_rt[slot].res); s_d3d.off_rt[slot].res = NULL; s_rt_key[slot] = 0;
++            off_rt_retire(slot);
+         }
+     }
+     OffRT* r = &s_d3d.off_rt[slot];
+@@ -4953,6 +4979,223 @@ static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to)
+     r->st = to;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Draws that sample their own target. RSX reads the surface as it was before
++ * the draw. In D3D12 a texture cannot be both, and the result is undefined: on
++ * NVIDIA and AMD such a draw right after another one into the same target reads
++ * blocks of 16x16 pixels as they were before that one, and writes them back (see
++ * tests/test_d3d12_self_read.c). So such a draw samples a copy of the target:
++ * its window holds the copy in the target's place.
++ *
++ * The copy lives as long as the target and is brought up to date right before
++ * such a draw, only where something was drawn since the last time. Any draw
++ * and clear counts as the whole target, except an indexed draw whose vertex
++ * program is short enough to work out where it goes (draw_place).
++ * MotorStorm does this with the mud on the camera lens (320x180, one draw of
++ * the whole target a frame) and with the tracks wheels leave: two or three maps
++ * of 1024x1024, up to 30 draws a frame of a few pixels each.
++ *
++ * Only the same texture counts, colour targets A to D. Targets have one mip
++ * level. A depth surface is never sampled itself, only through its colour or
++ * depth copy (ds_convert, ds_copy_depth), which is another texture.
++ * RSX_SELF_COPY=0: as it was, without the copies. 2: always the whole target.
++ * -----------------------------------------------------------------------*/
++static int s_self_copy = -1;
++static struct { const TexSet* set; u32 rt, mrt[3]; u32 units; } s_self_win[SELF_WINDOWS];
++static u32 s_self_win_n;            /* this frame */
++static u32 s_self_pic;              /* such draws in this frame */
++static struct { u64 draws, copies, boxes, pixels, failed, old_depth; } s_self_stats;   /* failed: no memory or window, drawn as before */
++
++/* One box more in a list of at most SELF_BOXES: joined with another when that adds no more than `slack` to the area
++ * of both, or when the list is full. */
++static void box_add(float (*list)[4], u32* n, const float a[4], float slack)
++{
++    u32 best = 0; float least = 1e30f;
++    for (u32 i = 0; i < *n; i++) {
++        const float* b = list[i];
++        const float w = (a[2] > b[2] ? a[2] : b[2]) - (a[0] < b[0] ? a[0] : b[0]), h = (a[3] > b[3] ? a[3] : b[3]) - (a[1] < b[1] ? a[1] : b[1]);
++        const float more = w * h - (a[2] - a[0]) * (a[3] - a[1]) - (b[2] - b[0]) * (b[3] - b[1]);
++        if (more < least) { least = more; best = i; }
++    }
++    if (!*n || (least > slack && *n < SELF_BOXES)) { memcpy(list[(*n)++], a, 16); return; }
++    float* b = list[best];
++    if (a[0] < b[0]) b[0] = a[0]; if (a[1] < b[1]) b[1] = a[1];
++    if (a[2] > b[2]) b[2] = a[2]; if (a[3] > b[3]) b[3] = a[3];
++}
++
++/* Where draws go, before the viewport (-1..1), worked out when the title asks for them (draw_place). */
++static struct { u32 n; float box[SELF_BOXES][4]; } s_place[256];
++static u32 s_self_off[16], s_self_offs;     /* targets that have had a copy: only draws into these are worth it */
++
++/* The last indexed batch (upload_vp_ix): its vertices, each once. */
++static struct { const u32* verts; u32 n; int lone; } s_ix_last;     /* lone: no triangle shares a vertex */
++
++/* Where the indexed draw just recorded goes, when its vertex program is short. The vertices come from guest
++ * memory: what was written for the card is slow to read back (3 us a vertex on an RTX 5080). */
++static void draw_place(D3D12DrawRecord* dr)
++{
++    const rsx_state* st = s_d3d.current_rsx_state;
++    u32 k = 0;
++    while (k < s_self_offs && s_self_off[k] != dr->rt_off) k++;
++    if (k == s_self_offs || !dr->rt_off || !st || !s_vpx_ok || s_self_copy != 1 || !s_ix_last.n) return;
++    if (dr->vs_idx < 0 || dr->vs_idx >= s_d3d.vp_vs_n || s_place_n == sizeof s_place / sizeof s_place[0]) return;
++    const rsx_vp_short* p = &s_d3d.vp_vs[dr->vs_idx].place;
++    if (!p->n) return;
++    static rsx_fetch16_plan plan;       /* not s_vplan: the vertex helpers may still be reading that one */
++    rsx_fetch16_begin(&plan, st);
++    float (*list)[4] = s_place[s_place_n].box;
++    u32* n = &s_place[s_place_n].n;
++    const float slack = 4.0f * 4096.0f / ((float)(dr->rt_w ? dr->rt_w : 1) * (float)(dr->rt_h ? dr->rt_h : 1));   /* 4096 pixels */
++    float b[4] = { 1e9f, 1e9f, -1e9f, -1e9f }, v[16][4], o[4];
++    *n = 0;
++    for (u32 i = 0; i < s_ix_last.n; i++) {
++        rsx_fetch16(&plan, s_ix_last.verts[i], v);
++        rsx_vp_short_run(p, st->vertex_constants, (const float (*)[4])v, o);
++        if (!(o[3] > 1e-6f && o[3] < 1e9f)) return;         /* behind the eye */
++        const float x = (o[0] * s_vpx[0] + o[3] * s_vpx[4]) / o[3], y = (o[1] * s_vpx[1] + o[3] * s_vpx[5]) / o[3];
++        if (!(x > -1e5f && x < 1e5f && y > -1e5f && y < 1e5f)) return;
++        if (x < b[0]) b[0] = x; if (x > b[2]) b[2] = x;
++        if (y < b[1]) b[1] = y; if (y > b[3]) b[3] = y;
++        if (i + 1 == s_ix_last.n || (s_ix_last.lone && i % 3 == 2)) {
++            box_add(list, n, b, slack);
++            b[0] = b[1] = 1e9f; b[2] = b[3] = -1e9f;
++        }
++    }
++    dr->place = (int)s_place_n++;
++}
++
++/* Something is drawn into a target with a viewport: in the places of the draw, or anywhere. */
++static void self_drawn(int slot, const D3D12DrawRecord* dr, const D3D12_VIEWPORT* vp)
++{
++    OffRT* r = &s_d3d.off_rt[slot];
++    if (!r->self) return;
++    const float W = (float)r->w, H = (float)r->h;
++    if (!dr || dr->place < 0) { const float all[4] = { 0, 0, W, H }; r->drawn_n = 1; memcpy(r->drawn[0], all, 16); return; }
++    for (u32 i = 0; i < s_place[dr->place].n; i++) {
++        /* A pixel more on each side, for the rounding of both sides; then what the viewport and the target let through. */
++        const float* c = s_place[dr->place].box[i];
++        float x0 = vp->TopLeftX + (c[0] * 0.5f + 0.5f) * vp->Width  - 1.0f, x1 = vp->TopLeftX + (c[2] * 0.5f + 0.5f) * vp->Width  + 2.0f;
++        float y0 = vp->TopLeftY + (0.5f - c[3] * 0.5f) * vp->Height - 1.0f, y1 = vp->TopLeftY + (0.5f - c[1] * 0.5f) * vp->Height + 2.0f;
++        if (x0 < vp->TopLeftX) x0 = vp->TopLeftX; if (x1 > vp->TopLeftX + vp->Width)  x1 = vp->TopLeftX + vp->Width;
++        if (y0 < vp->TopLeftY) y0 = vp->TopLeftY; if (y1 > vp->TopLeftY + vp->Height) y1 = vp->TopLeftY + vp->Height;
++        if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > W) x1 = W; if (y1 > H) y1 = H;
++        if (!(x0 < x1 && y0 < y1)) continue;
++        const float px[4] = { (float)(u32)x0, (float)(u32)y0, (float)(u32)(x1 + 0.999f), (float)(u32)(y1 + 0.999f) };
++        box_add(r->drawn, &r->drawn_n, px, 4096.0f);
++    }
++}
++
++/* The texture the copies go into, in the state a pixel shader reads. */
++static int self_copy_make(int slot)
++{
++    OffRT* r = &s_d3d.off_rt[slot];
++    if (r->self) return 1;
++    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++    D3D12_RESOURCE_DESC td = {0};
++    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    td.Width = r->w; td.Height = r->h; td.DepthOrArraySize = 1; td.MipLevels = 1;
++    td.Format = (DXGI_FORMAT)r->dxgi; td.SampleDesc.Count = 1;
++    td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
++            s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
++            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
++            &IID_ID3D12Resource, (void**)&r->self))) { r->self = NULL; return 0; }
++    self_drawn(slot, NULL, NULL);
++    { u32 k = 0; while (k < s_self_offs && s_self_off[k] != r->off) k++;
++      if (k == s_self_offs && k < 16) s_self_off[s_self_offs++] = r->off; }
++    rdoc_name((ID3D12Object*)r->self, "copy of rt 0x%08X %ux%u for its own draws", r->off, r->w, r->h);
++    return 1;
++}
++
++/* A draw reads a depth surface that is still bound, and the copy it samples is older than the surface. Counted;
++ * RSX_DEPTH_FRESH=1 renews the copy there too, as for any other surface. */
++static int depth_fresh(const D3D12DrawRecord* dr, u32 unit, int as_depth)
++{
++    const int ds = dr->tex_ds[unit];
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("RSX_DEPTH_FRESH"); on = e ? atoi(e) != 0 : 0; }
++    if ((as_depth ? s_d3d.off_ds[ds].zcopy_gen : s_d3d.off_ds[ds].conv_gen) == s_d3d.off_ds[ds].gen) return 0;
++    if (dr->fp_prog >= 0 && !(s_fp_prog[dr->fp_prog].units & (1u << unit))) return 0;    /* bound, not sampled */
++    s_self_stats.old_depth++;
++    return on;
++}
++
++/* The units of a draw that hold one of its own colour targets; its window is filled. */
++static u32 self_units(const D3D12DrawRecord* dr)
++{
++    u32 m = 0;
++    if (!dr->rt_off || dr->no_color) return 0;
++    for (u32 left = dr->set->rt_mask, u = 0; left; left >>= 1, u++) {
++        if (!(left & 1u)) continue;
++        const u32 off = s_d3d.off_rt[dr->tex_rt[u]].off;
++        if (off == dr->rt_off || off == dr->rt_mrt[0] || off == dr->rt_mrt[1] || off == dr->rt_mrt[2]) m |= 1u << u;
++    }
++    return m;
++}
++
++/* The window for such a draw: an earlier one of this frame, or the next free one with *fresh set. -1 = none left. */
++static int self_window(const D3D12DrawRecord* dr, u32 units, int* fresh)
++{
++    *fresh = 0;
++    for (u32 i = 0; i < s_self_win_n; i++)
++        if (s_self_win[i].set == dr->set && s_self_win[i].units == units && s_self_win[i].rt == dr->rt_off && !memcmp(s_self_win[i].mrt, dr->rt_mrt, sizeof s_self_win[i].mrt))
++            return (int)i;
++    int ok = s_self_win_n < SELF_WINDOWS;
++    for (u32 u = 0; ok && u < 16; u++) if (units & (1u << u)) ok = self_copy_make(dr->tex_rt[u]);
++    if (!ok) {
++        if (!s_self_stats.failed++) fprintf(stderr, "[D3D12] no copy for a draw that samples its own target 0x%08X%c", dr->rt_off, 10);
++        return -1;
++    }
++    s_self_win[s_self_win_n].set = dr->set; s_self_win[s_self_win_n].rt = dr->rt_off;
++    memcpy(s_self_win[s_self_win_n].mrt, dr->rt_mrt, sizeof s_self_win[0].mrt);
++    s_self_win[s_self_win_n].units = units;
++    *fresh = 1;
++    return (int)s_self_win_n++;
++}
++
++/* The target as it is now, into its copy. It is a bound render target before and after. */
++static void self_copy(int slot)
++{
++    OffRT* r = &s_d3d.off_rt[slot];
++    if (s_self_copy == 2) self_drawn(slot, NULL, NULL);
++    const u32 n = r->drawn_n;
++    if (!n) return;
++    r->drawn_n = 0;
++    const D3D12_RESOURCE_STATES was = r->st;
++    D3D12_RESOURCE_BARRIER b[2] = {0};
++    for (int k = 0; k < 2; k++) {
++        b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b[k].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    }
++    b[0].Transition.pResource   = r->res;
++    b[0].Transition.StateBefore = was;
++    b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    b[1].Transition.pResource   = r->self;
++    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
++    s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 2, b);
++    for (u32 i = 0; i < n; i++) {
++        const float* d = r->drawn[i];
++        D3D12_BOX from = { (UINT)d[0], (UINT)d[1], 0, (UINT)d[2], (UINT)d[3], 1 };
++        if (from.right > r->w) from.right = r->w; if (from.bottom > r->h) from.bottom = r->h;
++        s_self_stats.pixels += (u64)(from.right - from.left) * (from.bottom - from.top);
++        if (from.right - from.left == r->w && from.bottom - from.top == r->h) {
++            s_d3d.cmd_list->lpVtbl->CopyResource(s_d3d.cmd_list, r->self, r->res);
++            continue;
++        }
++        D3D12_TEXTURE_COPY_LOCATION to = {0}, src = {0};
++        to.pResource = r->self; src.pResource = r->res;
++        to.Type = src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &to, from.left, from.top, 0, &src, &from);
++    }
++    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    b[0].Transition.StateAfter  = was;
++    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 2, b);
++    s_self_stats.copies++; s_self_stats.boxes += n;
++}
++
+ /* ---------------------------------------------------------------------------
+  * RSX_LAND_TARGETS=<hex offset>[,<hex offset>...]: colour targets the title
+  * reads back with the CPU. Each is copied off the GPU at the end of every frame
+@@ -5241,6 +5484,7 @@ static ID3D12PipelineState* conv_pso(const char* ps, DXGI_FORMAT fmt)
+  * the guest path's root signature, heaps and targets unbound. */
+ static void conv_draw(ID3D12PipelineState* pso, int srv, int rt)
+ {
++    self_drawn(rt, NULL, NULL);
+     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+     OffRT* r = &s_d3d.off_rt[rt];
+     off_rt_transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+@@ -5262,6 +5506,74 @@ static void conv_draw(ID3D12PipelineState* pso, int srv, int rt)
+     cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+ }
+ 
++/* RSX_TEST_STAMP=<hex offset>[:<pictures>], a test switch: every 150 pictures (or that many) draws 24 patches of
++ * (1, 0.3, 1, 1) into that target, right before the draw that samples it while drawing into it. MotorStorm's lens
++ * mud is rare; with its target 2AE1080 it comes at will, to compare pictures with and without RSX_SELF_COPY. Also
++ * logs the title's own draws into the target, before or after that draw; with :0 it only logs. 1 = it drew. */
++static int test_stamp(const D3D12DrawRecord* dr, u32 d)
++{
++    static const char ps[] =
++        "float4 main(float4 pos : SV_Position) : SV_Target {\n"
++        "    for (uint i = 0; i < 24; i++) {\n"
++        "        float4 r = frac(sin(float4(1, 2, 3, 4) + i * float4(12.9898, 78.233, 37.719, 9.131)) * 43758.5453);\n"
++        "        float2 a = floor(r.xy * float2(300, 160)), b = a + 5 + floor(r.zw * 36);\n"
++        "        if (all(pos.xy > a) && all(pos.xy < b)) return float4(1, 0.3, 1, 1);\n"
++        "    }\n"
++        "    discard; return 0;\n"
++        "}\n";
++    static u32 at, every; static int on = -1; static u64 last = ~(u64)0, seen = ~(u64)0;
++    static ID3D12PipelineState* pso;
++    if (on < 0) { const char* e = getenv("RSX_TEST_STAMP"); char* p = NULL;
++                  at = e ? (u32)strtoul(e, &p, 16) : 0; every = p && *p == ':' ? (u32)atoi(p + 1) : 150; on = at != 0; }
++    if (!on) return 0;
++    {   /* pictures with many such draws: each of them, with what was drawn into its target since the last */
++        static u64 pic = ~(u64)0, shown_at; static int shown, show; static u32 since, rt_was;
++        if (pic != s_d3d.frame_count) { pic = s_d3d.frame_count; since = rt_was = 0;
++            show = s_self_pic >= 4 && shown < 8 && (!shown || pic >= shown_at + 40); if (show) { shown++; shown_at = pic; } }
++        if (show) {
++            if (dr->rt_off != rt_was) { rt_was = dr->rt_off; since = 0; }
++            if (dr->is_clear || dr->self_win < 0) since++;
++            else {
++                const float* v = (const float*)((const u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * 256u + dr->vb_byte_offset);
++                int u = 0; while (u < 15 && !(s_self_win[dr->self_win].units & (1u << u))) u++;
++                fprintf(stderr, "[TEST-L] picture %llu (%u such): draw %u/%u target 0x%08X %ux%u unit %d of %X sampled, %u other draws into it since, fp 0x%08X vs %d blend %d %X mask %X zs %llX, view %u,%u %ux%u, %u vertices %u indices:",
++                        (unsigned long long)pic, s_self_pic, d, s_d3d.draw_count, dr->rt_off, dr->rt_w, dr->rt_h, u, dr->fp_prog >= 0 ? s_fp_prog[dr->fp_prog].units : 0xFFFFu, since,
++                        dr->fp_addr, dr->vs_idx, dr->blend, (unsigned)dr->blend_key, dr->cmask, (unsigned long long)dr->zs_key, dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, dr->vertex_count, dr->index_count);
++                for (u32 k = 0; k < dr->vertex_count && k < 4; k++) fprintf(stderr, " (%.3g %.3g %.3g %.3g; %.3g %.3g)", v[k * 64], v[k * 64 + 1], v[k * 64 + 2], v[k * 64 + 3], v[k * 64 + 32], v[k * 64 + 33]);
++                fprintf(stderr, "%c", 10); since = 0;
++            }
++        }
++    }
++    if (dr->is_clear) return 0;
++    if (dr->self_win >= 0) {              /* every kind of draw that reads its own target, once */
++        static u32 fps[64]; static int nf; int k = 0;
++        while (k < nf && fps[k] != dr->fp_addr) k++;
++        if (k == nf && nf < 64) {
++            fps[nf++] = dr->fp_addr;
++            fprintf(stderr, "[TEST] picture %llu: draw %u reads its own target 0x%08X %ux%u, units %X of the %X its program samples, fp 0x%08X blend %X, %u vertices, %u indices%c",
++                    (unsigned long long)s_d3d.frame_count, d, dr->rt_off, dr->rt_w, dr->rt_h, s_self_win[dr->self_win].units,
++                    dr->fp_prog >= 0 ? s_fp_prog[dr->fp_prog].units : 0xFFFFu, dr->fp_addr, (unsigned)dr->blend_key, dr->vertex_count, dr->index_count, 10);
++        }
++    }
++    if (dr->rt_off != at) return 0;
++    if (!self_units(dr)) {
++        static int n;
++        if (PS3_LOG_FIRST(n, 400))
++            fprintf(stderr, "[TEST] picture %llu: draw %u into target 0x%08X, %u vertices, fp 0x%08X, %s the draw that reads it%c",
++                    (unsigned long long)s_d3d.frame_count, d, at, dr->vertex_count, dr->fp_addr, seen == s_d3d.frame_count ? "AFTER" : "BEFORE", 10);
++        return 0;
++    }
++    seen = s_d3d.frame_count;
++    const int rt = off_rt_find(at);
++    if (!every || rt < 0 || s_d3d.frame_count == last || s_d3d.frame_count % every) return 0;
++    last = s_d3d.frame_count;
++    if (!pso) pso = conv_pso(ps, (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi);
++    if (!pso) return 0;
++    conv_draw(pso, DS_SRV_BASE, rt);      /* leaves it a render target, as the title's own draws do */
++    fprintf(stderr, "[TEST] patches into target 0x%08X, picture %llu%c", at, (unsigned long long)last, 10);
++    return 1;
++}
++
+ /* Refresh the colour copy (offscreen RT `rt`) of depth surface `i`: what a guest
+  * sampling the surface as A8R8G8B8 reads. The D24S8 word sits big-endian in
+  * memory, depth in the top 24 bits, so the bytes are A = depth[23:16],
+@@ -6078,6 +6390,8 @@ static void render_frame(void)
+     if (s_d3d.vp_fpcb_used > s_part.most_fp) s_part.most_fp = s_d3d.vp_fpcb_used;
+     if (s_d3d.vp_vb_offset > s_part.most_vb) s_part.most_vb = s_d3d.vp_vb_offset;
+     if (s_d3d.vp_ib_offset > s_part.most_ib) s_part.most_ib = s_d3d.vp_ib_offset;
++    if (s_self_copy < 0) { const char* e = getenv("RSX_SELF_COPY"); s_self_copy = e ? atoi(e) : 1; }
++    s_self_win_n = s_self_pic = 0;
+     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+         D3D12DrawRecord* dr = &s_d3d.draws[_d];
+         if (!dr->is_vp || dr->is_clear) continue;
+@@ -6164,8 +6478,16 @@ static void render_frame(void)
+         const u32 _cubes = dr_cube_mask(dr);
+         const int _fill = dr->set->seen < 2;      /* the first draw of the set fills its window */
+         dr->set->seen = 2;
+-        for (int _u = 0; _fill && _u < DRAW_SRV_STRIDE; _u++) {
+-            u32 wslot = DRAW_SRV_BASE + (u32)(dr->set - s_tex_set) * DRAW_SRV_STRIDE + (u32)_u;
++        u32 _win = DRAW_SRV_BASE + (u32)(dr->set - s_tex_set) * DRAW_SRV_STRIDE, _own = 0;
++        int _again = _fill;
++    fill_window:
++        for (int _u = 0; _again && _u < DRAW_SRV_STRIDE; _u++) {
++            u32 wslot = _win + (u32)_u;
++            if (_own & (1u << _u)) {          /* second round: the target's copy instead of the target */
++                const OffRT* r = &s_d3d.off_rt[dr->tex_rt[_u]];
++                srv_write(wslot, r->self, (DXGI_FORMAT)r->dxgi, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                continue;
++            }
+             dr->tex_rt[_u] = -1;
+             const u32 _vol = dr_tex_depth(dr, _u);   /* always guest data, never a surface */
+             /* A depth surface read as a texture: its colour copy (made in the
+@@ -6285,11 +6607,26 @@ static void render_frame(void)
+             srv_write_ex(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+                          D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, (_cubes >> _u) & 1u, _vol != 0);
+         }
+-        for (int _u = 0; _fill && _u < 16; _u++) {
++        for (int _u = 0; _fill && !_own && _u < 16; _u++) {
+             if (dr->tex_rt[_u] >= 0) dr->set->rt_mask |= 1u << _u;
+             if (dr->tex_ds[_u] >= 0 || dr->tex_xy[_u] >= 0) dr->set->conv_mask |= 1u << _u;
+             dr->set->samp[_u] = vp_sampler(dr, _u);
+         }
++        /* It samples its own target (self_copy): a window of its own, filled
++         * the same way but with the copy in the target's place. */
++        if (!_own) {
++            dr->self_win = -1;
++            u32 own = dr->set->rt_mask && s_self_copy ? self_units(dr) : 0;
++            if (dr->fp_prog >= 0) own &= s_fp_prog[dr->fp_prog].units;      /* bound, but not sampled */
++            if (own) {
++                s_self_stats.draws++; s_self_pic++;
++                dr->self_win = self_window(dr, own, &_again);
++                if (dr->self_win >= 0 && _again) {
++                    _win = SELF_SRV_BASE + (u32)dr->self_win * DRAW_SRV_STRIDE; _own = own;
++                    goto fill_window;
++                }
++            }
++        }
+         if (perf_on()) s_perf_srv += perf_now() - _sv0;
+         double _ps0 = perf_on() ? perf_now() : 0.0;
+         u32 unnorm_dim[16][3];
+@@ -6521,17 +6858,22 @@ static void render_frame(void)
+             for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
+                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
+                 if (!dr->is_vp) continue;
++                int own_pass = 0;              /* a pass of ours ran: bind everything again */
+                 for (u32 _cv = dr->set->conv_mask, _u = 0; _cv; _cv >>= 1, _u++) {
+                     if (!(_cv & 1u)) continue;
+                     const int ds = dr->tex_ds[_u], xy = dr->tex_xy[_u];
+                     if (xy >= 0 && s_d3d.off_rt[xy].stale)
+                         xy16f_convert(xy, dr->tex_rt[_u]);
+-                    else if (ds >= 0 && ds != cur_z && tex_is_depth(dr, _u)) {
++                    else if (ds >= 0 && (ds != cur_z || depth_fresh(dr, _u, tex_is_depth(dr, _u))) && tex_is_depth(dr, _u)) {
+                         if (s_d3d.off_ds[ds].zcopy_gen == s_d3d.off_ds[ds].gen) continue;
+                         ds_copy_depth(ds, dr->tex_rt[_u]);
+-                    } else if (ds >= 0 && ds != cur_z && s_d3d.off_ds[ds].conv_gen != s_d3d.off_ds[ds].gen)
++                    } else if (ds >= 0 && (ds != cur_z || (!tex_is_depth(dr, _u) && depth_fresh(dr, _u, 0))) && s_d3d.off_ds[ds].conv_gen != s_d3d.off_ds[ds].gen)
+                         ds_convert(ds, dr->tex_rt[_u]);
+                     else continue;
++                    own_pass = 1;
++                }
++                if (test_stamp(dr, d)) own_pass = 1;
++                if (own_pass) {
+                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
+                     { ID3D12DescriptorHeap* hp2[] = { s_d3d.srv_heap, s_d3d.samp_heap };
+                       s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
+@@ -6663,6 +7005,8 @@ static void render_frame(void)
+                     for (int _m = 0; _m < 3; _m++) cur_m[_m] = wantm[_m];
+                 }
+                 if (dr->is_clear) {
++                    if (cur_rt >= 0) self_drawn(cur_rt, NULL, NULL);
++                    for (int _m = 0; _m < 3; _m++) if (cur_m[_m] >= 0) self_drawn(cur_m[_m], NULL, NULL);
+                     D3D12_CPU_DESCRIPTOR_HANDLE rh =
+                         (cur_rt >= 0) ? off_rt_rtv(cur_rt) : rtv_handle;
+                     /* RT_CLEARDBG=1: clear offscreen targets to magenta rather
+@@ -6746,6 +7090,18 @@ static void render_frame(void)
+                 }
+                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
+                 gh.ptr += (u64)(DRAW_SRV_BASE + (u32)(dr->set - s_tex_set) * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
++                if (dr->self_win >= 0) {       /* it samples what it draws into: the copy, made now */
++                    for (u32 left = s_self_win[dr->self_win].units, done = 0, _u = 0; left; left >>= 1, _u++) {
++                        const int rt = dr->tex_rt[_u];
++                        if (!(left & 1u)) continue;
++                        const u32 as = rt == cur_rt ? 1u : rt == cur_m[0] ? 2u : rt == cur_m[1] ? 4u : rt == cur_m[2] ? 8u : 16u;
++                        if (!(done & as)) self_copy(rt);
++                        if (as != 16u) done |= as;
++                    }
++                    gh = gh_base;
++                    gh.ptr += (u64)(SELF_SRV_BASE + (u32)dr->self_win * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
++                    set_bound = NULL;
++                }
+                 if (dr->set != set_bound)
+                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                 if (s_d3d.samp_heap && dr->set != set_bound) {
+@@ -6760,7 +7116,7 @@ static void render_frame(void)
+                         s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 3 + _u, sh);
+                     }
+                 }
+-                set_bound = dr->set;
++                set_bound = dr->self_win >= 0 ? NULL : dr->set;
+                 /* Per-draw constants: this draw's vp_cb + FP texscale slots. */
+                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
+                     vp_cb_gpu(s_d3d.vp_parity, dr->vpc_slot));
+@@ -6803,6 +7159,13 @@ static void render_frame(void)
+                       s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(
+                           s_d3d.cmd_list, bn, brh, FALSE, &cur_dsv);
+                   } }
++                {   /* its targets' copies are older now, where it draws */
++                    const D3D12_VIEWPORT at = { dvp_x, dvp_y, dvp_w, dvp_h, 0.0f, 1.0f };
++                    for (int _m = -1; _m < 3; _m++) {
++                        const int rt = _m < 0 ? cur_rt : cur_m[_m];
++                        if (rt >= 0) self_drawn(rt, dr, &at);
++                    }
++                }
+                 if (dr->indexed) {
+                     if (!ib_bound) {
+                         D3D12_INDEX_BUFFER_VIEW ibv;
+@@ -6948,6 +7311,12 @@ static void render_frame(void)
+                       (unsigned long long)(s_part.count - parts), (unsigned long long)(full - lost), 10);
+               parts = s_part.count; lost = full;
+               s_part.most_draws = s_part.most_sets = s_part.most_cb = s_part.most_fp = s_part.most_vb = s_part.most_ib = 0; }
++            { static u64 draws, copies, pixels, boxes, old;
++              if (s_self_stats.draws != draws || s_self_stats.old_depth != old)
++                  fprintf(stderr, "[PERF-C] draws that sample their own target, a frame: %.2f, copies %.2f of %.0f pixels in %.2f boxes, without a copy so far %llu | that read the bound depth from an older copy: %.2f%c",
++                          (s_self_stats.draws - draws) / 20.0, (s_self_stats.copies - copies) / 20.0,
++                          (s_self_stats.pixels - pixels) / 20.0, (s_self_stats.boxes - boxes) / 20.0, (unsigned long long)s_self_stats.failed, (s_self_stats.old_depth - old) / 20.0, 10);
++              draws = s_self_stats.draws; copies = s_self_stats.copies; pixels = s_self_stats.pixels; boxes = s_self_stats.boxes; old = s_self_stats.old_depth; }
+         }
+     }
+     { static int dt = -1;
+@@ -8325,6 +8694,8 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+     } else
+         for (u32 k = 0; k < got.nverts; k++) read_vp_vertex_planned(state, got.verts[k], &vb[(u64)(at + k) * 16]);
+     const u32 e = got.nindices;
++    s_ix_last.verts = got.verts; s_ix_last.n = got.nverts;
++    s_ix_last.lone = primitive == RSX_PRIMITIVE_TRIANGLES && e == got.nverts && e % 3 == 0;      /* as many indices as vertices, each used: in order */
+     s_d3d.vp_vb_offset += got.nverts * VP_VERT_STRIDE;
+     s_ix_nverts += got.nverts;
+     s_d3d.vp_ib_offset += e;
+@@ -8897,6 +9268,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+         D3D12DrawRecord* pv = &s_d3d.draws[s_d3d.draw_count - 1];
+         pv->index_count += emitted;
+         pv->vertex_count = s_ix_nverts;
++        pv->place = -1;
+         s_d3d.merge_first_end = first + count;
+         return;
+     }
+@@ -8969,6 +9341,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+             dr->vp_h = s_d3d.current_rsx_state->viewport_h;
+         } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
+         vp_record_cb(dr->vs_idx, dr);
++        if (ix_used && s_self_offs) draw_place(dr);
+         s_d3d.draw_count++;
+         /* Anchor for merging the next batch of this indexed stream. */
+         s_d3d.merge_prev_draw = ix_used || primitive == RSX_PRIMITIVE_TRIANGLES;
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+index 113553a8..79e3c258 100644
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -279,6 +279,77 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
+     return instrs;
+ }
+ 
++int rsx_vp_short_make(const u8* ucode, u32 max_bytes, rsx_vp_short* out)
++{
++    rsx_vp_input_analysis in;
++    out->n = out->inputs = 0;
++    const u32 n = rsx_vp_program_size_instrs(ucode, max_bytes);
++    if (!n || n > 16 || rsx_vp_analyze_inputs(ucode, max_bytes, &in) < 0 || !in.exact) return 0;
++    for (u32 i = 0; i < n; i++) {
++        u32* d = out->code[i];
++        for (int k = 0; k < 4; k++) d[k] = rd_le(ucode + i * 16 + k * 4);
++        const u32 vec_op = (d[1] >> 22) & 0x1F, sca_op = (d[1] >> 27) & 0x1F;
++        if (vec_op > 7 || sca_op > 1 || ((d[3] >> 1) & 1)) return 0;                /* other operations, an address register */
++        if (((d[0] >> 13) & 1) && ((d[0] >> 10) & 7) != 7) return 0;                /* a condition */
++    }
++    out->n = n;
++    out->inputs = in.input_mask;
++    return 1;
++}
++
++static void short_src(u32 src, int is_abs, const float* v, const float* c, const float (*r)[4], float out[4])
++{
++    const float* from = (src & 3) == 2 ? v : (src & 3) == 3 ? c : r[(src >> 2) & 31];
++    for (int k = 0; k < 4; k++) {
++        float f = from[(src >> (14 - 2 * k)) & 3];
++        if (is_abs && f < 0) f = -f;
++        out[k] = (src >> 16) & 1 ? -f : f;
++    }
++}
++static float short_mul(float a, float b) { return a == 0.0f || b == 0.0f ? 0.0f : a * b; }      /* vp_mul1 */
++static void short_store(float* to, const float from[4], u32 mask, int saturate)     /* mask: w z y x from bit 0 */
++{
++    for (int k = 0; k < 4; k++)
++        if ((mask >> (3 - k)) & 1) to[k] = !saturate ? from[k] : from[k] > 0.0f ? (from[k] < 1.0f ? from[k] : 1.0f) : 0.0f;
++}
++
++/* In the order of the HLSL below: the vector result is stored before the scalar unit reads. */
++void rsx_vp_short_run(const rsx_vp_short* p, const float (*c)[4], const float v[16][4], float pos[4])
++{
++    float r[32][4], o[16][4];
++    memset(r, 0, sizeof r);
++    for (int i = 0; i < 16; i++) { o[i][0] = o[i][1] = o[i][2] = 0.0f; o[i][3] = 1.0f; }
++    for (u32 i = 0; i < p->n; i++) {
++        const u32 d0 = p->code[i][0], d1 = p->code[i][1], d2 = p->code[i][2], d3 = p->code[i][3];
++        const u32 vec_op = (d1 >> 22) & 0x1F, sca_op = (d1 >> 27) & 0x1F, dst = (d3 >> 2) & 0x1F;
++        const u32 dst_tmp = (d0 >> 15) & 0x3F, sca_tmp = (d3 >> 7) & 0x3F, vec_mask = (d3 >> 13) & 0xF, sca_mask = (d3 >> 17) & 0xF;
++        const int vec_result = (d0 >> 30) & 1, saturate = (d0 >> 26) & 1;
++        const float *vi = v[(d1 >> 8) & 0xF], *ci = c[(d1 >> 12) & 511];
++        const u32 s2 = ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11);
++        float a[4], b[4], e[4], x[4];
++        if (vec_op && vec_mask) {
++            short_src(((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9), (d0 >> 21) & 1, vi, ci, (const float (*)[4])r, a);
++            short_src((d2 >> 6) & 0x1FFFF, (d0 >> 22) & 1, vi, ci, (const float (*)[4])r, b);
++            short_src(s2, (d0 >> 23) & 1, vi, ci, (const float (*)[4])r, e);
++            for (int k = 0; k < 4; k++) x[k] = short_mul(a[k], b[k]);
++            if (vec_op >= 5) {
++                x[0] += x[1]; x[0] += x[2];
++                if (vec_op == 6) x[0] += b[3];
++                if (vec_op == 7) x[0] += x[3];
++                x[1] = x[2] = x[3] = x[0];
++            } else for (int k = 0; k < 4; k++) x[k] = vec_op == 1 ? a[k] : vec_op == 2 ? x[k] : vec_op == 3 ? a[k] + e[k] : x[k] + e[k];
++            if (vec_result && dst != 0x1F) short_store(o[dst & 15], x, vec_mask, saturate);
++            if (dst_tmp != 0x3F) short_store(r[dst_tmp & 31], x, vec_mask, saturate);
++        }
++        if (sca_op && sca_mask) {
++            short_src(s2, (d0 >> 23) & 1, vi, ci, (const float (*)[4])r, e);
++            if (!vec_result && dst != 0x1F) short_store(o[dst & 15], e, sca_mask, saturate);
++            if (sca_tmp != 0x3F) short_store(r[sca_tmp & 31], e, sca_mask, saturate);
++        }
++    }
++    memcpy(pos, o[0], 16);
++}
++
+ static int rsx_vp_decompile_impl(
+     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
+     u32 input_mask, char* out, u32 out_size);
+diff --git a/libs/video/rsx_vp_decompiler.h b/libs/video/rsx_vp_decompiler.h
+index af381a95..d5bb7a22 100644
+--- a/libs/video/rsx_vp_decompiler.h
++++ b/libs/video/rsx_vp_decompiler.h
+@@ -107,6 +107,18 @@ typedef struct rsx_vp_input_analysis {
+ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
+                           rsx_vp_input_analysis* analysis);
+ 
++/* A short program whose position the processor can work out as well: at most
++ * 16 instructions of MOV, MUL, ADD, MAD, DP3, DPH and DP4, no conditions, no
++ * address registers, no flow. */
++typedef struct rsx_vp_short {
++    u32 n, inputs;              /* instructions, 0 = not such a program; the attributes it reads */
++    u32 code[16][4];
++} rsx_vp_short;
++/* 1 = the program at `ucode` is one. */
++int rsx_vp_short_make(const u8* ucode, u32 max_bytes, rsx_vp_short* out);
++/* o[0] of one vertex, before vp_posscale: c the constants, v its attributes. */
++void rsx_vp_short_run(const rsx_vp_short* p, const float (*c)[4], const float v[16][4], float pos[4]);
++
+ /* Decompile an NV40 vertex program into an HLSL vertex shader.
+  *   ucode    : VP bytecode (little-endian words, as in RPCS3's shader cache).
+  *   max_bytes: safety bound.
+diff --git a/libs/video/tests/test_d3d12_self_read.c b/libs/video/tests/test_d3d12_self_read.c
+new file mode 100644
+index 00000000..854b0713
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_self_read.c
+@@ -0,0 +1,517 @@
++/* A draw that samples the surface it draws to, on the vtable D3D12 path (rsx_d3d12_backend.c). RSX reads the
++ * surface as it was; D3D12 leaves such a draw undefined unless it samples a copy. MotorStorm keeps the mud on its
++ * camera lens that way: one quad a frame reads a 320x180 target, takes 0.007 off the blue lane and writes it back.
++ *
++ * Real guest commands, a real device, no title: each pass runs for many rounds and every pixel is compared with
++ * what the processor works out. The window opens past the edge of the desktop.
++ *   test_d3d12_self_read [old] [time]
++ *     old    without the copies (RSX_SELF_COPY=0): says how many pixels are wrong, and passes
++ *     time   also what a copy costs
++ * RSX_D3D12_WARP=1: Microsoft's software renderer; CELLMARK_IGPU=1: the graphics in the processor.
++ * tools/test_d3d12_self_read.py builds and runs it. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#define _CRT_SECURE_NO_WARNINGS
++#include <stdlib.h>
++#include "../rsx_d3d12_backend.c"
++#include "../rsx_test_programs.h"
++
++#define MEM   (16u << 20)
++#define W     320u
++#define H     180u
++#define MUD   0x100000u     /* the target that is read and written */
++#define OTHER 0x180000u     /* a second one: target B, or the copy a later pass reads */
++#define ZETA  0x200000u
++#define PAINT 0x280000u     /* a texture in guest memory, one colour */
++#define SCREEN 0x700000u
++#define BIG   0x800000u     /* a target of 1024x1024 */
++#define VERTS 0x300000u     /* of the tracks, 0x8000 for each draw of a picture */
++#define INDEX 0x400000u     /* their indices, 0x1000 each */
++#define FADE  0x1000u       /* fragment programs */
++#define SHOW  0x1100u
++#define BOTH  0x1200u
++#define QUAD  0x2000u       /* vertices: 4 x (position, colour, texture place) */
++#define FP32  0x40u         /* the program's results are in r0, r2 */
++
++u8* vm_base; u32 ppu_vm_size = MEM, ppu_hle_inject_base;
++static unsigned s_flips;
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { return 0; }
++unsigned cellGcm_flip_request_count(void) { return s_flips; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; return 0; }
++u32 cellGcmResolveOffset(u32 offset) { return offset & 0x7FFFFFFFu; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset & 0x7FFFFFFFu; }
++u32 cellGcmResolveIO(u32 offset) { return offset & 0x7FFFFFFFu; }
++int cellGcmOffsetIsDisplay(u32 offset) { return offset == SCREEN; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; return 0; }
++void rsx_reset_upload_claims(void) {}
++u32 gcm_io_offset_to_ea(u32 offset) { return offset; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++void spu_lockline_time_this_thread(void) {}
++double spu_lockline_waited(unsigned* times) { *times = 0; return 0.0; }
++void (*g_gcm_reads_finish)(void);
++rsx_perf_times g_rsx_perf;
++int rsx_perf_on(void) { return 0; }
++double rsx_perf_now(void) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (double)t.QuadPart / (double)f.QuadPart; }
++
++static rsx_state g;
++static void m(u32 method, u32 v) { rsx_process_method(&g, method, v); }
++static void mf(u32 method, float f) { u32 w; memcpy(&w, &f, 4); m(method, w); }
++static void wf(u32 at, float f) { u32 w; memcpy(&w, &f, 4); for (int i = 0; i < 4; i++) vm_base[at + i] = (u8)(w >> (24 - 8 * i)); }
++
++static void quad(int i, float u, float v)           /* number i, its texture place moved by u, v pixels */
++{
++    static const float xs[4] = { -1, 1, 1, -1 }, ys[4] = { 1, 1, -1, -1 };
++    for (int k = 0; k < 4; k++) {
++        const float a[12] = { xs[k], ys[k], 0, 1, 1, 1, 1, 1, (xs[k] < 0 ? 0 : 1) + u / W, (ys[k] > 0 ? 0 : 1) + v / H, 0, 1 };
++        for (int j = 0; j < 12; j++) wf(QUAD + (u32)(i * 192 + k * 48 + j * 4), a[j]);
++    }
++}
++static void fp_const(u32 at, float x, float y, float z, float w)
++{
++    const float c[4] = { x, y, z, w };
++    for (int i = 0; i < 4; i++) { u32 b; memcpy(&b, &c[i], 4); rsx_test_fp_put_word(vm_base + at + i * 4, b); }
++}
++static void programs(void)
++{
++    u8* p = vm_base + FADE;                         /* r0 = texture 0; r0.z -= 1/255 */
++    rsx_test_fp_instr(p, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_INSRC_TC0,
++                      RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_instr(p + 16, RSX_TEST_FP_OPC(3) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_END, RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_put_word(p + 24, 2u | RSX_TEST_FP_SWZ_IDENT);
++    fp_const(FADE + 32, 0, 0, -1.0f / 255.0f, 0);
++    rsx_test_fp_tex_r0_tc0(vm_base + SHOW, 0);
++    p = vm_base + BOTH;                             /* r0 = texture 0; r2 = texture 0 - 1/255 in z: targets A and B */
++    rsx_test_fp_instr(p, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_INSRC_TC0,
++                      RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_instr(p + 16, RSX_TEST_FP_OPC(3) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_OUTREG(2) | RSX_TEST_FP_END, RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_put_word(p + 24, 2u | RSX_TEST_FP_SWZ_IDENT);
++    fp_const(BOTH + 32, 0, 0, -1.0f / 255.0f, 0);
++    u8 vp[48];
++    rsx_test_vp_mov_out(vp, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++    rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 0);
++    rsx_test_vp_mov_out(vp + 32, 8, RSX_TEST_VP_SWZ_IDENT, 7, 1);
++    m(NV4097_SET_TRANSFORM_PROGRAM_LOAD, 0);
++    for (u32 k = 0; k < 12; k++) { u32 w; memcpy(&w, vp + k * 4, 4); m(NV4097_SET_TRANSFORM_PROGRAM + k * 4, w); }
++    m(NV4097_SET_TRANSFORM_PROGRAM_START, 0);
++}
++static void target(u32 a, u32 b, u32 w, u32 h)      /* b: target B, or 0 */
++{
++    m(NV4097_SET_CONTEXT_DMA_COLOR_A, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++    m(NV4097_SET_CONTEXT_DMA_ZETA, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++    m(NV4097_SET_SURFACE_FORMAT, 8u | (2u << 5) | (1u << 8));       /* A8R8G8B8, D24S8 */
++    m(NV4097_SET_SURFACE_PITCH_A, w * 4);
++    m(NV4097_SET_SURFACE_COLOR_AOFFSET, a);
++    if (b) m(NV4097_SET_SURFACE_COLOR_BOFFSET, b);
++    m(NV4097_SET_SURFACE_ZETA_OFFSET, ZETA);
++    m(NV4097_SET_SURFACE_COLOR_TARGET, b ? 0x13u : 1u);
++    m(NV4097_SET_SURFACE_CLIP_HORIZONTAL, w << 16); m(NV4097_SET_SURFACE_CLIP_VERTICAL, h << 16);
++    m(NV4097_SET_VIEWPORT_HORIZONTAL, w << 16);     m(NV4097_SET_VIEWPORT_VERTICAL, h << 16);
++    m(NV4097_SET_SCISSOR_HORIZONTAL, w << 16);      m(NV4097_SET_SCISSOR_VERTICAL, h << 16);
++    mf(0x0A20, w * 0.5f); mf(0x0A24, h * 0.5f);  mf(0x0A28, 0.5f); mf(0x0A2C, 0.0f);
++    mf(0x0A30, w * 0.5f); mf(0x0A34, h * -0.5f); mf(0x0A38, 0.5f); mf(0x0A3C, 0.0f);
++}
++static u32 s_tw = W, s_th = H;                     /* the texture's size */
++static void texture(u32 off, u32 fmt)
++{
++    m(NV4097_SET_TEXTURE_OFFSET, off);
++    m(NV4097_SET_TEXTURE_FORMAT, 1u | (2u << 4) | (fmt << 8) | (1u << 16));
++    m(NV4097_SET_TEXTURE_ADDRESS, 3u | (3u << 8) | (3u << 16));
++    m(NV4097_SET_TEXTURE_CONTROL0, 0x80000000u | ((12u << 8) << 7));
++    m(NV4097_SET_TEXTURE_CONTROL1, 0xAAE4u);
++    m(NV4097_SET_TEXTURE_CONTROL3, s_tw * 4);
++    m(NV4097_SET_TEXTURE_FILTER, (1u << 16) | (1u << 24) | (1u << 13));
++    m(NV4097_SET_TEXTURE_IMAGE_RECT, (s_tw << 16) | s_th);
++}
++static void draw(int q, u32 fp, int ztest, int zwrite)
++{
++    static const u32 attr[3] = { 0, 3, 8 };
++    for (u32 a = 0; a < 3; a++) {
++        m(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + attr[a] * 4, QUAD + (u32)q * 192 + a * 16u);
++        m(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + attr[a] * 4, 2u | (4u << 4) | (48u << 8));
++    }
++    m(NV4097_SET_COLOR_MASK, 0x01010101u);
++    m(NV4097_SET_DEPTH_TEST_ENABLE, ztest); m(NV4097_SET_DEPTH_FUNC, 0x207); m(NV4097_SET_DEPTH_MASK, zwrite);
++    m(NV4097_SET_SHADER_CONTROL, FP32); m(NV4097_SET_SHADER_PROGRAM, fp | 1u);
++    m(NV4097_SET_BEGIN_END, RSX_PRIMITIVE_QUADS);
++    m(NV4097_DRAW_ARRAYS, 3u << 24);
++    m(NV4097_SET_BEGIN_END, 0);
++}
++static void frame_end(u32 shown)                    /* as the game: the layer is copied, and the picture samples the copy */
++{
++    target(SCREEN, 0, s_d3d.width, s_d3d.height); texture(shown, 0xA5); draw(0, SHOW, 0, 0);
++    s_flips++;
++    rsx_d3d12_backend_pump_messages();
++    rsx_d3d12_backend_present();
++}
++
++/* The pixels of a target: r, g, b, a. */
++static int pixels(u32 off, u8* out)
++{
++    const int i = off_rt_find(off);
++    if (i < 0) return 0;
++    OffRT* r = &s_d3d.off_rt[i];
++    const u32 pitch = (W * 4 + 255) & ~255u, fi = s_d3d.frame_index;
++    static ID3D12Resource* rb;
++    if (!rb) {
++        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++        D3D12_RESOURCE_DESC rd = {0};
++        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = (u64)pitch * H; rd.Height = 1; rd.DepthOrArraySize = 1;
++        rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&rb))) return 0;
++    }
++    wait_for_gpu();
++    s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
++    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
++    const D3D12_RESOURCE_STATES was = r->st;
++    off_rt_transition(i, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    D3D12_TEXTURE_COPY_LOCATION d = {0}, s = {0};
++    d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    d.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)r->dxgi; d.PlacedFootprint.Footprint.Width = W;
++    d.PlacedFootprint.Footprint.Height = H; d.PlacedFootprint.Footprint.Depth = 1; d.PlacedFootprint.Footprint.RowPitch = pitch;
++    s.pResource = r->res; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &d, 0, 0, 0, &s, NULL);
++    off_rt_transition(i, was);
++    s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
++    ID3D12CommandList* cl[] = { (ID3D12CommandList*)s_d3d.cmd_list };
++    s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cl);
++    wait_for_gpu();
++    u8* p = NULL; D3D12_RANGE all = { 0, (SIZE_T)pitch * H }, none = { 0, 0 };
++    if (FAILED(rb->lpVtbl->Map(rb, 0, &all, (void**)&p)) || !p) return 0;
++    for (u32 y = 0; y < H; y++) memcpy(out + y * W * 4, p + y * pitch, W * 4);
++    rb->lpVtbl->Unmap(rb, 0, &none);
++    return 1;
++}
++
++static u8 want[W * H * 4], got[W * H * 4], tmp[W * H * 4];
++static u32 rnd(void) { static u32 s = 2463534242u; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
++static void forget(u32 off)                         /* the next pass makes the target anew, from guest memory */
++{
++    const int i = off_rt_find(off);
++    if (i >= 0) { wait_for_gpu(); s_d3d.off_rt[i].w = 0; }
++}
++static void splashes(u32 at)                        /* mud in guest memory (A, R, G, B) and in want[] (r, g, b, a) */
++{
++    memset(want, 0, sizeof want);
++    for (int n = 0; n < 90; n++) {
++        const int cx = (int)(rnd() % W), cy = (int)(rnd() % H), rad = 3 + (int)(rnd() % 22);
++        const u8 dark = (u8)(rnd() | 1), life = (u8)(40 + rnd() % 216), a = (u8)rnd();
++        for (int y = cy - rad; y <= cy + rad; y++) for (int x = cx - rad; x <= cx + rad; x++) {
++            if (x < 0 || y < 0 || x >= (int)W || y >= (int)H || (x - cx) * (x - cx) + (y - cy) * (y - cy) > rad * rad) continue;
++            u8* p = want + ((u32)y * W + (u32)x) * 4; p[0] = 255; p[1] = (u8)(dark ^ (x * 7 + y)); p[2] = life; p[3] = a;
++        }
++    }
++    for (u32 i = 0; i < W * H; i++) { u8* d = vm_base + at + i * 4; const u8* s = want + i * 4; d[0] = s[3]; d[1] = s[0]; d[2] = s[1]; d[3] = s[2]; }
++    forget(at);
++}
++static void work(int dx, int dy)                    /* one pass, as it should come out */
++{
++    memcpy(tmp, want, sizeof tmp);
++    for (int y = 0; y < (int)H; y++) for (int x = 0; x < (int)W; x++) {
++        const int sx = x + dx < 0 ? 0 : x + dx >= (int)W ? (int)W - 1 : x + dx, sy = y + dy < 0 ? 0 : y + dy >= (int)H ? (int)H - 1 : y + dy;
++        u8* d = want + (y * (int)W + x) * 4; memcpy(d, tmp + (sy * (int)W + sx) * 4, 4);
++        if (d[2]) d[2]--;
++    }
++}
++
++/* Fresh mud: a few rectangles of one colour into the target, by draws that read another texture. */
++static void splash(int f)
++{
++    for (int n = 0; n < 4; n++) {
++        const int q = 3 + (f * 4 + n) % 64, x0 = (int)(rnd() % (W - 40)), y0 = (int)(rnd() % (H - 40)), x1 = x0 + 5 + (int)(rnd() % 35), y1 = y0 + 5 + (int)(rnd() % 35);
++        const float xs[4] = { (float)x0, (float)x1, (float)x1, (float)x0 }, ys[4] = { (float)y0, (float)y0, (float)y1, (float)y1 };
++        for (int k = 0; k < 4; k++) {
++            const float a[12] = { xs[k] * 2 / W - 1, 1 - ys[k] * 2 / H, 0, 1, 1, 1, 1, 1, 0.5f, 0.5f, 0, 1 };
++            for (int j = 0; j < 12; j++) wf(QUAD + (u32)(q * 192 + k * 48 + j * 4), a[j]);
++        }
++        texture(PAINT, 0xA5); draw(q, SHOW, 0, 0);
++        for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) { u8* d = want + (y * (int)W + x) * 4; d[0] = 255; d[1] = 77; d[2] = 255; d[3] = 200; }
++    }
++}
++
++/* Tracks as the game draws them: one indexed draw of small rectangles that take 1/255 off the blue lane where they
++ * are, from the texel dx, dy away. Each has its own six vertices, or four and two triangles that share them. */
++typedef struct { int x, y, w, h; } Rect;
++static void tracks(int slot, const Rect* rc, int n, int shared, int dx, int dy)
++{
++    static const u32 attr[3] = { 0, 3, 8 };
++    static const u8 corner[6] = { 0, 1, 2, 0, 2, 3 };
++    const u32 va = VERTS + (u32)slot * 0x8000u, ia = INDEX + (u32)slot * 0x1000u;
++    const float X = (float)s_tw, Y = (float)s_th;
++    const int per = shared ? 4 : 6;
++    for (int i = 0; i < n; i++) {
++        for (int k = 0; k < per; k++) {
++            const int c = shared ? k : corner[k];
++            const float x = (float)(rc[i].x + (c == 1 || c == 2 ? rc[i].w : 0)), y = (float)(rc[i].y + (c >= 2 ? rc[i].h : 0));
++            const float a[12] = { x * 2 / X - 1, 1 - y * 2 / Y, 0, 1, 1, 1, 1, 1, (x + dx) / X, (y + dy) / Y, 0, 1 };
++            for (int j = 0; j < 12; j++) wf(va + (u32)((i * per + k) * 48 + j * 4), a[j]);
++        }
++        for (int k = 0; k < 6; k++) { const u32 v = (u32)(i * per + (shared ? corner[k] : k)); u8* p = vm_base + ia + (u32)(i * 6 + k) * 2; p[0] = (u8)(v >> 8); p[1] = (u8)v; }
++    }
++    for (u32 a = 0; a < 3; a++) {
++        m(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + attr[a] * 4, va + a * 16u);
++        m(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + attr[a] * 4, 2u | (4u << 4) | (48u << 8));
++    }
++    m(NV4097_SET_INDEX_ARRAY_ADDRESS, ia); m(NV4097_SET_INDEX_ARRAY_DMA, 1u << 4);
++    m(NV4097_SET_COLOR_MASK, 0x01010101u);
++    m(NV4097_SET_DEPTH_TEST_ENABLE, 0); m(NV4097_SET_DEPTH_FUNC, 0x207); m(NV4097_SET_DEPTH_MASK, 0);
++    m(NV4097_SET_SHADER_CONTROL, FP32); m(NV4097_SET_SHADER_PROGRAM, FADE | 1u);
++    m(NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
++    for (u32 at = 0, all = (u32)n * 6; at < all; at += 256) m(NV4097_DRAW_INDEX_ARRAY, ((all - at < 256 ? all - at : 256) - 1) << 24 | at);
++    m(NV4097_SET_BEGIN_END, 0);
++}
++static void tracks_work(const Rect* rc, int n, int dx, int dy)
++{
++    memcpy(tmp, want, sizeof tmp);
++    for (int i = 0; i < n; i++) for (int y = rc[i].y; y < rc[i].y + rc[i].h; y++) for (int x = rc[i].x; x < rc[i].x + rc[i].w; x++) {
++        const int sx = x + dx < 0 ? 0 : x + dx >= (int)W ? (int)W - 1 : x + dx, sy = y + dy < 0 ? 0 : y + dy >= (int)H ? (int)H - 1 : y + dy;
++        u8* d = want + (y * (int)W + x) * 4; memcpy(d, tmp + (sy * (int)W + sx) * 4, 4);
++        if (d[2]) d[2]--;
++    }
++}
++
++static int s_old, s_bad;
++static void compare(const char* name, u32 off, int need_same)
++{
++    u32 wrong = 0, blocks = 0, partly = 0;      /* blocks of 16x16: its whole content wrong, or a part */
++    if (!pixels(off, got)) { printf("FAIL %s: nothing to read\n", name); s_bad++; return; }
++    for (u32 by = 0; by < H; by += 16) for (u32 bx = 0; bx < W; bx += 16) {
++        u32 n = 0, lit = 0;
++        for (u32 y = by; y < by + 16 && y < H; y++) for (u32 x = bx; x < bx + 16; x++) {
++            const u8 *a = want + (y * W + x) * 4, *b = got + (y * W + x) * 4;
++            lit += a[0] != 0; n += memcmp(a, b, 4) != 0;
++        }
++        wrong += n; blocks += n && n >= lit; partly += n && n < lit;
++    }
++    const int ok = !wrong || (s_old && !need_same);
++    if (!ok) s_bad++;
++    printf("%s %s: %u of %u pixels wrong, %u of 240 blocks altogether, %u partly\n", !ok ? "FAIL" : wrong ? "old " : "ok  ", name, wrong, W * H, blocks, partly);
++}
++static u64 copies(void)
++{
++#ifdef OLD_BACKEND
++    return 0;
++#else
++    return s_self_stats.copies;
++#endif
++}
++static void counted(const char* name, u64 from, u64 should)
++{
++#ifndef OLD_BACKEND
++    if (s_old) should = 0;
++    const u64 n = copies() - from;
++    if (n != should) s_bad++;
++    printf("%s %s: %llu copies for %llu\n", n == should ? "ok  " : "FAIL", name, n, should);
++#else
++    (void)name; (void)from; (void)should;
++#endif
++}
++
++int main(int argc, char** argv)
++{
++    int timed = 0;
++    for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "old")) s_old = 1; if (!strcmp(argv[i], "time")) timed = 1; }
++    setvbuf(stdout, NULL, _IONBF, 0);
++    _putenv("PS3_WINDOW_QUIET=1"); _putenv("D3D12_VSYNC=0");
++    if (s_old) _putenv("RSX_SELF_COPY=0");
++    vm_base = (u8*)calloc(1, MEM);
++    rsx_state_init(&g);
++    if (!vm_base || rsx_d3d12_backend_init(1280, 720, "self-read test")) { printf("SKIP: no D3D12 device\n"); return 77; }
++    programs();
++    quad(0, 0, 0); quad(1, 3, 1); quad(2, -2, -1);
++    texture(MUD, 0xA5);
++    u64 n0 = copies();
++
++    /* The game's pass: a place reads itself. */
++    splashes(MUD);
++    for (int f = 0; f < 150; f++) {
++        target(MUD, 0, W, H); texture(MUD, 0xA5); draw(0, FADE, 0, 0); work(0, 0);
++        target(OTHER, 0, W, H); texture(MUD, 0xA5); draw(0, SHOW, 0, 0);
++        frame_end(OTHER);
++        if (f == 0 || f == 20) compare(f ? "fades, 21 rounds" : "fades, 1 round", MUD, 0);
++    }
++    compare("fades, 150 rounds", MUD, 0); compare("fades, the copy the picture uses", OTHER, 0);
++    counted("fades", n0, 150); n0 = copies();
++
++    /* Fresh mud each picture, drawn before the pass or after it; or a clear before it. One picture alone
++     * shows what a single pass loses, from a target that was right. */
++    for (u32 i = 0; i < W * H; i++) { u8* d = vm_base + PAINT + i * 4; d[0] = 200; d[1] = 255; d[2] = 77; d[3] = 255; }
++    for (int k = 0; k < 4; k++) {
++        static const char* const names[4] = { "fresh mud before the pass, 60 pictures", "fresh mud after the pass, 60 pictures", "fresh mud before the pass, 1 picture", "a clear before the pass, 60 pictures" };
++        splashes(MUD);
++        for (int f = 0; f < (k == 2 ? 1 : 60); f++) {
++            target(MUD, 0, W, H);
++            if (k == 3) { m(NV4097_SET_COLOR_CLEAR_VALUE, 0xC8FF4DFFu); m(NV4097_CLEAR_SURFACE, 0xF0);
++                          for (u32 i = 0; i < W * H; i++) { u8* d = want + i * 4; d[0] = 255; d[1] = 77; d[2] = 255; d[3] = 200; } }
++            if (k == 0 || k == 2) splash(f);
++            texture(MUD, 0xA5); draw(0, FADE, 0, 0); work(0, 0);
++            if (k == 1) splash(f);
++            target(OTHER, 0, W, H); texture(MUD, 0xA5); draw(0, SHOW, 0, 0);
++            frame_end(OTHER);
++        }
++        compare(names[k], MUD, 0); counted(names[k], n0, k == 2 ? 1 : 60); n0 = copies();
++    }
++
++    /* Many in one picture. */
++    splashes(MUD);
++    for (int f = 0; f < 10; f++) {
++        for (int i = 0; i < 20; i++) { target(MUD, 0, W, H); texture(MUD, 0xA5); draw(0, FADE, 0, 0); work(0, 0); }
++        frame_end(MUD);
++    }
++    compare("20 a picture, 10 pictures", MUD, 0); counted("20 a picture", n0, 200); n0 = copies();
++
++    /* A place reads its neighbour, which the same draw also writes. */
++    splashes(MUD);
++    for (int f = 0; f < 60; f++) {
++        target(MUD, 0, W, H); texture(MUD, 0xA5); draw(1 + (f & 1), FADE, 0, 0); work(f & 1 ? -2 : 3, f & 1 ? -1 : 1);
++        frame_end(MUD);
++    }
++    compare("reads its neighbours, 60 rounds", MUD, 0); counted("neighbours", n0, 60); n0 = copies();
++
++    /* Target B of two is read. */
++    splashes(OTHER);
++    for (int f = 0; f < 40; f++) {
++        target(MUD, OTHER, W, H); texture(OTHER, 0xA5); draw(0, BOTH, 0, 0); work(0, 0);
++        frame_end(OTHER);
++    }
++    compare("reads target B, 40 rounds", OTHER, 0); counted("target B", n0, 40); n0 = copies();
++
++    /* Another target is read: nothing to copy, and nothing may change with the switch. */
++    splashes(MUD);
++    target(MUD, 0, W, H); texture(MUD, 0xA5); draw(0, FADE, 0, 0); work(0, 0); frame_end(MUD);
++    compare("the picture to copy from", MUD, 0);
++    n0 = copies();
++    for (int f = 0; f < 20; f++) { target(OTHER, 0, W, H); texture(MUD, 0xA5); draw(0, SHOW, 0, 0); frame_end(OTHER); }
++    memcpy(want, got, sizeof want);
++    compare("another target is read", OTHER, 1); counted("another target", n0, 0);
++
++    /* The same textures bound for a draw that reads itself and for one that does not. */
++    splashes(MUD); n0 = copies();
++    for (int f = 0; f < 30; f++) {
++        target(MUD, 0, W, H); texture(MUD, 0xA5); draw(0, FADE, 0, 0); work(0, 0);
++        target(OTHER, 0, W, H); draw(0, SHOW, 0, 0);
++        target(MUD, 0, W, H); draw(0, FADE, 0, 0); work(0, 0);
++        target(OTHER, 0, W, H); draw(0, SHOW, 0, 0);
++        frame_end(OTHER);
++    }
++    compare("one set of textures for both kinds", OTHER, 0); counted("both kinds", n0, 60);
++
++    /* Tracks: small draws that read the target where they are, or a place beside it, over each other and one after
++     * the other; now and then something else is drawn or cleared in between. Only what was drawn may be copied. */
++    for (int k = 0; k < 3; k++) {
++        static const char* const names[3] = { "tracks, 40 pictures of 15", "tracks that read beside them", "tracks with other draws and clears between" };
++        splashes(MUD); n0 = copies();
++#ifndef OLD_BACKEND
++        u64 p0 = 0;
++#endif
++        int x = 100, y = 60;
++        for (int f = 0; f < 40; f++) {
++            target(MUD, 0, W, H); texture(MUD, 0xA5);
++            for (int i = 0; i < 15; i++) {
++                const int w = 1 + (int)(rnd() % 12), h = 1 + (int)(rnd() % 12), dx = k ? (int)(rnd() % 31) - 15 : 0, dy = k ? (int)(rnd() % 31) - 15 : 0;
++                if (rnd() % 5 == 0) { x = (int)(rnd() % (W - 12)); y = (int)(rnd() % (H - 12)); }
++                x += (int)(rnd() % 7) - 3; y += (int)(rnd() % 7) - 3;
++                x = x < 0 ? 0 : x > (int)W - 12 ? (int)W - 12 : x; y = y < 0 ? 0 : y > (int)H - 12 ? (int)H - 12 : y;
++                const Rect rc = { x, y, w, h };
++                tracks(i, &rc, 1, i & 1, dx, dy); tracks_work(&rc, 1, dx, dy);
++                if (k == 2 && i == 7 && f % 3 == 0) { splash(f); texture(MUD, 0xA5); }
++                if (k == 2 && i == 11 && f % 10 == 9) {
++                    m(NV4097_SET_COLOR_CLEAR_VALUE, 0xC8FF4DFFu); m(NV4097_CLEAR_SURFACE, 0xF0);
++                    for (u32 j = 0; j < W * H; j++) { u8* d = want + j * 4; d[0] = 255; d[1] = 77; d[2] = 255; d[3] = 200; }
++                }
++            }
++            target(OTHER, 0, W, H); texture(MUD, 0xA5); draw(0, SHOW, 0, 0);
++            frame_end(OTHER);
++#ifndef OLD_BACKEND
++            if (!f) p0 = s_self_stats.pixels;
++#endif
++        }
++        compare(names[k], MUD, 0); counted(names[k], n0, 600);
++#ifndef OLD_BACKEND
++        if (k < 2 && s_self_copy == 1) {
++            const double a = (double)(s_self_stats.pixels - p0) / (39 * 15);
++            if (a > 400) s_bad++;
++            printf("%s %s: %.0f pixels a copy of %u\n", a > 400 ? "FAIL" : "ok  ", names[k], a, W * H);
++        }
++#endif
++    }
++
++    /* Several tracks in one draw, far from each other: 14 rectangles in 3 groups (84 vertices), 42 (252), or 90, which is
++     * more than one batch of indices. None touches another of the same draw. */
++    for (int k = 0; k < 6; k++) {
++        static const char* const names[3] = { "14 tracks in a draw", "42 tracks in a draw", "90 tracks in a draw" };
++        const int n = k % 3 == 0 ? 14 : k % 3 == 1 ? 42 : 90, groups = 3, off = k >= 3;
++        char name[80]; snprintf(name, sizeof name, "%s, %s", names[k % 3], off ? "read beside them" : "read where they are");
++        splashes(MUD); n0 = copies();
++#ifndef OLD_BACKEND
++        u64 p0 = 0;
++#endif
++        for (int f = 0; f < 30; f++) {
++            target(MUD, 0, W, H); texture(MUD, 0xA5);
++            for (int i = 0; i < 8; i++) {
++                Rect rc[90]; const int dx = off ? (int)(rnd() % 21) - 10 : 0, dy = off ? (int)(rnd() % 21) - 10 : 0;
++                for (int g = 0, o = 0; g < groups; g++) {               /* a group: a strip of rectangles side by side in its third */
++                    const int in = (n * (g + 1)) / groups - o, gx = g * 107 + (int)(rnd() % 40), gy = (int)(rnd() % (H - 12));
++                    for (int t = 0; t < in; t++, o++) { rc[o].x = gx + t * 2; rc[o].y = gy + (int)(rnd() % 5); rc[o].w = 2; rc[o].h = 1 + (int)(rnd() % 7); }
++                }
++                tracks(i, rc, n, i & 1, dx, dy); tracks_work(rc, n, dx, dy);
++            }
++            target(OTHER, 0, W, H); texture(MUD, 0xA5); draw(0, SHOW, 0, 0);
++            frame_end(OTHER);
++#ifndef OLD_BACKEND
++            if (!f) p0 = s_self_stats.pixels;
++#endif
++        }
++        compare(name, MUD, 0); counted(name, n0, 240);
++#ifndef OLD_BACKEND
++        if (s_self_copy == 1) printf("ok   %s: %.0f pixels a copy of %u\n", name, (double)(s_self_stats.pixels - p0) / (29 * 8), W * H);
++#endif
++    }
++
++#ifndef OLD_BACKEND
++    if (timed) {                                    /* 15 tracks a picture in maps of 1024x1024: no copies, where drawn, whole */
++        double t[3] = { 0, 0, 0 }, cpu[3] = { 0, 0, 0 }, ask[3] = { 0, 0, 0 };
++        s_tw = s_th = 1024;
++        for (int r = 0; r < 33; r++) {
++            s_self_copy = r % 3;
++            for (int f = 0; f < 22; f++) {
++                if (f == 2) { wait_for_gpu(); t[r % 3] -= r < 3 ? 0 : rsx_perf_now(); }
++                const double c = rsx_perf_now();
++                for (int i = 0; i < 15; i++) { target(BIG, 0, 1024, 1024); texture(BIG, 0xA5); Rect rc[14]; for (int t = 0; t < 14; t++) { rc[t].x = 20 + i * 20 + (t % 4) * 190 + t; rc[t].y = 30 + f * 9 + (t % 4) * 200; rc[t].w = 9; rc[t].h = 7; } tracks(i, rc, 14, 0, 0, 0); }
++                if (f >= 2 && r >= 3) ask[r % 3] += rsx_perf_now() - c;
++                s_tw = W; s_th = H; frame_end(OTHER); s_tw = s_th = 1024;
++                if (f >= 2 && r >= 3) cpu[r % 3] += rsx_perf_now() - c;
++            }
++            wait_for_gpu(); t[r % 3] += r < 3 ? 0 : rsx_perf_now();
++        }
++        s_tw = W; s_th = H;
++        for (int k = 0; k < 3; k++) printf("time: 15 draws of 14 tracks a picture in a map of 1024x1024, %s: %.3f ms a picture, %.3f to ask for them, %.3f to record and wait\n",
++                                           k == 0 ? "no copies" : k == 1 ? "copied where drawn" : "copied whole", 1e3 * t[k] / 200, 1e3 * ask[k] / 200, 1e3 * (cpu[k] - ask[k]) / 200);
++        s_self_copy = 1;
++    }
++    if (timed) {                                    /* the same pictures with and without the copies, in turns */
++        double t[2] = { 0, 0 }, cpu[2] = { 0, 0 }; const int per = 200, pics = 60;
++        for (int r = 0; r < 10; r++) {
++            s_self_copy = !(r & 1);
++            wait_for_gpu(); const double a = rsx_perf_now();
++            for (int f = 0; f < pics / 10 * 2; f++) {
++                for (int i = 0; i < per; i++) { target(MUD, 0, W, H); texture(MUD, 0xA5); draw(0, FADE, 0, 0); }
++                const double c = rsx_perf_now(); frame_end(MUD); cpu[s_self_copy] += rsx_perf_now() - c;
++            }
++            wait_for_gpu(); t[s_self_copy] += rsx_perf_now() - a;
++        }
++        const double n = (double)per * pics;
++        printf("time: a draw %.2f us without a copy, %.2f with; the copy costs %.2f us\n", 1e6 * t[0] / n, 1e6 * t[1] / n, 1e6 * (t[1] - t[0]) / n);
++        printf("time: of that the drawing thread, waits for the card included: %.2f and %.2f us\n", 1e6 * cpu[0] / n, 1e6 * cpu[1] / n);
++    }
++#else
++    (void)timed;
++#endif
++    printf("%s\n", s_bad ? "FAILED" : "PASS");
++    fflush(stdout);
++    ExitProcess(s_bad ? 1 : 0);                     /* helper threads of the shader list may still run */
++}
+diff --git a/tools/test_d3d12_self_read.py b/tools/test_d3d12_self_read.py
+new file mode 100644
+index 00000000..8aeecf3e
+--- /dev/null
++++ b/tools/test_d3d12_self_read.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""A draw that samples the surface it draws to, on the vtable D3D12 path (Windows).
++
++Builds libs/video/tests/test_d3d12_self_read.c (which includes rsx_d3d12_backend.c) with clang-cl, or with the
++compiler in CC, and runs it on the first graphics card and on WARP; every pixel must be right. Arguments go to
++the program ("old", "time"). Skips off Windows and without a D3D12 device.
++"""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_self_read.c", "runtime/platform/ps3_status.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_d3d12_pipes", "rsx_shader_store", "rsx_shader_hints", "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling", "rsx_vertex_jobs", "rsx_index_cache")]
++LIBS = ("d3d12", "dxgi", "dxguid", "d3dcompiler", "user32", "gdi32", "ole32")
++INCLUDES = ("include", "libs/video", "libs", "runtime", ".")
++
++
++def build(cc, exe, tmp, defines=()):
++    if "clang-cl" in Path(cc).name.lower():
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS", *["/D" + d for d in defines],
++               *["/I" + i for i in INCLUDES], f"/Fo{tmp}\\", *SOURCES, f"/Fe{exe}", "/link", *[l + ".lib" for l in LIBS]]
++    else:
++        cmd = [cc, "-std=gnu17", "-O1", "-w", "-D_WIN32_WINNT=0x0A00", *["-D" + d for d in defines],
++               *["-I" + i for i in INCLUDES], *SOURCES, "-o", str(exe), "-static", *["-l" + l for l in LIBS]]
++    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc:
++        print("FAIL: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 1
++    with tempfile.TemporaryDirectory(prefix="d3d12-self-") as tmp:
++        exe = Path(tmp) / "test_d3d12_self_read.exe"
++        r = build(cc, exe, tmp)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        bad = 0
++        for name, extra in (("first card", {}), ("WARP", {"RSX_D3D12_WARP": "1"})):
++            run = subprocess.run([str(exe), *sys.argv[1:]], cwd=tmp, capture_output=True, text=True, timeout=300, env={**os.environ, **extra})
++            lines = [l for l in run.stdout.splitlines() if l.startswith(("ok", "old", "FAIL", "SKIP", "PASS", "time", "[D3D12] device"))]
++            print(f"== {name}\n" + "\n".join(lines))
++            if run.returncode not in (0, 77):
++                print(f"exit code {run.returncode}\n{run.stderr[-2000:]}")
++                bad = 1
++        print("FAILED" if bad else "PASS")
++        return bad
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.56.1.windows.1
+

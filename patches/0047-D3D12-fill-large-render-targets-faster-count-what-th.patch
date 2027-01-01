@@ -1,7 +1,7 @@
 From dbca0a17464f38bb7c88c19264d5441e8f67841a Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 12:57:50 +0100
-Subject: [PATCH 47/66] D3D12: fill large render targets faster; count what the
+Subject: [PATCH 47/70] D3D12: fill large render targets faster; count what the
  drawing thread makes itself
 
 The byte order loop for a new A8R8G8B8 target is a rotation the compiler

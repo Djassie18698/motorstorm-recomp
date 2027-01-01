@@ -1,7 +1,7 @@
 From c7b4dcb078d63368df39a7d8501f052b31516a0d Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 22:28:52 +0100
-Subject: [PATCH 25/66] rsx d3d12: the fog unit: FOGC.y is the fog factor, not
+Subject: [PATCH 25/70] rsx d3d12: the fog unit: FOGC.y is the fog factor, not
  the coordinate
 
 SET_FOG_MODE (0x08CC) and SET_FOG_PARAMS (0x08D0) were dropped, and the
