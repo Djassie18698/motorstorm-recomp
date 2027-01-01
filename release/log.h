@@ -3,6 +3,7 @@
  *   - a line that comes again and again, with other numbers in it, is written KEEP times and then only counted;
  *     every minute one line has the counts
  *   - the game's folder and the player's own folder are left out of paths
+ *   - after LIMIT bytes only the lines that matter() are still written, in the RESERVE, and one line says so
  *   - the last LAST lines are repeated at the end, complete: what happened before a crash
  * MS_LOG_ALL=1 writes every line. The game writes into a pipe and is not held up by any of this. */
 #include <windows.h>
@@ -15,7 +16,11 @@
 #define LAST 150
 #define KEYS 4096               /* different lines; more than that are not told apart any more */
 #define LINE 1000               /* the rest of a longer line is dropped */
-#define LIMIT 1800000           /* the whole file stays under 2 MB, the last lines included */
+/* RecompLauncher sends at most the last 2 MB of a log. LIMIT + RESERVE + the last lines (151 KB) stay under 2,000,000 bytes. */
+#ifndef LIMIT
+#define LIMIT 1500000
+#endif
+#define RESERVE 320000          /* eight hours of [status] lines, one in ten seconds */
 #ifndef VERSION
 #define VERSION "development"
 #endif
@@ -25,14 +30,30 @@ static struct key keys[KEYS + 1];                       /* the last one is for a
 static char last[LAST][LINE + 8], home[2][1024];
 static unsigned long long lines, written;
 static HANDLE log_out;
-static int log_all;
+static int log_all, full;                               /* full: lines were left out because of LIMIT */
 
-static void put(const char* s)
+static void out(const char* s)
 {
     DWORD n;
-    if (written > LIMIT) return;
     WriteFile(log_out, s, (DWORD)strlen(s), &n, NULL);
     written += strlen(s);
+}
+
+/* Lines that say how fast it ran, what did not reach the screen and how it ended. */
+static int matter(const char* s)
+{
+    return !strncmp(s, "[status]", 8) || !strncmp(s, "[CRASH]", 7) || !strncmp(s, "[quit]", 6) || strstr(s, "Present failed") != NULL;
+}
+
+/* Whole lines, with their end. */
+static void put(const char* s)
+{
+    if (written + strlen(s) <= LIMIT && !full) { out(s); return; }
+    if (!full) {
+        full = 1;
+        out("[log] this file is full: from here on only the lines about speed, pictures and how it ended, the rest is left out\r\n");
+    }
+    if (matter(s) && written + strlen(s) <= LIMIT + RESERVE) out(s);
 }
 
 static int same(char a, char b)                         /* as Windows compares paths, for plain letters */
@@ -104,7 +125,7 @@ static void one_line(char* s)
     hide(s);
     if (strlen(s) > LINE) s[LINE] = 0;                  /* a short folder makes it longer */
     strcpy(last[lines++ % LAST], s);
-    if (!log_all && s[0] && strncmp(s, "[status]", 8)) {
+    if (!log_all && s[0] && !matter(s)) {
         const unsigned long long h = key_of(s);
         unsigned i = (unsigned)(h % KEYS), tries = 0;
         while (keys[i].hash && keys[i].hash != h && ++tries < 64) i = (i + 1) % KEYS;
@@ -118,7 +139,7 @@ static void one_line(char* s)
     const ULONGLONG t = GetTickCount64();
     if (!minute) minute = t;
     if (waiting && t - minute >= 60000) { counts(); waiting = 0; minute = t; }
-    if (s) { put(s); put("\r\n"); }
+    if (s) { strcat(s, "\r\n"); put(s); }               /* one_line's buffer has room for that */
 }
 
 static DWORD WINAPI log_reader(LPVOID in)
@@ -187,12 +208,11 @@ static void log_close(HANDLE reader, DWORD rc, ULONGLONG ms)
     char b[120];
     if (WaitForSingleObject(reader, 5000) != WAIT_OBJECT_0) return;     /* something still has the pipe */
     counts();
-    written = 0;                                        /* room for the end, always */
-    if (!log_all && lines) {
-        put("\r\n[log] the last lines, complete:\r\n");
-        for (unsigned long long i = lines > LAST ? lines - LAST : 0; i < lines; i++) { put(last[i % LAST]); put("\r\n"); }
+    if ((!log_all || full) && lines) {                  /* from here on with out(): there is always room for the end */
+        out("\r\n[log] the last lines, complete:\r\n");
+        for (unsigned long long i = lines > LAST ? lines - LAST : 0; i < lines; i++) { out(last[i % LAST]); out("\r\n"); }
     }
     snprintf(b, sizeof b, "\r\n[log] the game ended after %llu:%02llu with code %lu (0x%08lX)\r\n", ms / 60000, ms / 1000 % 60, rc, rc);
-    put(b);
+    out(b);
     CloseHandle(log_out);
 }

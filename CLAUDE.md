@@ -48,7 +48,8 @@ with clang-cl, CMake, Ninja, ffmpeg and a Python environment in `.venv` are need
     sh tools/dev/tk.sh NAME TICKET RACE SECS another ticket (needs a save with all tickets in build/sv/all)
     NOPROF=1 sh tools/dev/bench.sh NAME      frame rate and missing sound in a race
     sh tools/dev/bench.sh NAME               the same with a profile of the sound and drawing threads (this slows the sound)
-    tools\dev\ttv.bat                        the toolkit's 57 tests
+    tools\dev\ttv.bat                        the toolkit's 60 tests
+    python tools\dev\logtest.py              the launcher's log: what it keeps when it gets full (in the environment of tools\env.bat)
 
 Several scripts in `tools/dev` have this PC's paths in them (`I:\Recomps\MotorStorm`, the toolchains): change those on another PC.
 Build the profiler once: `tools\env.bat tools\dev\prof.bat`. The race starts about 105 s after the game does. Useful settings: PERF=1,

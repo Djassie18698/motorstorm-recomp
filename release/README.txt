@@ -21,7 +21,8 @@ WHAT WORKS AND WHAT DOES NOT
   All eight tracks were raced on. The menu after a race hides itself after five seconds: the first press only brings it back.
   Not tried yet: most of the later tickets. Expect faults there.
   Speed: races are made for 30 frames a second. The PC it was made on (Ryzen 7 9800X3D, 16 threads) keeps that nearly all the time.
-  Limited to 6 threads it still ran at about 29 in our tests, with small gaps in the sound; an older processor, or 4 threads, is slower.
+  Limited to 6 threads it still kept 30 in our tests, and 29 to 30 with 4. A thread of an older processor does less work than one of
+  that PC, so expect less there.
   A processor with AVX2 and FMA (most since 2013) is best: without them the game is slower and the sound may have gaps.
 
 CONTROLS AND SETTINGS
@@ -31,7 +32,8 @@ CONTROLS AND SETTINGS
   data\settings.ini has full screen and the keys. It appears after the first start. In RecompLauncher they are on the game's page.
 
 Saves and logs are in the folder "data". When you report a fault, add data\logs\motorstorm.log.
-It says how fast the game ran and what is in the PC (processor, memory, graphics card, Windows), not your name.
+It says how fast the game ran, whether pictures were lost, and what is in the PC (processor, memory, graphics card, Windows), not your
+name.
 
 SOURCE AND LICENSES
   https://github.com/Djassie18698/motorstorm-recomp
