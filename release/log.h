@@ -20,7 +20,7 @@
 #ifndef LIMIT
 #define LIMIT 1500000
 #endif
-#define RESERVE 320000          /* eight hours of [status] lines, one in ten seconds */
+#define RESERVE 320000          /* more than four hours of [status] lines, one in five seconds */
 #ifndef VERSION
 #define VERSION "development"
 #endif
