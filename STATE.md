@@ -137,7 +137,7 @@ seconds of a race, clearly less than this PC on 6 threads, so 30 there is not a 
 The index buffer of a frame was full (2,097,152; Dust Devil needs up to 2.4 million). Draws then took a path that cannot carry
 strips across batches. VP_MAX_INDICES is now 1 << 23, and the log says "index buffer full" if it ever happens again.
 
-## The picture stood still while the game went on (fixed after 0.5.1)
+## The picture stood still while the game went on (fixed in 0.5.2)
 
 A picture had room for 4096 draws. What came after them was dropped without a word: first the instruments, then the draw that
 puts the finished picture on the screen, and without that one nothing new was shown. The game went on, so the log kept saying 30 fps.
@@ -161,7 +161,7 @@ Ten of the 16 new starts went over 4096 draws by the window title, up to 4602. O
 of draws: above 3000 draws a picture 27.2 fps before and 27.1 after (4 starts each), 16.5 and 16.7 ms of the drawing thread. Crowded pictures
 take longer there because everything in them is drawn now (4000 draws and more: 23 to 25 fps). Memory is the same within the spread.
 
-The log itself stopped at 1.8 MB, [status] lines included. Since then those lines, a failed Present and a crash have a reserve of
+The log itself stopped at 1.8 MB, [status] lines included. Since 0.5.2 those lines, a failed Present and a crash have a reserve of
 their own (release/log.h); tools/dev/logtest.py tests that. Below 2 MB in all, which is what RecompLauncher sends.
 
 ## Race starts with a black picture, about one in eight (fixed in 0.2.0)
