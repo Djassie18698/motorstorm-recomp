@@ -22,9 +22,9 @@ WHAT WORKS AND WHAT DOES NOT
   Not tried yet: most of the later tickets. Expect faults there.
   Speed: races are made for 30 frames a second. That is what the PC it was made on (Ryzen 7 9800X3D, 16 threads) gave while nobody
   used it, also when limited to 6 threads. While the PC was in use, the busiest seconds on The Mudpool went down to about 25 frames a
-  second with 16 threads and about 20 with 6; while nobody used it they stayed at 30. Version 0.5.1 did the same. The cause is not
-  known yet. Limited to 4 threads it ran at 29 to 30 on The Grizzly and 23 to 30 on The Mudpool. A thread of an older processor does
-  less work than one of that PC, so expect less there.
+  second with 16 threads and about 20 with 6; while nobody used it they stayed at 30. Version 0.5.1 did the same. On our PC this
+  happens when the graphics card goes into its power saving state; we are working on a fix. Limited to 4 threads it ran at 29 to 30
+  on The Grizzly and 23 to 30 on The Mudpool. A thread of an older processor does less work than one of that PC, so expect less there.
   A processor with AVX2 and FMA (most since 2013) is best: without them the game is slower and the sound may have gaps.
 
 CONTROLS AND SETTINGS

@@ -163,9 +163,10 @@ take longer there because everything in them is drawn now (4000 draws and more: 
 
 **Slower while the PC is in use.** All starts in that table ran while the screen of the development PC was locked. While the PC was in use, the
 busiest seconds on The Mudpool went down to about 25 frames a second with 16 threads and about 20 with 6; while nobody used it they stayed
-at 30. Version 0.5.1 did the same. The cause is not known yet. The drawing thread uses more processor time for the same draws (PERF=1:
-the walk above 3,000 draws 16.5 to 24 ms a picture). Processor clock and other programs' load were as usual. Older figures in this file do
-not say in which state the PC was.
+at 30. Version 0.5.1 did the same. On our PC this happens when the graphics card goes into its power saving state; we are working on a fix.
+Measured with PERF=1 on 16 threads, two starts each, in turns: card left alone (P8 and P5, memory at 405 to 810 MHz) the drawing thread's walk took
+16.7 to 21.2 ms a picture at 3,000 to 4,000 draws, lowest 5 seconds 27.2 fps; card kept awake by a small copy program (P3, 7001 MHz) 9.9 to 11.8 ms
+and 29.8 fps. Nobody logged the card's state in the older starts. With Resizable BAR the driver puts upload heaps in the card's own memory.
 
 The log itself stopped at 1.8 MB, [status] lines included. Since 0.5.2 those lines, a failed Present and a crash have a reserve of
 their own (release/log.h); tools/dev/logtest.py tests that. Below 2 MB in all, which is what RecompLauncher sends.
