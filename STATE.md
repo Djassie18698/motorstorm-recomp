@@ -1,8 +1,8 @@
-# State, 31 December 2026
+# State, 1 January 2027
 
 The game boots, runs its menus and races. A driven race (throttle held by a script) shows the right picture at
 1280x720, and the race clock keeps real time. Races are locked to 30 fps and keep that nearly all the time on the development PC
-(Ryzen 7 9800X3D, 16 threads); with 6 threads they do not yet. Figures under "Speed on 31 December".
+(Ryzen 7 9800X3D, 16 threads), also when it is limited to 6 threads. A real smaller PC is not tested. Figures under "Speed".
 
 Works: menus, save data, bike screen, loading screen, race with 15 vehicles, sunlight and shadows, dust, motion blur,
 auto exposure, HUD, crash camera. No Direct3D error in the last runs.
@@ -82,6 +82,19 @@ Not done or not checked:
 - The 0.5.0 zip itself: setup 184 s on 16 threads, first and second start of The Grizzly 29.8 to 30.0 fps per 5 s, no lost sound; it starts
   with a damaged list and without one. The graphics driver keeps its own cache here, so a first start on another PC can still stutter.
 - Not tried with 0.5.0: sound by ear, an AMD or Intel graphics card, a PC without AVX2, setup from an .iso, RecompLauncher.
+- The Mudpool (15 vehicles, the heaviest), frames per second in the first 40 s / later: 22.1 / 28.9 in the morning, 29.9 / 30.0 with a
+  filled shader cache now. Lost sound there: up to 33% before, 0% now.
+- What made it faster: x86-64-v3 and one address check instead of up to six in the PPU code (PPU_MM_FLAT); guest registers in C
+  locals (`--reg-locals`); SPU floats truncated by the processor (SPU_FLOAT_RZ, needs AVX2 and FMA; the log says "on"); a pool of SPU
+  threads; SPU_MFC_LOOKUP_CACHE=1; the main thread sleeps until a flip is done instead of polling.
+- First start of a track: shaders, pipelines, texture heaps and upload buffers are made in the menus and the loading screen, from
+  shaders/list.txt: checksums, lengths and drawing states, nothing of the game. RSX_SHADER_LIST_OUT=file records such a list,
+  tools/check_shader_list.py checks and joins them. Pictures over 35 ms because of drawing or loading: first race 24 -> 1, The
+  Mudpool 45 -> 0. Later starts read data/shaders.
+- 6 threads (affinity 0x555 on the development PC), The Mudpool: 16.5 / 19.2 -> 26.3 / 27.9 fps. That test still had two vertex helpers
+  that a real 6-thread PC does not get (fixed since, not raced again), so expect less there.
+- Merged chunks and register locals for the SPU code gave no gain and are not used.
+- Two runs of the same program differ by up to 6 fps without the lock. Compare only races with about the same load from other programs.
 
 ## Speed on fewer processor threads (version 0.5.1)
 
@@ -104,20 +117,20 @@ spin without pause, yield or sleep, because the careful one stood behind `_MSC_V
 (now `-fms-volatile`, in the library and in release/setup.py); an SPU's halt unwound the host stack. All fixed in 0.5.1, as is a
 stwcx. that could be lost under an SPU's first PUTLLC (both builds). Figures for players come from the package from now on, with
 the package's compiler. The package with only the spin change, The Grizzly, 6 threads, three races each: 25.2, 26.9, 27.4 fps without
-it, 29.3, 29.6, 29.4 with it; 2.0 to 3.8% of the sound was still missing, and one more race, at low priority, froze for 1.9 s.
-- The Mudpool (15 vehicles, the heaviest), frames per second in the first 40 s / later: 22.1 / 28.9 in the morning, 29.9 / 30.0 with a
-  filled shader cache now. Lost sound there: up to 33% before, 0% now.
-- What made it faster: x86-64-v3 and one address check instead of up to six in the PPU code (PPU_MM_FLAT); guest registers in C
-  locals (`--reg-locals`); SPU floats truncated by the processor (SPU_FLOAT_RZ, needs AVX2 and FMA; the log says "on"); a pool of SPU
-  threads; SPU_MFC_LOOKUP_CACHE=1; the main thread sleeps until a flip is done instead of polling.
-- First start of a track: shaders, pipelines, texture heaps and upload buffers are made in the menus and the loading screen, from
-  shaders/list.txt: checksums, lengths and drawing states, nothing of the game. RSX_SHADER_LIST_OUT=file records such a list,
-  tools/check_shader_list.py checks and joins them. Pictures over 35 ms because of drawing or loading: first race 24 -> 1, The
-  Mudpool 45 -> 0. Later starts read data/shaders.
-- 6 threads (affinity 0x555 on the development PC), The Mudpool: 16.5 / 19.2 -> 26.3 / 27.9 fps. That test still had two vertex helpers
-  that a real 6-thread PC does not get (fixed since, not raced again), so expect less there.
-- Merged chunks and register locals for the SPU code gave no gain and are not used.
-- Two runs of the same program differ by up to 6 fps without the lock. Compare only races with about the same load from other programs.
+it, 29.3, 29.6, 29.4 with it; 2.0 to 3.8% of the sound was still missing, and at low priority it froze for 1.9 and 2.4 s.
+
+**The released 0.5.1 zip** (toolkit 41b7678f, project b60e299), The Grizzly, from 1:55 on, normal 30 fps lock:
+
+| Threads, priority | fps | longest picture | sound missing |
+|---|---|---|---|
+| 6, normal (3 races) | 29.98, 29.97, 29.92 | 48, 46, 89 ms | 0% |
+| 6, low (2 races) | 29.95, 29.97 | 53, 48 ms | 0% |
+| 4, normal (2 races) | 29.55, 29.40 | 80, 76 ms | 0% |
+| 4, normal, only the spin change | 22.56 | 316 ms | 20.7% |
+
+While a race loads one picture takes about 145 ms, on 16 threads too. The fixes were tested together: which one removed the freezes is not
+known. Limits: one track, and this PC tied to fewer threads. A player's i5-8400 (6 threads) with 0.5.0 had 15 to 20 fps in the first
+seconds of a race, clearly less than this PC on 6 threads, so 30 there is not a given.
 
 ## Stretched shapes on crowded start lines (fixed in 0.4.0)
 

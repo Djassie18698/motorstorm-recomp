@@ -4,7 +4,7 @@ A static recompilation: the game's PS3 program is translated to C/C++ and built 
 ps3recomp toolkit. Read `STATE.md` next: what works, what does not, how to build, test and measure, and why each fix was made.
 `PLAN.md` is the original plan, `README.md` is for players.
 
-Repository: https://github.com/Djassie18698/motorstorm-recomp. Latest release: v0.5.1 (31 December 2026).
+Repository: https://github.com/Djassie18698/motorstorm-recomp. Latest release: v0.5.1 (1 January 2027).
 
 ## Rules
 
@@ -60,9 +60,10 @@ pictures, then `gh release create`.
 
 ## Next, in this order
 
-1. **Six processor threads** (i5-9600K, Ryzen 5 5600): still under 30. Half the wait is Havok's four SPU tasks that spin on a ticket
-   lock and keep the thread they wait for off the processor. Branch `motorstorm-30-spu-yield`: they give way after 100 us. In its
-   test with 3 processors 90 s became 1.6 s; the race that has to show it in the game is not done. Test with affinity 0x555.
+1. **Older processors with 4 or 6 threads** (i5-8400, i5-9600K, Ryzen 5 5600): 0.5.1 keeps 30 with 6 threads of the development PC, but
+   a real one is slower for each thread. Ask players for the log of 0.5.1. Next gains, on toolkit branches, not raced yet: cheaper calls
+   in the PPU code, careful waits for the other short locks, a native particle routine, a profile-guided build. Measure only builds made
+   with the package's compiler (llvm-mingw), and test with affinity 0x555 and 0x55.
 2. **Toolkit commit eba74648** (branch `motorstorm-dark`, not merged): each vehicle's rendered reflection cube is read as a cube. Ran
    without errors in tickets 14, 18 and 21, but no difference was seen.
 3. **60 fps as an option.** MS_FPS60=1 takes the 30 fps lock off (STATE.md, the game's clock). The Mudpool then runs at about 40 fps at
