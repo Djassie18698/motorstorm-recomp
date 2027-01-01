@@ -1,0 +1,182 @@
+From 33b67f494df5432f46fed8775d00c32ebfd39e43 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 06:00:46 +0100
+Subject: [PATCH 66/66] D3D12: a picture drawn in parts is one picture for the
+ status line
+
+A part drawn early does not go to the screen, so each would have counted as a
+picture that was not shown. test_d3d12_draw_room now also asks what the status
+line is told: three pictures made and shown and no draw lost, in however many
+parts; and with the parts switched off every lost draw and every picture that
+was kept back. test_d3d12_drop_stats builds again (two files and the perf
+counters were missing), also with the compiler in CC.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c           |  5 ++--
+ libs/video/tests/test_d3d12_draw_room.c  | 33 ++++++++++++++++++++++--
+ libs/video/tests/test_d3d12_drop_stats.c |  3 +++
+ tools/test_d3d12_drop_stats.py           | 23 ++++++++++++-----
+ 4 files changed, 53 insertions(+), 11 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 3d59eac7..37bf3487 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -7280,7 +7280,7 @@ skip_dump_consider: ;
+         const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, wait,
+                                                              !wait && s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+         present_result(hr);
+-    } else ps3_status_shown(0, 0);
++    } else if (!s_part.early) ps3_status_shown(0, 0);       /* a part is no picture */
+     rdoc_frame_end();
+ 
+     move_to_next_frame();
+@@ -7323,12 +7323,13 @@ skip_dump_consider: ;
+  * is lost. Only what the GPU still draws is waited for, so a picture in parts costs time.
+  * Between the batches of one stream, which become one draw, only when the next has no
+  * place at all. RSX_MAX_DRAWS=<n>: a part is at most n draws (a test). */
++static int s_part_never;    /* test_d3d12_draw_room: what has no place is lost, as it was before */
+ static void make_room(u32 primitive, u32 first, u32 count)
+ {
+     static u32 most;
+     if (!most) { const char* e = getenv("RSX_MAX_DRAWS"); most = e ? (u32)atoi(e) : 0; if (most < 1 || most > MAX_DRAWS - ROOM_LEFT) most = MAX_DRAWS - ROOM_LEFT; }
+     const u32 n = s_d3d.draw_count;
+-    if (!n || !s_d3d.initialized) return;
++    if (!n || !s_d3d.initialized || s_part_never) return;
+     const rsx_state* st = s_d3d.current_rsx_state;
+     const int stream = s_d3d.merge_prev_draw && s_d3d.merge_first_end == first && count &&
+                        s_d3d.draws[n - 1].begin_epoch == (st ? st->begin_epoch : 0);
+diff --git a/libs/video/tests/test_d3d12_draw_room.c b/libs/video/tests/test_d3d12_draw_room.c
+index 1c71f4b9..bd455607 100644
+--- a/libs/video/tests/test_d3d12_draw_room.c
++++ b/libs/video/tests/test_d3d12_draw_room.c
+@@ -52,7 +52,11 @@ void ps3_ms(const char* key) { (void)key; }
+ unsigned long long ps3_ms_now(void) { return 0; }
+ void spu_lockline_time_this_thread(void) {}
+ double spu_lockline_waited(unsigned* times) { *times = 0; return 0.0; }
+-void ps3_status_frame(void) {}
++/* What the [status] line would be told. */
++static struct { u32 made, shown, kept, refused, lost; } s_told;
++void ps3_status_frame(void) { s_told.made++; }
++void ps3_status_shown(int shown, unsigned code) { if (shown) s_told.shown++; else if (code) s_told.refused++; else s_told.kept++; }
++void ps3_status_draw_lost(void) { s_told.lost++; }
+ void (*g_gcm_reads_finish)(void);
+ rsx_perf_times g_rsx_perf;
+ int rsx_perf_on(void) { return 0; }
+@@ -210,6 +214,7 @@ static u64 parts(void)
+ static void check(const char* name, u32 n, int how)
+ {
+     const u32 p0 = presents(); const u64 c0 = parts();
++    memset(&s_told, 0, sizeof s_told);
+     for (int i = 0; i < 2; i++) picture(n, how);
+     s_d3d.dump_frames_left = 1;
+     picture(n, how);
+@@ -228,10 +233,30 @@ static void check(const char* name, u32 n, int how)
+     }
+     s_d3d.dump_frames_left = 0;
+     const u32 shown = presents() - p0;
+-    const int ok = !wrong && shown == 3;
++    /* However many parts it took: three pictures made and shown, and no draw lost. */
++    const int told = s_told.made == 3 && s_told.shown == 3 && !s_told.kept && !s_told.refused && !s_told.lost;
++    const int ok = !wrong && shown == 3 && told;
+     if (!ok && !s_old) s_bad++;
+     printf("%s %s, %u draws: %u of %u pixels wrong, %u of 3 pictures shown, %.1f parts a picture\n", ok ? "ok  " : s_old ? "old " : "FAIL", name, n, wrong, W * H, shown, 1.0 + (double)(parts() - c0) / 3);
++    if (!told) printf("     the status line was told: %u made, %u shown, %u kept back, %u refused, %u draws lost\n", s_told.made, s_told.shown, s_told.kept, s_told.refused, s_told.lost);
+ }
++#ifndef OLD_BACKEND
++/* As it was before, where the end of a picture had no place: the status line has to say so. */
++static void check_loss(void)
++{
++    const u32 p0 = presents(), n = MAX_DRAWS + 500;
++    memset(&s_told, 0, sizeof s_told);
++    s_part_never = 1;
++    for (int i = 0; i < 3; i++) picture(n, SAME);
++    s_part_never = 0;
++    /* the wall, the cells and the one to the screen, less the room there is (and a place for the clear) */
++    const u32 lost = n + 3 - MAX_DRAWS;
++    const int ok = presents() == p0 && s_told.made == 3 && !s_told.shown && s_told.kept == 3 && s_told.lost == 3 * lost;
++    if (!ok) s_bad++;
++    printf("%s no parts, %u draws: %u of 3 pictures shown; told: %u made, %u shown, %u kept back, %u draws lost (%u expected)\n", ok ? "ok  " : "FAIL", n, presents() - p0,
++           s_told.made, s_told.shown, s_told.kept, s_told.lost, 3 * lost);
++}
++#endif
+ 
+ int main(int argc, char** argv)
+ {
+@@ -257,6 +282,10 @@ int main(int argc, char** argv)
+     check("more than there is room for, the same vertex constants", 20000, SAME);
+     check("more than there is room for, to the screen", 20000, SCREENWARD | INDEXED | BATCHES);
+     check("a small picture after them", 500, ARRAYS);
++#ifndef OLD_BACKEND
++    check_loss();
++    check("and with parts again", 20000, SAME);
++#endif
+     if (timed) {                                    /* what the thread that draws spends, waits for the card left out of the first figure */
+         static const struct { const char* name; u32 n; int how; } k[] = { { "other vertex constants for each", 3800, ARRAYS }, { "the same vertex constants", 3800, SAME },
+             { "other vertex constants for each", 6000, ARRAYS }, { "other vertex constants for each", 12000, ARRAYS } };
+diff --git a/libs/video/tests/test_d3d12_drop_stats.c b/libs/video/tests/test_d3d12_drop_stats.c
+index 472c68ce..7c9257e6 100644
+--- a/libs/video/tests/test_d3d12_drop_stats.c
++++ b/libs/video/tests/test_d3d12_drop_stats.c
+@@ -28,6 +28,9 @@ void ps3_ms(const char* key) { (void)key; }
+ unsigned long long ps3_ms_now(void) { return 0; }
+ void spu_lockline_time_this_thread(void) {}
+ double spu_lockline_waited(unsigned* times) { *times = 0; return 0.0; }
++rsx_perf_times g_rsx_perf;
++int rsx_perf_on(void) { return 0; }
++double rsx_perf_now(void) { return 0.0; }
+ 
+ static int failures, checks;
+ #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
+diff --git a/tools/test_d3d12_drop_stats.py b/tools/test_d3d12_drop_stats.py
+index 213fa0e1..90ca755e 100644
+--- a/tools/test_d3d12_drop_stats.py
++++ b/tools/test_d3d12_drop_stats.py
+@@ -2,7 +2,7 @@
+ """The legacy D3D12 path's draw-drop counters, with no device (Windows).
+ 
+ Builds libs/video/tests/test_d3d12_drop_stats.c (which includes
+-rsx_d3d12_backend.c) with clang-cl and runs it twice: with
++rsx_d3d12_backend.c) with clang-cl, or the compiler in CC, and runs it twice: with
+ D3D12_DROP_STATS_EVERY=1 the [D3D12 drops] line must name the counted
+ reasons; unset, nothing may be printed. Skips off Windows.
+ """
+@@ -16,7 +16,20 @@ import tempfile
+ ROOT = Path(__file__).resolve().parents[1]
+ SOURCES = ["libs/video/tests/test_d3d12_drop_stats.c", "runtime/platform/ps3_status.c"] + ["libs/video/" + n + ".c" for n in (
+     "rsx_d3d12_pipes", "rsx_shader_store", "rsx_shader_hints", "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
+-    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling", "rsx_vertex_jobs", "rsx_index_cache")]
++
++LIBS = ("d3d12", "dxgi", "dxguid", "d3dcompiler", "user32", "gdi32", "ole32")
++INCLUDES = ("include", "libs/video", "libs", "runtime", ".")
++
++
++def build(cc, exe, tmp):
++    if "clang-cl" in Path(cc).name.lower():
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS", *["/I" + i for i in INCLUDES],
++               f"/Fo{tmp}\\", *SOURCES, f"/Fe{exe}", "/link", *[l + ".lib" for l in LIBS]]
++    else:
++        cmd = [cc, "-std=gnu17", "-O1", "-w", "-D_WIN32_WINNT=0x0A00", *["-I" + i for i in INCLUDES], *SOURCES,
++               "-o", str(exe), "-static", *["-l" + l for l in LIBS]]
++    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+ 
+ 
+ def main():
+@@ -29,11 +42,7 @@ def main():
+         return 1
+     with tempfile.TemporaryDirectory(prefix="d3d12-drops-") as tmp:
+         exe = Path(tmp) / "test_d3d12_drop_stats.exe"
+-        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
+-               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
+-               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
+-               "user32.lib", "gdi32.lib", "ole32.lib"]
+-        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        r = build(cc, exe, tmp)
+         if r.returncode:
+             print("FAIL: fixture did not build")
+             print((r.stdout + r.stderr)[-6000:])
+-- 
+2.56.1.windows.1
+

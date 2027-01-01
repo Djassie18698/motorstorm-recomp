@@ -1,7 +1,7 @@
 From 4c51da4e1e20dbb89a1e18f3dd4dbf2357faf8ce Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 01:08:26 +0100
-Subject: [PATCH 30/63] rsx: PERF=1 also says where the drawing thread's time
+Subject: [PATCH 30/66] rsx: PERF=1 also says where the drawing thread's time
  goes
 
 A [PERF-T] line next to [PERF]: milliseconds a frame in the FIFO walk, in the

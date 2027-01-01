@@ -1,0 +1,519 @@
+From 66b00610fe132445028aa5fa6dcb94fa29d824ad Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 06:00:28 +0100
+Subject: [PATCH 65/66] Status line: draws that were lost and pictures that
+ were not shown
+
+The [status] line counted every picture that was made, also one that never
+reached the screen: a full draw list lost the draw to the display, the flip
+was kept back, and the line still said 30 fps over a standing picture.
+
+It now ends with "draws lost N" and "not shown N, longest N ms" when draws
+had no place, pictures were kept back for 250 ms or longer, or Present
+failed, then with the code. PS3_STATUS_SHOWN=1 always prints it. The result
+of Present is looked at: a failure, and why the device is gone, is named once.
+
+Tests: status_line_shown, status_line_shown_always, tools/test_d3d12_present.py.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                        |  2 +
+ libs/video/rsx_d3d12_backend.c        | 30 ++++++---
+ libs/video/tests/test_d3d12_present.c | 91 +++++++++++++++++++++++++++
+ runtime/platform/ps3_status.c         | 51 ++++++++++++++-
+ runtime/platform/ps3_status.h         | 19 ++++++
+ tests/test_status_line.c              | 54 +++++++++++++++-
+ tools/test_d3d12_drop_stats.py        |  2 +-
+ tools/test_d3d12_present.py           | 81 ++++++++++++++++++++++++
+ 8 files changed, 316 insertions(+), 14 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_present.c
+ create mode 100644 tools/test_d3d12_present.py
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fb636f6a..292ed45e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -558,6 +558,8 @@ if(PS3RECOMP_BUILD_TESTS)
+     endif()
+     add_test(NAME status_line COMMAND test_status_line)
+     add_test(NAME status_line_off COMMAND test_status_line off)
++    add_test(NAME status_line_shown COMMAND test_status_line shown)
++    add_test(NAME status_line_shown_always COMMAND test_status_line shown1)
+ 
+     if(NOT WIN32)
+         # The vector single-precision ops against the exact per-lane references.
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 69ade884..3d59eac7 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1909,6 +1909,19 @@ static void up_ready(void)
+     }
+ }
+ 
++/* A refused Present leaves the last picture standing in the window while the title runs on. The [status] line counts
++ * those; the first failure is named here, as a removed device's fence reads as complete and no wait ever says so. */
++static void present_result(HRESULT hr)
++{
++    static int told;
++    ps3_status_shown(hr == S_OK, (unsigned)hr);
++    if (SUCCEEDED(hr) || told) return;
++    told = 1;
++    fprintf(stderr, "[D3D12] Present failed: 0x%08lX, device %s (reason 0x%08lX); the window keeps its last picture\n", (unsigned long)hr,
++            hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? "removed" : "alive",
++            (unsigned long)s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device));
++}
++
+ static void move_to_next_frame(void)
+ {
+     u64 current_fence = s_d3d.fence_values[s_d3d.frame_index];
+@@ -5698,7 +5711,7 @@ static struct {
+ static void d3d12_count_record(u32 emitted)
+ {
+     if (!emitted) s_d3d12_stats.drop[D3D12_DROP_UPLOAD_EMPTY]++;
+-    else if (s_d3d.draw_count >= MAX_DRAWS) s_d3d12_stats.drop[D3D12_DROP_RECORDS_FULL]++;
++    else if (s_d3d.draw_count >= MAX_DRAWS) { s_d3d12_stats.drop[D3D12_DROP_RECORDS_FULL]++; ps3_status_draw_lost(); }
+ }
+ static void d3d12_print_stats(void)
+ {
+@@ -7263,12 +7276,11 @@ skip_dump_consider: ;
+      * title past the display's rate. Skipped for an offscreen-only batch. */
+     const double t_pres = rsx_perf_begin();
+     if (s_present_this_frame) {
+-        if (!d3d12_vsync_off())
+-            s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
+-        else
+-            s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
+-                                              s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+-    }
++        const int wait = !d3d12_vsync_off();
++        const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, wait,
++                                                             !wait && s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
++        present_result(hr);
++    } else ps3_status_shown(0, 0);
+     rdoc_frame_end();
+ 
+     move_to_next_frame();
+@@ -8059,7 +8071,7 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (count > maxv) { s_drop_draws++;
++    if (count > maxv) { s_drop_draws++; ps3_status_draw_lost();
+         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
+             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
+                     state->shader_program, count, maxv, 10); }
+@@ -8328,7 +8340,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (count > maxv) { s_drop_draws++;
++    if (count > maxv) { s_drop_draws++; ps3_status_draw_lost();
+         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
+             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
+                     state->shader_program, count, maxv, 10); }
+diff --git a/libs/video/tests/test_d3d12_present.c b/libs/video/tests/test_d3d12_present.c
+new file mode 100644
+index 00000000..6c6d5f05
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_present.c
+@@ -0,0 +1,91 @@
++/* What the [status] line says about the D3D12 backend's own pictures: nothing while the window takes them, the ones
++ * the backend keeps back, the draws there is no room for, and the refusal and its reason when the device is taken away under it, as a driver reset does.
++ * A real device and window, no title. The window opens past the edge of the desktop.
++ * tools/test_d3d12_present.py builds and runs it. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#define _CRT_SECURE_NO_WARNINGS
++#include <stdlib.h>
++#include "../rsx_d3d12_backend.c"
++
++#define MEM (16u << 20)
++u8* vm_base; u32 ppu_vm_size = MEM, ppu_hle_inject_base;
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { return 0; }
++unsigned cellGcm_flip_request_count(void) { return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; return 0; }
++u32 cellGcmResolveOffset(u32 offset) { return offset & 0x7FFFFFFFu; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset & 0x7FFFFFFFu; }
++u32 cellGcmResolveIO(u32 offset) { return offset & 0x7FFFFFFFu; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; return 0; }
++void rsx_reset_upload_claims(void) {}
++u32 gcm_io_offset_to_ea(u32 offset) { return offset; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++void spu_lockline_time_this_thread(void) {}
++double spu_lockline_waited(unsigned* times) { *times = 0; return 0.0; }
++void (*g_gcm_reads_finish)(void);
++rsx_perf_times g_rsx_perf;
++int rsx_perf_on(void) { return 0; }
++double rsx_perf_now(void) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (double)t.QuadPart / (double)f.QuadPart; }
++
++/* A picture of n clears of a texture's target and then one draw to the display, as far as there is room. The draw has
++ * no vertices: it only says that the picture is for the display. */
++static void passes_then_display(u32 n)
++{
++    for (u32 i = 0; i <= n; i++) {
++        d3d12_count_record(1);
++        if (s_d3d.draw_count >= MAX_DRAWS) continue;
++        D3D12DrawRecord* r = &s_d3d.draws[s_d3d.draw_count++];
++        memset(r, 0, sizeof *r);
++        tex_set_point(r, &s_no_tex);
++        r->tex_slot = -1;
++        if (i == n) break;
++        r->is_vp = r->is_clear = 1;
++        r->rt_off = 0x100000; r->rt_w = r->rt_h = 64; r->rt_fmt = 0x128;
++        r->clear_mask = 0xF0;
++    }
++    rsx_d3d12_backend_present();
++}
++
++/* Pictures of about 20 ms until `until` seconds from the start. present: 1 yes, 0 kept back, 2 fewer draws than there is room for, 3 more. */
++static double s_start;
++static int pictures(double until, int present)
++{
++    int n = 0;
++    while (rsx_perf_now() - s_start < until) {
++        if (rsx_d3d12_backend_pump_messages()) return -1;
++        if (present > 1) passes_then_display(present == 2 ? 10 : MAX_DRAWS + 5);
++        else {
++            s_present_this_frame = present;
++            render_frame();
++            s_present_this_frame = 1;
++        }
++        n++;
++        Sleep(18);
++    }
++    return n;
++}
++
++int main(void)
++{
++    ID3D12Device5* d = NULL;
++    vm_base = (u8*)calloc(1, MEM);
++    _putenv("PS3_WINDOW_QUIET=1"); _putenv("PS3_STATUS=2");
++    if (!vm_base || rsx_d3d12_backend_init(1280, 720, "present test")) { printf("SKIP: no D3D12 device\n"); return 77; }
++    if (FAILED(s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12Device5, (void**)&d))) { printf("SKIP: this device cannot be removed by a program\n"); return 77; }
++    s_start = rsx_perf_now();
++    int a = pictures(2.3, 1);                               /* line 1: all shown */
++    int b = pictures(3.0, 0);                               /* line 2: 0.7 s kept back */
++    int c = pictures(4.4, 2);
++    int f = pictures(5.2, 3);                               /* line 3: too many draws, the one to the display comes last */
++    c += pictures(6.5, 2);
++    d->lpVtbl->RemoveDevice(d);
++    int e = pictures(10.5, 1);                              /* lines 4 and 5: refused, and the title goes on */
++    printf("made: %d shown, %d kept back, %d shown, %d with too many draws, %d after the device went\n", a, b, c, f, e);
++    fflush(stdout);
++    _exit(a > 30 && b > 10 && c > 20 && f > 3 && e > 50 ? 0 : 1);    /* no tidying up on a device that is gone */
++}
+diff --git a/runtime/platform/ps3_status.c b/runtime/platform/ps3_status.c
+index 818116c6..c4f3903d 100644
+--- a/runtime/platform/ps3_status.c
++++ b/runtime/platform/ps3_status.c
+@@ -14,6 +14,11 @@ static double   s_us;                   /* microseconds a counter tick */
+ static long long s_t0;
+ static long long s_last;                /* when the last picture came, 0 before the first */
+ static unsigned s_frames, s_longest, s_slowest;             /* since the last line; times in us, s_slowest for a window */
++static unsigned s_unshown, s_code, s_unseen;                /* pictures not shown, the last refusal, the longest time without one that was (us) */
++static unsigned s_behind;                                   /* not shown since the last one that was */
++static long long s_shown;                                   /* when that was; the start before the first */
++static int      s_always;
++static unsigned s_lost;                                     /* draws without room */
+ static unsigned s_blocks, s_silent, s_gaps;
+ static unsigned long long s_under;
+ 
+@@ -30,6 +35,23 @@ static void raise_to(unsigned* p, long long v)              /* only the counting
+     if ((unsigned)v > __atomic_load_n(p, RLX)) __atomic_store_n(p, (unsigned)v, RLX);
+ }
+ 
++/* The part about lost draws and pictures that did not reach the window; nothing when all is well. */
++static void not_shown(char* s, size_t size)
++{
++    const unsigned lost = __atomic_exchange_n(&s_lost, 0, RLX);
++    const unsigned n = __atomic_exchange_n(&s_unshown, 0, RLX), code = __atomic_exchange_n(&s_code, 0, RLX);
++    long long t = __atomic_exchange_n(&s_unseen, 0, RLX);
++    int k = lost ? snprintf(s, size, ", draws lost %u", lost) : 0;
++    s[k] = 0;
++    if (__atomic_load_n(&s_behind, __ATOMIC_ACQUIRE)) {     /* it goes on */
++        const long long now = now_us() - __atomic_load_n(&s_shown, RLX);
++        if (now > t) t = now;
++    }
++    if (!s_always && !code && (!n || t < PS3_STATUS_KEPT_MS * 1000)) return;
++    k += snprintf(s + k, size - k, ", not shown %u, longest %.0f ms", n, t / 1e3);
++    if (code) snprintf(s + k, size - k, " (0x%08X)", code);
++}
++
+ static DWORD WINAPI printer(LPVOID arg)
+ {
+     long long t = now_us();
+@@ -44,7 +66,7 @@ static DWORD WINAPI printer(LPVOID arg)
+         const unsigned g = __atomic_exchange_n(&s_gaps, 0, RLX);
+         const unsigned long long u = __atomic_load_n(&s_under, RLX);
+         const unsigned sec = (unsigned)((n - s_t0) / 1000000);
+-        char pic[120], snd[120];
++        char pic[120], snd[120], left[100];
+         int k;
+         if (!f) k = last ? snprintf(pic, sizeof pic, "no picture for %.1f s", (n - last) / 1e6) : snprintf(pic, sizeof pic, "no picture yet");
+         else {
+@@ -54,7 +76,8 @@ static DWORD WINAPI printer(LPVOID arg)
+         }
+         if (b) snprintf(snd, sizeof snd, "silent %.1f%%, gaps %u, underruns %llu", 100.0 * z / b, g, u - under);
+         else snprintf(snd, sizeof snd, "no sound yet");
+-        fprintf(stderr, "[status] %u:%02u %s, %s\n", sec / 60, sec % 60, pic, snd);
++        not_shown(left, sizeof left);
++        fprintf(stderr, "[status] %u:%02u %s, %s%s\n", sec / 60, sec % 60, pic, snd, left);
+         t = n;
+         under = u;
+     }
+@@ -73,7 +96,9 @@ static int status_on(void)
+     LARGE_INTEGER q;
+     QueryPerformanceFrequency(&q);
+     s_us = 1e6 / (double)q.QuadPart;
+-    s_t0 = now_us();
++    s_t0 = s_shown = now_us();
++    e = getenv("PS3_STATUS_SHOWN");
++    s_always = e && *e && *e != '0';
+     __atomic_store_n(&s_on, v, __ATOMIC_RELEASE);
+     if (v) {
+         HANDLE h = CreateThread(NULL, 0, printer, NULL, 0, NULL);
+@@ -100,6 +125,26 @@ void ps3_status_frame(void)
+     __atomic_store_n(&s_last, n, __ATOMIC_RELEASE);
+ }
+ 
++void ps3_status_shown(int shown, unsigned code)
++{
++    if (!status_on()) return;
++    if (!shown) {
++        __atomic_add_fetch(&s_unshown, 1, RLX);
++        if (code) __atomic_store_n(&s_code, code, RLX);
++        __atomic_store_n(&s_behind, 1, __ATOMIC_RELEASE);
++        return;
++    }
++    const long long n = now_us();
++    if (__atomic_load_n(&s_behind, RLX)) raise_to(&s_unseen, n - __atomic_load_n(&s_shown, RLX));
++    __atomic_store_n(&s_shown, n, RLX);
++    __atomic_store_n(&s_behind, 0, __ATOMIC_RELEASE);
++}
++
++void ps3_status_draw_lost(void)
++{
++    if (status_on()) __atomic_add_fetch(&s_lost, 1, RLX);
++}
++
+ void ps3_status_audio(const float* s, unsigned count, unsigned long long underruns)
+ {
+     static int sound;
+diff --git a/runtime/platform/ps3_status.h b/runtime/platform/ps3_status.h
+index 3ba84f1a..8aba0869 100644
+--- a/runtime/platform/ps3_status.h
++++ b/runtime/platform/ps3_status.h
+@@ -9,6 +9,17 @@
+  * (also when the title is quiet). gaps: how often sound turned into such a block. underruns: how often the sound
+  * device was about to run dry. While no picture comes: "no picture for 12.0 s".
+  *
++ * These figures count the pictures that were made. When some did not reach the window, the line ends with
++ *
++ *   , not shown 75, longest 2510 ms (0x887A0005)
++ *
++ * longest: the longest time between two pictures that were shown, with others in between that were not. The code is
++ * the system's last refusal; without one the backend itself kept them back. Those only count from PS3_STATUS_KEPT_MS on.
++ * PS3_STATUS_SHOWN=1 always prints this part, to see what is normal for a title.
++ *
++ * Before it stands ", draws lost 5120" when the backend had no room for some of a picture's draws: the picture lacks
++ * its last ones, and when the one to the display is among them, it is not shown.
++ *
+  * For a log a player can send in, so it is made to cost nothing: the two calls count, a thread of its own prints.
+  * Without PS3_STATUS they return at once.
+  */
+@@ -22,6 +33,14 @@ extern "C" {
+ /* A picture is ready. From one thread, the one that presents. */
+ void ps3_status_frame(void);
+ 
++/* What became of that picture, from the same thread: shown, or not. code: the system's refusal, 0 when the backend did
++ * not try. A backend that never calls this has no such part in its line. */
++#define PS3_STATUS_KEPT_MS 250
++void ps3_status_shown(int shown, unsigned code);
++
++/* A draw that was left out, or cut short, for want of room. Any thread. */
++void ps3_status_draw_lost(void);
++
+ /* A block of mixed sound goes to the device: its samples, and the device's underruns since the start. One thread. */
+ void ps3_status_audio(const float* samples, unsigned count, unsigned long long underruns);
+ 
+diff --git a/tests/test_status_line.c b/tests/test_status_line.c
+index c0f9583a..a5515b42 100644
+--- a/tests/test_status_line.c
++++ b/tests/test_status_line.c
+@@ -1,5 +1,6 @@
+ /* The [status] line: 30 pictures a second with one stop of a quarter second and a sound gap give the figures that
+- * were put in, and a picture that stays away is named. Without PS3_STATUS nothing is printed. */
++ * were put in, and a picture that stays away is named. Without PS3_STATUS nothing is printed.
++ * "shown": pictures go on at their pace while some do not reach the window; only a stop worth telling is told. */
+ #include "../runtime/platform/ps3_status.h"
+ #include "../runtime/platform/win32_compat.h"
+ #include <stdio.h>
+@@ -14,8 +15,59 @@ static double ms(void)
+     return c.QuadPart * 1e3 / q.QuadPart;
+ }
+ 
++static void set(const char* name, const char* value)
++{
++#ifdef _WIN32
++    _putenv_s(name, value);
++#else
++    setenv(name, value, 1);
++#endif
++}
++
++/* Four lines of 2 s, 30 ms a picture. 1: one in ten kept back, as a pass that only fills a texture. 2: 20 in a row refused.
++ * 3: ten pictures lose 7 draws each, and 20 in a row kept back, from there to past the end of the line. 4: all is well again after the first ten. */
++static int shown(int always)
++{
++    const char* file = always ? "test_status_line_shown1.txt" : "test_status_line_shown.txt";
++    char l[4][300] = { "", "", "", "" };
++    unsigned n, k = 0;
++    double fps, lng, t;
++    char code[40];
++    set("PS3_STATUS", "2");
++    set("PS3_STATUS_SHOWN", always ? "1" : "0");
++    if (!freopen(file, "w", stderr)) return 1;
++    const double t0 = ms();
++    for (int i = 0; i * 30 < 8500; i++) {
++        while (ms() < t0 + i * 30) Sleep(1);
++        const int at = i * 30;
++        for (int d = 0; at >= 4500 && at < 4800 && d < 7; d++) ps3_status_draw_lost();
++        ps3_status_frame();
++        if (at >= 2600 && at < 3200) ps3_status_shown(0, 0x887A0005u);
++        else ps3_status_shown(!((at < 1800 && i % 10 == 5) || (at >= 5400 && at < 6300)), 0);
++    }
++    fflush(stderr);
++    FILE* f = fopen(file, "r");
++    if (!f) return 1;
++    while (k < 4 && fgets(l[k], 300, f)) k++;
++    fclose(f);
++    printf("%s%s%s%s", l[0], l[1], l[2], l[3]);
++    if (k != 4) return 10;
++    for (k = 0; k < 4; k++) if (sscanf(l[k], "[status] %*u:%*u %lf fps, lowest %*f, longest picture %lf ms,", &fps, &lng) != 2 || fps < 30 || fps > 36 || lng > 250) return 11;
++    const char* p = strstr(l[0], ", not shown");             /* a normal title's line stays as it was */
++    if (always ? !p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n != 6 || t < 55 || t > 250 : p != NULL) return 12;
++    p = strstr(l[1], ", not shown");
++    if (!p || sscanf(p, ", not shown %u, longest %lf ms %39s", &n, &t, code) != 3 || n != 20 || t < 620 || t > 850 || strcmp(code, "(0x887A0005)")) return 13;
++    p = strstr(l[2], ", not shown");                        /* still going on when the line comes */
++    if (!p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n < 18 || n > 21 || t < 580 || t > 800 || strchr(p, '(')) return 14;
++    for (k = 0; k < 4; k++) if ((strstr(l[k], ", draws lost 70, not shown") != NULL) != (k == 2) || (strstr(l[k], "draws lost") != NULL) != (k == 2)) return 16;
++    p = strstr(l[3], ", not shown");                        /* and its whole length in the next */
++    if (!p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n < 9 || n > 12 || t < 920 || t > 1150) return 15;
++    return 0;
++}
++
+ int main(int argc, char** argv)
+ {
++    if (argc > 1 && !strncmp(argv[1], "shown", 5)) return shown(argv[1][5] == '1');
+     static float quiet[512], loud[512];
+     const int on = argc < 2 || strcmp(argv[1], "off");
+     const char* file = on ? "test_status_line.txt" : "test_status_line_off.txt";    /* both may run at a time */
+diff --git a/tools/test_d3d12_drop_stats.py b/tools/test_d3d12_drop_stats.py
+index 08abcfd3..213fa0e1 100644
+--- a/tools/test_d3d12_drop_stats.py
++++ b/tools/test_d3d12_drop_stats.py
+@@ -14,7 +14,7 @@ import sys
+ import tempfile
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+-SOURCES = ["libs/video/tests/test_d3d12_drop_stats.c"] + ["libs/video/" + n + ".c" for n in (
++SOURCES = ["libs/video/tests/test_d3d12_drop_stats.c", "runtime/platform/ps3_status.c"] + ["libs/video/" + n + ".c" for n in (
+     "rsx_d3d12_pipes", "rsx_shader_store", "rsx_shader_hints", "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
+     "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
+ 
+diff --git a/tools/test_d3d12_present.py b/tools/test_d3d12_present.py
+new file mode 100644
+index 00000000..9a94b541
+--- /dev/null
++++ b/tools/test_d3d12_present.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++"""The [status] line names the D3D12 backend's pictures that did not reach the window (Windows).
++
++Builds libs/video/tests/test_d3d12_present.c (which includes rsx_d3d12_backend.c) with clang-cl, or with the
++compiler in CC, and reads what it prints while pictures are shown, kept back, too
++full for the one draw to the display at their end, and refused by a removed device.
++Skips off Windows and without a D3D12 device.
++"""
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_present.c", "runtime/platform/ps3_status.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_d3d12_pipes", "rsx_shader_store", "rsx_shader_hints", "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling", "rsx_vertex_jobs", "rsx_index_cache")]
++LIBS = ("d3d12", "dxgi", "dxguid", "d3dcompiler", "user32", "gdi32", "ole32")
++INCLUDES = ("include", "libs/video", "libs", "runtime", ".")
++
++
++def build(cc, exe, tmp):
++    if "clang-cl" in Path(cc).name.lower():
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS", *["/I" + i for i in INCLUDES],
++               f"/Fo{tmp}\\", *SOURCES, f"/Fe{exe}", "/link", *[l + ".lib" for l in LIBS]]
++    else:
++        cmd = [cc, "-std=gnu17", "-O1", "-w", "-D_WIN32_WINNT=0x0A00", *["-I" + i for i in INCLUDES], *SOURCES,
++               "-o", str(exe), "-static", *["-l" + l for l in LIBS]]
++    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++
++
++def check(err):
++    lines = re.findall(r"^\[status\] .*$", err, re.M)
++    if len(lines) < 5:
++        return "five status lines expected"
++    part = [re.search(r", not shown (\d+), longest (\d+) ms(?: \((0x\w+)\))?$", l) for l in lines[:5]]
++    lost = [re.search(r", draws lost (\d+), not shown ", l) for l in lines[:5]]
++    if part[0]:
++        return "line 1: every picture was shown"
++    if not part[1] or part[1][3] or not 650 <= int(part[1][2]) <= 1100:
++        return "line 2: 0.7 s without a picture, kept back"
++    if [bool(x) for x in lost] != [False, False, True, False, False]:
++        return "draws were lost in line 3 and nowhere else"
++    if not part[2] or part[2][3] or int(lost[2][1]) != 6 * int(part[2][1]) or int(part[2][2]) < 700:
++        return "line 3: 6 draws lost in each picture that was not shown, for 0.8 s"
++    if any(not p or p[3] != "0x887A0005" for p in part[3:5]) or int(part[4][2]) < 2500:
++        return "lines 4 and 5: refused with 0x887A0005, for over 2.5 s"
++    told = re.findall(r"^\[D3D12\] Present failed: 0x887A0005, device removed \(reason 0x[0-9A-F]{8}\).*$", err, re.M)
++    return "" if len(told) == 1 else "the removed device must be named once"
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc:
++        print("FAIL: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 1
++    with tempfile.TemporaryDirectory(prefix="d3d12-present-") as tmp:
++        exe = Path(tmp) / "test_d3d12_present.exe"
++        r = build(cc, exe, tmp)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        env = {k: v for k, v in os.environ.items() if k not in ("PS3_STATUS_SHOWN", "D3D12_VSYNC")}
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120, env=env)
++        print("\n".join(l for l in (run.stderr + run.stdout).splitlines() if l.startswith(("[status]", "[D3D12] Present", "made", "SKIP"))))
++        if run.returncode == 77:
++            return 0
++        bad = f"exit code {run.returncode}\n{run.stderr[-1500:]}" if run.returncode else check(run.stderr)
++        print("FAIL: " + bad if bad else "PASS")
++        return bool(bad)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.56.1.windows.1
+

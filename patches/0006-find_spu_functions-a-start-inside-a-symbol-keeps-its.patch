@@ -1,7 +1,7 @@
 From 7d2086846b24835dab6f93211e0a1d67fd704a0c Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 11:01:31 +0100
-Subject: [PATCH 06/63] find_spu_functions: a start inside a symbol keeps its
+Subject: [PATCH 06/66] find_spu_functions: a start inside a symbol keeps its
  own entry; PS3_WINDOW_QUIET
 
 A sized STT_FUNC swallowed the switch cases and resume points found inside

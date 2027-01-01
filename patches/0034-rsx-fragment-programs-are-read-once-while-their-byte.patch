@@ -1,7 +1,7 @@
 From f34f87856dc5d081da174624ee99da8b99a11937 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 05:16:56 +0100
-Subject: [PATCH 34/63] rsx: fragment programs are read once while their bytes
+Subject: [PATCH 34/66] rsx: fragment programs are read once while their bytes
  stay the same
 
 Every draw walked its fragment program twice, for the program's identity and

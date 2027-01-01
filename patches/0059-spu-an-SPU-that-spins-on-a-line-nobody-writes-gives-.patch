@@ -1,7 +1,7 @@
 From b6a29fe0764e8abf0c942f19072130dc8a95aa78 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 18:16:08 +0100
-Subject: [PATCH 59/63] spu: an SPU that spins on a line nobody writes gives
+Subject: [PATCH 59/66] spu: an SPU that spins on a line nobody writes gives
  its core away
 
 Havok's four tasks poll their ticket lock and their empty queue with GETLLAR

@@ -1,7 +1,7 @@
 From a169b8abb3d9bf497e1f51f77d4933c1ce722b22 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 16:22:05 +0100
-Subject: [PATCH 58/63] ppu_lifter: --reg-locals runs in the worker processes
+Subject: [PATCH 58/66] ppu_lifter: --reg-locals runs in the worker processes
  too
 
 With --chunks, --reg-locals and --jobs > 1 the pass over the registers and the writing of a chunk
