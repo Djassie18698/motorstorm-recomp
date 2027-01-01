@@ -32,11 +32,12 @@ everything of it.
 | `release/` | launcher, the setup that runs on the player's PC, `make_release.py` |
 | `generated/`, `build/`, `game/`, `play/` | not in git: translated code, builds and runs, the disc, the playable copy |
 
-The toolkit is a separate checkout, on the development PC `I:\Claude Projects\_SDKs\Recomp tools\ps3recomp-30`, branch `motorstorm-30`:
+The toolkit is a separate checkout, on the development PC in `I:\Claude Projects\_SDKs\Recomp tools`. Version 0.5.3 is the folder
+`ps3recomp-30-053`, branch `motorstorm-30-053-selfread`, 2e06d2f0 (`ps3recomp-30`, branch `motorstorm-30`, is still 0.5.1):
 ps3recomp at e85647a3 plus `patches/`. Commit a change there first, then, inside that folder, export all patches (the branch has
 merges in it, so plain `git format-patch` does not give patches that apply):
 
-    sh I:/Recomps/MotorStorm/tools/dev/export_patches.sh motorstorm-30 I:/Recomps/MotorStorm/patches "<another worktree>"
+    sh I:/Recomps/MotorStorm/tools/dev/export_patches.sh motorstorm-30-053-selfread I:/Recomps/MotorStorm/patches "<another worktree>"
 
 On another PC: clone this repository and https://github.com/sp00nznet/ps3recomp, check out e85647a3, `git am --keep-cr patches/*.patch`, set
 `RECOMP_TOOLS` to the folder that holds `ps3recomp`, and put the owner's own disc files in `game/disc`. Visual Studio Build Tools
@@ -60,7 +61,38 @@ Release: `tools\dev\mingw.bat` (its last link step fails, that is expected), `re
 variables are at the top of the file), `tools/dev/schema.py`, set up from the unpacked zip, unzip over `play/`, `tools/dev/playtest.py play NAME 142 60,122,138`, look at the
 pictures, then `gh release create`.
 
+## Where things stand (1 January 2027, 22:30)
+
+v0.5.3 is online and in `play/`. The next version has not been started; other sessions may still be working on their own branches. The owner wanted to stop here and look at where
+we stand first, and has not said yet whether the memory saving goes into the next version: ask. These branches are only on this PC
+(toolkit worktrees `ps3recomp-30-<name>`, all on top of 2e06d2f0):
+
+| Branch | What | State |
+|---|---|---|
+| `motorstorm-30-vbchunk`, 08199f7c | a picture's vertices in pieces of 32 MB instead of 512 MB at once (RSX_VERTEX_ROOM=0: as before) | done and tested alone, not in a release |
+| `motorstorm-30-walk`, ed75f7c9 | cheaper reading of RSX commands and vertices | another session's; check that it is final |
+| `motorstorm-30-settings`, 70fd5679, and the same name in this repository, 51e0db4 | picture settings for the player | another session's; not merged |
+| `motorstorm-30-vbroom`, 78202c32 | buffers that grow | do not merge: it used more memory, not less |
+
+Merge order: walk, then vbchunk, then settings. Then make the package and test that exact zip.
+
+vbchunk in 16 races, mean peak memory with pieces / before: The Mudpool 1,474 / 1,614 MB, with 6 threads 1,382 / 1,585, Rockhopper 1,452 / 1,593,
+Dust Devil 1,390 / 1,600. Same speed (29.4 to 30 fps) in 14 of them. The second Rockhopper pair dropped to 20 (pieces) and 24 fps (before) while
+other programs used 6 cores; that is the likely cause, not proven. Repeat that pair on a quiet PC.
+
+Lessons for testing:
+
+- A result counts only for the program that was tested: give every toolkit its own build folder, stop when a build fails, and look at the time
+  stamp of the test program. Once 0.5.3 was reported as tested while the tests of 0.5.2 had run. `build/s30/installer/present/mg_tests.sh
+  <toolkit folder>` does this with the package's compiler (61 C tests and 10 sync tests).
+- Compare two versions in turns, and once more in reverse order. One start each says little.
+- On this PC all builds and races go through `build/s30/lk.sh COMMAND`, one at a time. It waits while the owner plays or while Windows has less
+  than 8 GB left to promise; `python build/wait_first.py --look` says why. Many open Claude sessions use up that memory. Do not get around the wait.
+- Never change a shell script or the toolkit's source while it is running or being compiled.
+
 ## Next, in this order
+
+0. Ask the owner about the next version (above), and to play one whole race with sound and a real controller: nobody has judged that for 0.5.3.
 
 1. **Older processors with 4 or 6 threads** (i5-8400, i5-9600K, Ryzen 5 5600): 0.5.3 keeps 30 with 6 threads of the development PC and
    27 to 29 with 4, but a real one is slower for each thread. Ask players for the log of 0.5.3. Next gains, on toolkit branches, not raced yet: cheaper calls
