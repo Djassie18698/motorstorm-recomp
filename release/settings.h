@@ -22,6 +22,7 @@ static const struct setting {
     { "shadows", "1", L"MS_SHADOWS", { "0", "1" }, "Shadows: 1 = on, 0 = off." },
     { "anisotropy", "0", L"RSX_ANISO", { "0", "2", "4", "8", "16" }, "Anisotropic filtering, sharper ground in the distance: 0 = as the game asks for it, 2, 4, 8 or 16." },
     { "antialiasing", "0", L"RSX_AA", { "0", "2" }, "Antialiasing, smoother edges: 0 = off, 2 = two samples a pixel." },
+    { "render_scale", "100", L"RSX_SCALE", { "50", "75", "100", "150", "200" }, "Render scale in percent of 1280x720: 50, 75, 100, 150 (1080p) or 200 (1440p)." },
     { "key.up", "Up", NULL, { NULL }, "Keys: letters, digits, F2 to F12, Space, Return, Tab, Backspace, Shift, Ctrl, Alt, Up, Down, Left, Right,\n"
       "; Mouse Left, Mouse Right, Mouse Middle, Mouse 4, Mouse 5. Two keys for one button: key.cross=Z|Space" },
     { "key.down", "Down" }, { "key.left", "Left" }, { "key.right", "Right" },
