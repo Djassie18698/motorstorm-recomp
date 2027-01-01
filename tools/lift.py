@@ -36,6 +36,11 @@ SWITCHES = {
     # ShadowsEnabled(true) in scripts/globalparams.lua: the game stores 0 instead of what the script says. Ten places of the game
     # read it, so it does not build, cull or draw the shadow map at all.
     0x3DC7B8: (0x54000FFE, 0x38000000, "ms_no_shadows"),  # srwi r0,r0,31 -> li r0,0
+    # WorldMotionBlurBase, CarMotionBlurBase and BoostBlurEnabled there: stored as 0, 0 and false. They are the strength of the
+    # motion vectors the scene draws next to its colours; the boost raises the first two only when it is enabled.
+    0x3DCF38: (0xFC200818, 0xEC210828, "ms_no_blur"),     # frsp f1,f1 -> fsubs f1,f1,f1
+    0x3DCE60: (0xFC200818, 0xEC210828, "ms_no_blur"),
+    0x3DCDC0: (0x54000FFE, 0x38000000, "ms_no_blur"),
 }
 IMAGES = (("spu_multistream_E4C180", 0xE4C180, 57200), ("spu_havok_E75380", 0xE75380, 124150))
 
