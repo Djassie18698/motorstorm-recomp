@@ -92,7 +92,7 @@ static void settings(const wchar_t* path, void (*set)(const wchar_t* name, const
         while (fgets(line, sizeof line, f)) {
             char k[32], v[64] = "";
             last = line[strlen(line) - 1];
-            if (sscanf(line, " %31[a-z0-9.] = %63[^\r\n]", k, v) < 1 || !strchr(line, '=')) continue;
+            if (sscanf(line, " %31[a-z0-9._] = %63[^\r\n]", k, v) < 1 || !strchr(line, '=')) continue;
             for (size_t n = strlen(v); n && (v[n - 1] == ' ' || v[n - 1] == '\t'); ) v[--n] = 0;
             for (int i = 0; i < SETTINGS; i++) if (!strcmp(k, setting[i].name)) {
                 have[i] = 1;
