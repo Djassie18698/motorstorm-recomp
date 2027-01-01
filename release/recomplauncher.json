@@ -67,6 +67,7 @@
         "fullscreen": "0",
         "shadows": "1",
         "anisotropy": "0",
+        "antialiasing": "0",
         "key.up": "Up",
         "key.down": "Down",
         "key.left": "Left",
@@ -168,6 +169,29 @@
       ],
       "defaults": {
         "anisotropy": "0"
+      }
+    },
+    {
+      "id": "antialiasing",
+      "label": "Antialiasing",
+      "help": "Smoother edges. Works the graphics card, not the processor.",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "antialiasing": "0"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "antialiasing": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "antialiasing": "0"
       }
     },
     {
