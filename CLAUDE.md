@@ -61,20 +61,17 @@ Release: `tools\dev\mingw.bat` (its last link step fails, that is expected), `re
 variables are at the top of the file), `tools/dev/schema.py`, set up from the unpacked zip, unzip over `play/`, `tools/dev/playtest.py play NAME 142 60,122,138`, look at the
 pictures, then `gh release create`.
 
-## Where things stand (1 January 2027, 22:30)
+## Where things stand (2 January 2027)
 
-v0.5.3 is online and in `play/`. The next version has not been started; other sessions may still be working on their own branches. The owner wanted to stop here and look at where
-we stand first, and has not said yet whether the memory saving goes into the next version: ask. These branches are only on this PC
-(toolkit worktrees `ps3recomp-30-<name>`, all on top of 2e06d2f0):
+v0.5.4 is online and in `play/` (toolkit worktree `ps3recomp-30-054`, 9ed8216e). These branches are only on this PC:
 
 | Branch | What | State |
 |---|---|---|
-| `motorstorm-30-vbchunk`, 08199f7c | a picture's vertices in pieces of 32 MB instead of 512 MB at once (RSX_VERTEX_ROOM=0: as before) | done and tested alone, not in a release |
-| `motorstorm-30-walk`, ed75f7c9 | cheaper reading of RSX commands and vertices | another session's; check that it is final |
-| `motorstorm-30-settings`, 70fd5679, and the same name in this repository, 51e0db4 | picture settings for the player | another session's; not merged |
+| `motorstorm-30-settings`, 70fd5679, and the same name in this repository, 51e0db4 | picture settings for the player | for the next version; 6 picture runs missing, not merged |
 | `motorstorm-30-vbroom`, 78202c32 | buffers that grow | do not merge: it used more memory, not less |
 
-Merge order: walk, then vbchunk, then settings. Then make the package and test that exact zip.
+Uncommitted in `ps3recomp-30-walk`: vertex constants kept apart, no clear gain; left out on purpose.
+Asked for by the owner: faster tests. A start of a race spends about two minutes in films, menus and loading before half a minute is measured. Ideas in build/s30/MERGE.md.
 
 vbchunk in 16 races, mean peak memory with pieces / before: The Mudpool 1,474 / 1,614 MB, with 6 threads 1,382 / 1,585, Rockhopper 1,452 / 1,593,
 Dust Devil 1,390 / 1,600. Same speed (29.4 to 30 fps) in 14 of them. The second Rockhopper pair dropped to 20 (pieces) and 24 fps (before) while

@@ -137,6 +137,33 @@ seconds of a race, clearly less than this PC on 6 threads, so 30 there is not a 
 The index buffer of a frame was full (2,097,152; Dust Devil needs up to 2.4 million). Draws then took a path that cannot carry
 strips across batches. VP_MAX_INDICES is now 1 << 23, and the log says "index buffer full" if it ever happens again.
 
+## Version 0.5.4, 1 January
+
+Two changes in the toolkit (motorstorm-30-walk ed75f7c9 and motorstorm-30-vbchunk 08199f7c, merged as 9ed8216e); nothing in the game's own code.
+
+| Change | Switch | As before |
+|---|---|---|
+| A picture's vertices go into pieces of 32 MB that are made when needed, not 512 MB at once | RSX_VERTEX_ROOM | 0 |
+| Vertices are read 16 at a time; registers, constants and microcode of the command stream in blocks | VTX_BATCH, RSX_METHOD_TABLE | 0 |
+
+The released package beside the one of 0.5.3, in turns, 6 threads, two starts each, first half minute of the race:
+
+| | 0.5.3 | 0.5.4 |
+|---|---|---|
+| Peak memory, Rockhopper | 1,553 and 1,549 MB | 1,426 and 1,404 MB |
+| Peak memory, The Mudpool | 1,591 and 1,588 MB | 1,393 and 1,379 MB |
+| Drawing thread, processor time a picture, 3,500 draws and more | 23.6, 24.1, 24.0, 24.2 ms | 21.3, 21.0, 20.2, 20.7 ms |
+
+- All eight tracks with 16 threads: 29.8 to 30.0 fps per 5 s, longest picture 45 ms at most, no lost draws. VTX_PLAN_CHECK=1: more than 20 million vertices, 0 different. Update over 0.5.3 with the saves kept.
+- 0x087A0001 in a [status] line ("not shown") is DXGI_STATUS_OCCLUDED: something covered the window or the screen was off. It came up with 0.5.3 and 0.5.4 and is no fault of the game.
+- test_status_line shown1 has only 10 ms to spare and can fail on one late picture (918 of 920 ms, 618 of 620): run it again alone before looking for a fault. Its limits need more room.
+- Slowest 5 s with 6 threads, four undisturbed starts each: 0.5.3 29.0, 0.5.4 28.8 fps. Left out: h_m4b, h_m3c, h_m4d, h_r4c. Other programs (a cargo build in the last three) used up to 12 of
+  the 16 threads; 0.5.3 went down to 10.2 fps and 0.5.4 to 12.6. The Mudpool once more on a quiet PC with 0.5.4 (h_m4c): 30.0 fps, longest picture 42 ms.
+- Two races in a row in one session, 6 threads: 29.8 to 30.0 fps in every 5 s of both, longest picture in a race 39 ms, peak memory 1,475 MB. The same start
+  while another program was being compiled went down to 1 fps twice for 20 s in race 2, with the game on 0.6 to 0.8 of a core instead of 2.8. PASS in
+  races.py does not look at the speed: read the [status] lines.
+- Not tested: as listed under 0.5.3.
+
 ## Version 0.5.3, 1 January
 
 0.5.2 was packed and tested but not put online. 0.5.3 has everything of it (next section) and three changes, each with a switch back:
