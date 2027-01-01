@@ -70,6 +70,7 @@
         "antialiasing": "0",
         "render_scale": "100",
         "window": "1280x720",
+        "motion_blur": "1",
         "key.up": "Up",
         "key.down": "Down",
         "key.left": "Left",
@@ -276,6 +277,28 @@
       ],
       "defaults": {
         "window": "1280x720"
+      }
+    },
+    {
+      "id": "motion_blur",
+      "label": "Motion Blur",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "motion_blur": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "motion_blur": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "motion_blur": "1"
       }
     },
     {
