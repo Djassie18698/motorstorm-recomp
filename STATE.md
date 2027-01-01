@@ -161,10 +161,11 @@ Ten of the 16 new starts went over 4096 draws by the window title, up to 4602. O
 of draws: above 3000 draws a picture 27.2 fps before and 27.1 after (4 starts each), 16.5 and 16.7 ms of the drawing thread. Crowded pictures
 take longer there because everything in them is drawn now (4000 draws and more: 23 to 25 fps). Memory is the same within the spread.
 
-**Slower while the PC is in use, cause unknown.** All starts in that table ran while the screen of the development PC was locked. After it was
-unlocked, 0.5.1 and 0.5.2 both fell in the crowded seconds of The Mudpool: lowest 5 seconds 27.4 fps (0.5.1) and 26.8, 28.6 (0.5.2) on 16
-threads, 22.8 and 19.6, 27.4 on 6. The drawing thread used more processor time for the same draws (22 to 31 ms a picture). Processor clock and other
-programs were as usual; the graphics card was mostly in P8 and P5. Older figures in this file do not say in which state the PC was.
+**Slower while the PC is in use.** All starts in that table ran while the screen of the development PC was locked. While the PC was in use, the
+busiest seconds on The Mudpool went down to about 25 frames a second with 16 threads and about 20 with 6; while nobody used it they stayed
+at 30. Version 0.5.1 did the same. The cause is not known yet. The drawing thread uses more processor time for the same draws (PERF=1:
+the walk above 3,000 draws 16.5 to 24 ms a picture). Processor clock and other programs' load were as usual. Older figures in this file do
+not say in which state the PC was.
 
 The log itself stopped at 1.8 MB, [status] lines included. Since 0.5.2 those lines, a failed Present and a crash have a reserve of
 their own (release/log.h); tools/dev/logtest.py tests that. Below 2 MB in all, which is what RecompLauncher sends.
