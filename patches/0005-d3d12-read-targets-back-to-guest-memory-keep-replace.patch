@@ -1,7 +1,7 @@
 From 5a73c9206f58a45d47da813c28d469584053cda6 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 10:47:18 +0100
-Subject: [PATCH 05/70] d3d12: read targets back to guest memory, keep replaced
+Subject: [PATCH 05/74] d3d12: read targets back to guest memory, keep replaced
  resources until the frame is done
 
 - RSX_LAND_TARGETS copies listed colour targets to guest memory once per frame (auto exposure).

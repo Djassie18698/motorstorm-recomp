@@ -1,7 +1,7 @@
 From 372e0e334b4a851495995564a8b257f12de69edb Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 10:17:55 +0100
-Subject: [PATCH 03/70] ppu_lifter: --setjmp/--longjmp, a guest longjmp unwinds
+Subject: [PATCH 03/74] ppu_lifter: --setjmp/--longjmp, a guest longjmp unwinds
  as a C++ exception
 
 Design and most of the code from motorstorm-mv-recomp (MIT, robbe1912).

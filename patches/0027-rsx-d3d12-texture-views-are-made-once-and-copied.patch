@@ -1,7 +1,7 @@
 From c00ffd4cae2f1e4acce21c266cac9242641c19c8 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 23:40:25 +0100
-Subject: [PATCH 27/70] rsx d3d12: texture views are made once and copied
+Subject: [PATCH 27/74] rsx d3d12: texture views are made once and copied
 
 Every texture of every draw had its view created anew. It now lives in a heap
 of its own, made again only with the resource, its format or its remap, and is

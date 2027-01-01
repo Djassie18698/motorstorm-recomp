@@ -1,7 +1,7 @@
-From 49d74547555b701e9057458f7379fd5dd16abd62 Mon Sep 17 00:00:00 2001
+From f2e13a851f2fd335bf1e668502439263a22e76dc Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
-Date: Thu, 31 Dec 2026 21:00:55 +0100
-Subject: [PATCH 70/70] Windows: per-thread variables are per thread in MinGW
+Date: Fri, 1 Jan 2027 12:01:38 +0100
+Subject: [PATCH 71/74] Windows: per-thread variables are per thread in MinGW
  builds too
 
 MinGW compilers skip __declspec(thread) with only a warning, and every thread

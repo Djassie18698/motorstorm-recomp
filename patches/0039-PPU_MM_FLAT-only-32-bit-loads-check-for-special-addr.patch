@@ -1,7 +1,7 @@
 From 00a2800572df9830f35c16d3144bfa5aa77e8bf2 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 09:53:18 +0100
-Subject: [PATCH 39/70] PPU_MM_FLAT: only 32-bit loads check for special
+Subject: [PATCH 39/74] PPU_MM_FLAT: only 32-bit loads check for special
  addresses
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

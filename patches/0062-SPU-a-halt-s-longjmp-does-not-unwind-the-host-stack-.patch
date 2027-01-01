@@ -1,7 +1,7 @@
 From 7f530dd505ab577a74f1fbd8abc63473e8408ae1 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 20:36:27 +0100
-Subject: [PATCH 62/70] SPU: a halt's longjmp does not unwind the host stack in
+Subject: [PATCH 62/74] SPU: a halt's longjmp does not unwind the host stack in
  MinGW builds either
 
 spu_jmp_no_unwind clears the frame in the jump buffer, so that longjmp restores

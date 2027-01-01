@@ -1,7 +1,7 @@
 From 75fa95f0eda4752971d4dc199a331bd95f9a93ad Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 20:30:55 +0100
-Subject: [PATCH 60/70] SPU: the careful lock-line lock for every Windows
+Subject: [PATCH 60/74] SPU: the careful lock-line lock for every Windows
  compiler
 
 The lock that waits with pause, SwitchToThread and at last Sleep(1) was only

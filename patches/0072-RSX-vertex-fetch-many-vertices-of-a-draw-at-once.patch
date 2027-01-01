@@ -1,0 +1,452 @@
+From 7dd9afef8d25fb1924f0c091ac404bb6ea29e0cf Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 13:40:32 +0100
+Subject: [PATCH 72/74] RSX vertex fetch: many vertices of a draw at once
+
+rsx_fetch16_many converts 16 vertices at a time, one attribute after the other,
+and writes them out in one sweep, front to back, never reading the destination.
+Type, byte order and page are worked out once per attribute and block instead of
+once per vertex. SSE4.1 as in rsx_fetch16, plain C without it. Used for indexed
+draws, by the helper threads, and for non-indexed triangles, quads, strips and
+fans. VTX_BATCH=0 goes back to one vertex after the other.
+
+MotorStorm on 6 threads of a 9800X3D without helpers, 3500 to 3999 draws and
+550,000 vertices a picture: the walk takes 13.3 ms instead of 15.6.
+
+The same bits as the plain fetch: test_rsx_vertex_fetch (every type and size on
+every 16-bit value, random draws in paged memory, arrays that end at the last
+readable byte), and VTX_PLAN_CHECK=1, which covers batches now: 482 million
+vertices of a race, none different.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c           |  65 +++++++++---
+ libs/video/rsx_vertex_fetch.c            | 105 +++++++++++++++++++
+ libs/video/rsx_vertex_fetch.h            |   3 +
+ libs/video/rsx_vertex_jobs.c             |   2 +-
+ libs/video/rsx_vertex_jobs.h             |   2 +-
+ libs/video/tests/test_rsx_vertex_fetch.c | 127 +++++++++++++++++++++--
+ 6 files changed, 284 insertions(+), 20 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 10e14924..0308eedf 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -8235,6 +8235,40 @@ static void read_vp_vertex_planned(const rsx_state* state, u32 vi, VPSlot* out16
+         if ((++n & 0x3FFFFF) == 0) fprintf(stderr, "[vtx-plan-check] %llu vertices, %llu mismatches\n", n, bad); }
+ }
+ 
++/* Vertices list[0..n) of the draw s_vplan was begun for, into out[0..n), which is only written, front to back.
++ * VTX_PLAN_CHECK=1 compares each with the per-attribute walk, in memory of its own. What differs is read again: the title may
++ * have written there in between. */
++static void read_vp_vertices(const rsx_state* state, const u32* list, u32 n, VPSlot* out)
++{
++    if (s_vs_on > 0) s_vs.conv += n;
++    static int chk = -1; if (chk < 0) chk = getenv("VTX_PLAN_CHECK") ? 1 : 0;
++    if (!chk) { rsx_fetch16_many(&s_vplan, list, n, (float (*)[16][4])out); return; }
++    static unsigned long long all, moved, bad;
++    for (u32 at = 0; at < n; at += 64) {
++        static VPSlot got[64][16], want[64][16];
++        const u32 m = n - at < 64 ? n - at : 64;
++        for (int again = 0; again < 3; again++) {
++            rsx_fetch16_many(&s_vplan, list + at, m, (float (*)[16][4])got);
++            for (u32 j = 0; j < m; j++) for (int i = 0; i < 16; i++) rsx_fetch_attrib(state, i, list[at + j], want[j][i].v);
++            if (!memcmp(got, want, m * sizeof got[0])) break;
++            if (again < 2) moved++; else bad++;
++        }
++        memcpy(out + (u64)at * 16, got, m * sizeof got[0]);
++        if ((all >> 22) != ((all + m) >> 22)) fprintf(stderr, "[vtx-plan-check] %llu vertices in batches, %llu mismatches, %llu read again%c", all + m, bad, moved, 10);
++        all += m;
++    }
++}
++/* The same for n vertices in a row. */
++static void read_vp_run(const rsx_state* state, u32 first, u32 n, VPSlot* out)
++{
++    u32 list[256];
++    for (u32 at = 0; at < n; at += 256) {
++        const u32 m = n - at < 256 ? n - at : 256;
++        for (u32 j = 0; j < m; j++) list[j] = first + at + j;
++        read_vp_vertices(state, list, m, out + (u64)at * 16);
++    }
++}
++
+ /* Per-draw vertex cache for the paths that expand one guest vertex into
+  * several output vertices: indexed lists (shared vertices), strips and fans
+  * (each vertex in up to three triangles) and indexed quads. Fetching all 16
+@@ -8413,10 +8447,13 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
++    static VPSlot some[16 * 4][16];     /* 16 quads at a time */
++    rsx_fetch16_begin(&s_vplan, state);
+     for (u32 q = 0; q < quads; q++) {
+-        VPSlot c[4][16];
+-        for (u32 k = 0; k < 4; k++)
+-            read_vp_vertex(state, first + q*4 + k, c[k]);
++        if (q % 16 == 0) read_vp_run(state, first + q*4, (quads - q < 16 ? quads - q : 16) * 4, some[0]);
++        VPSlot (*c)[16] = &some[q % 16 * 4];
++        const u32 a0n = state->vertex_attribs[0].size;
++        for (u32 k = 0; k < 4; k++) rsx_vtx_pos_dbg(state, c[k][0].v, a0n && a0n < 4 ? a0n : 4);
+         /* quad -> two triangles (perimeter winding) */
+         static const int idx[6] = {0,1,2, 0,2,3};
+         for (int t = 0; t < 6; t++) { memcpy(&out[o*16], c[idx[t]], sizeof(c[0])); o++; }
+@@ -8451,8 +8488,7 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     { double _tv = perf_on() ? perf_now() : 0.0;
+       rsx_fetch16_begin(&s_vplan, state);
+-      for (u32 k = 0; k < count; k++)
+-          read_vp_vertex_planned(state, first + k, &out[k*16]);
++      read_vp_run(state, first, count, out);
+       if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+     /* IDXDBG=<hex shader_program>: vertex range for that program's draws. */
+     { static const char* ie = (const char*)1; static u32 iw = 0;
+@@ -8514,15 +8550,20 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+-    vc_begin_draw(state);
++    /* 32 triangles at a time: vertices t..t+33 of the draw in v[1..], and a fan's first one in v[0]. */
++    static VPSlot v[35][16];
++    rsx_fetch16_begin(&s_vplan, state);
++    if (fan) read_vp_run(state, first, 1, v[0]);
+     for (u32 t = 0; t < tris; t++) {
+-        u32 i0 = fan ? 0 : t;
++        if (t % 32 == 0) read_vp_run(state, first + t, (tris - t < 32 ? tris - t : 32) + 2, v[1]);
++        const u32 b = t % 32 + 1;
++        u32 i0 = fan ? 0 : b;
+         /* strip winding alternates per triangle to keep facing consistent */
+-        u32 i1 = t + 1, i2 = t + 2;
++        u32 i1 = b + 1, i2 = b + 2;
+         if (!fan && (t & 1)) { u32 tmp = i1; i1 = i2; i2 = tmp; }
+-        read_vp_vertex_cached(state, first + i0, &out[o*16]); o++;
+-        read_vp_vertex_cached(state, first + i1, &out[o*16]); o++;
+-        read_vp_vertex_cached(state, first + i2, &out[o*16]); o++;
++        memcpy(&out[o*16], v[i0], sizeof v[0]); o++;
++        memcpy(&out[o*16], v[i1], sizeof v[0]); o++;
++        memcpy(&out[o*16], v[i2], sizeof v[0]); o++;
+     }
+     s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
+     return o;
+@@ -8693,7 +8734,7 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+             rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)(at + k) * 16]);
+         }
+     } else
+-        for (u32 k = 0; k < got.nverts; k++) read_vp_vertex_planned(state, got.verts[k], &vb[(u64)(at + k) * 16]);
++        read_vp_vertices(state, got.verts, got.nverts, &vb[(u64)at * 16]);
+     const u32 e = got.nindices;
+     s_ix_last.verts = got.verts; s_ix_last.n = got.nverts;
+     s_ix_last.lone = primitive == RSX_PRIMITIVE_TRIANGLES && e == got.nverts && e % 3 == 0;      /* as many indices as vertices, each used: in order */
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+index 4ebadbe0..2e351175 100644
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -141,6 +141,111 @@ void rsx_fetch16(rsx_fetch16_plan* p, u32 vi, float out[16][4])
+ #endif
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Many vertices of one draw. rsx_fetch16 works out the type and the address of
++ * every attribute again for every vertex. Here 16 vertices are converted one
++ * attribute at a time, in a block of this thread's cache, and then written out
++ * in one sweep.
++ * -----------------------------------------------------------------------*/
++#define BLOCK 16u
++
++#if defined(__SSE4_1__)
++/* `bytes` bytes at p, and whatever follows them: all 16 when they are in the host page of the first. */
++static inline __m128i load_wide(const u8* p, u32 bytes)
++{
++    return ((uintptr_t)p & 4095u) <= 4080u ? _mm_loadu_si128((const __m128i*)p) : load_n(p, bytes);
++}
++#endif
++
++/* Attribute k of the plan for the elements el[0..m), into its slot of row[0..m). */
++static void fetch_column(rsx_fetch16_plan* p, int k, const u32* el, u32 m, float (*row)[16][4])
++{
++    const u32 offset = p->a[k].offset, stride = p->a[k].stride, type = p->a[k].type, n = p->a[k].size;
++    const int idx = p->a[k].idx;
++    u32 page = p->a[k].page; const u8* base = p->a[k].base;
++#define EACH(...) \
++    for (u32 j = 0; j < m; j++) { \
++        const u32 off = offset + el[j] * stride; \
++        if ((off >> 20) != page) { page = off >> 20; base = vm_base + cellGcmResolveLocated(p->a[k].local, off & ~0xFFFFFu); } \
++        const u8* at = base + (off & 0xFFFFFu); \
++        float* out = row[j][idx]; \
++        __VA_ARGS__ \
++    }
++#if defined(__SSE4_1__)
++    /* The bytes of the components in the order of this CPU. Those the array does not have become 0, w then 1. */
++    static const s8 order[4][16] = {
++        { 3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12 },           /* 32 bits  */
++        { 1,0,-1,-1, 3,2,-1,-1, 5,4,-1,-1, 7,6,-1,-1 },         /* 16 bits  */
++        { 0,-1,-1,-1, 1,-1,-1,-1, 2,-1,-1,-1, 3,-1,-1,-1 },     /* 8 bits   */
++        { 3,2,1,0, 3,2,1,0, 3,2,1,0, 3,2,1,0 } };               /* one word */
++    static const s32 missing[5][4] = { {-1,-1,-1,-1}, {0,-1,-1,-1}, {0,0,-1,-1}, {0,0,0,-1}, {0,0,0,0} };
++    const __m128i gone = _mm_loadu_si128((const __m128i*)missing[n]);
++    const __m128 w1 = n < 4 || type == 6 ? _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f) : _mm_setzero_ps();
++#define SSE(which, bytes, ...) do { \
++        const __m128i sh = _mm_or_si128(_mm_loadu_si128((const __m128i*)order[which]), which == 3 ? _mm_setzero_si128() : gone); \
++        EACH(const __m128i r = _mm_shuffle_epi8(load_wide(at, bytes), sh); __m128 v; __VA_ARGS__ _mm_store_ps(out, _mm_or_ps(v, w1));) \
++    } while (0)
++    switch (type) {     /* the same arithmetic as in fetch_decode_sse */
++    case 2: SSE(0, n * 4, v = _mm_castsi128_ps(r);); break;
++    case 3: SSE(1, n * 2,
++                const __m128i em = _mm_and_si128(r, _mm_set1_epi32(0x7FFF));
++                const __m128i mm = _mm_slli_epi32(em, 13);
++                __m128i f = _mm_add_epi32(mm, _mm_set1_epi32(112 << 23));
++                f = _mm_blendv_epi8(f, _mm_or_si128(mm, _mm_set1_epi32(0x7F800000)), _mm_cmpgt_epi32(em, _mm_set1_epi32(0x7BFF)));
++                f = _mm_and_si128(f, _mm_cmpgt_epi32(em, _mm_set1_epi32(0x3FF)));
++                v = _mm_castsi128_ps(_mm_or_si128(f, _mm_slli_epi32(_mm_srli_epi32(r, 15), 31)));); break;
++    case 4: SSE(2, n, v = _mm_div_ps(_mm_cvtepi32_ps(r), _mm_set1_ps(255.0f));); break;
++    case 7: SSE(2, n, v = _mm_cvtepi32_ps(r);); break;
++    case 1: SSE(1, n * 2, v = _mm_div_ps(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_slli_epi32(r, 16), 16)), _mm_set1_ps(32767.0f));); break;
++    case 5: SSE(1, n * 2, v = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_slli_epi32(r, 16), 16));); break;
++    case 6:             /* x, y and z at the top of their lanes; the divisors are as much larger, so the quotients are the same */
++        SSE(3, 4,
++            const __m128i t = _mm_and_si128(_mm_mullo_epi32(r, _mm_setr_epi32(1 << 21, 1 << 10, 1, 0)),
++                                            _mm_setr_epi32((s32)0xFFE00000, (s32)0xFFE00000, (s32)0xFFC00000, 0));
++            v = _mm_div_ps(_mm_cvtepi32_ps(t), _mm_setr_ps(1023.0f * 2097152.0f, 1023.0f * 2097152.0f, 511.0f * 4194304.0f, 1.0f));); break;
++    default: EACH(fetch_decode(at, type, n, idx, n, stride, out);) break;
++    }
++#undef SSE
++#else
++    EACH(fetch_decode(at, type, n, idx, n, stride, out);)
++#endif
++#undef EACH
++    p->a[k].page = page; p->a[k].base = base;
++}
++
++void rsx_fetch16_many(rsx_fetch16_plan* p, const u32* list, u32 n, float (*out)[16][4])
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("VTX_BATCH"); on = !(e && *e == '0'); }
++    if (!on) { for (u32 i = 0; i < n; i++) rsx_fetch16(p, list[i], out[i]); return; }
++    _Alignas(16) float row[BLOCK][16][4];
++    /* The constants of the arrays that are off stay in the rows from one block to the next. */
++    for (u32 j = 0; j < n && j < BLOCK; j++) memcpy(row[j], p->v, sizeof row[j]);
++    for (u32 at = 0; at < n; at += BLOCK) {
++        const u32 m = n - at < BLOCK ? n - at : BLOCK;
++        for (int k = 0; k < p->n; k++) {
++            const u32* el = list + at; u32 by[BLOCK];
++            if (p->a[k].mode) {
++                const u32 f = p->a[k].freq;
++                for (u32 j = 0; j < m; j++) by[j] = p->a[k].mode == 1 ? el[j] % f : el[j] / f;
++                el = by;
++            }
++            fetch_column(p, k, el, m, row);
++        }
++        /* Forward only, and never read: `out` can be the card's memory. */
++#if defined(__SSE4_1__)
++        const float* s = row[0][0]; float* d = out[at][0];
++        if (!((uintptr_t)d & 15u)) for (u32 i = 0; i < m * 64; i += 4) _mm_stream_ps(d + i, _mm_load_ps(s + i));
++        else                       for (u32 i = 0; i < m * 64; i += 4) _mm_storeu_ps(d + i, _mm_load_ps(s + i));
++#else
++        memcpy(out[at], row, m * sizeof row[0]);
++#endif
++    }
++#if defined(__SSE4_1__)
++    _mm_sfence();
++#endif
++}
++
+ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
+ {
+     /* A disabled attribute array feeds the CONSTANT vertex attribute register
+diff --git a/libs/video/rsx_vertex_fetch.h b/libs/video/rsx_vertex_fetch.h
+index 7561f236..e5fd83b8 100644
+--- a/libs/video/rsx_vertex_fetch.h
++++ b/libs/video/rsx_vertex_fetch.h
+@@ -83,6 +83,9 @@ typedef struct {
+ } rsx_fetch16_plan;
+ void rsx_fetch16_begin(rsx_fetch16_plan* p, const rsx_state* st);
+ void rsx_fetch16(rsx_fetch16_plan* p, u32 vi, float out[16][4]);
++/* Vertices list[0..n) of the draw into out[0..n), bit for bit what rsx_fetch16 writes. `out` is only written, from
++ * front to back, so it can be memory of the card. VTX_BATCH=0: one vertex after the other with rsx_fetch16. */
++void rsx_fetch16_many(rsx_fetch16_plan* p, const u32* list, u32 n, float (*out)[16][4]);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/video/rsx_vertex_jobs.c b/libs/video/rsx_vertex_jobs.c
+index eee8e54e..53d90dd8 100644
+--- a/libs/video/rsx_vertex_jobs.c
++++ b/libs/video/rsx_vertex_jobs.c
+@@ -34,7 +34,7 @@ static int run_one(void)
+     while (!atomic_compare_exchange_weak(&s_taken, &t, t + 1));
+     /* The slot stays this job's until it is counted done. */
+     vjob* j = &s_job[t & (JOBS - 1)];
+-    for (u32 i = 0; i < j->n; i++) rsx_fetch16(&j->plan, j->list[i], j->out[i]);
++    rsx_fetch16_many(&j->plan, j->list, j->n, j->out);
+     /* The locked add also empties this core's write-combining buffers. */
+     atomic_fetch_add(&s_done, 1);
+     return 1;
+diff --git a/libs/video/rsx_vertex_jobs.h b/libs/video/rsx_vertex_jobs.h
+index 7668a60b..8261f4d2 100644
+--- a/libs/video/rsx_vertex_jobs.h
++++ b/libs/video/rsx_vertex_jobs.h
+@@ -1,7 +1,7 @@
+ /* Vertex conversion on helper threads.
+  *
+  * The thread that walks the FIFO lists the vertices a draw needs; the helpers
+- * run rsx_fetch16 over them. One thread adds jobs and finishes them.
++ * run rsx_fetch16_many over them. One thread adds jobs and finishes them.
+  *
+  * rsx_vertex_jobs_finish() returns when every added vertex is written and no
+  * guest memory is read any more. The owner calls it before the guest can learn
+diff --git a/libs/video/tests/test_rsx_vertex_fetch.c b/libs/video/tests/test_rsx_vertex_fetch.c
+index 767140fc..8eb5cd2c 100644
+--- a/libs/video/tests/test_rsx_vertex_fetch.c
++++ b/libs/video/tests/test_rsx_vertex_fetch.c
+@@ -1,14 +1,29 @@
+-/* The planned vertex fetch (rsx_fetch16) against the plain one (rsx_fetch_attrib), and rsx_fp_scan against
+- * rsx_fp_program_size and rsx_fp_code_hash. The first of each pair is what a backend runs at every draw. */
++/* The planned vertex fetch (rsx_fetch16), and the one for many vertices (rsx_fetch16_many), against the plain one
++ * (rsx_fetch_attrib); and rsx_fp_scan against rsx_fp_program_size and rsx_fp_code_hash. The first of each pair is what a
++ * backend runs at every draw. */
+ #include "../rsx_vertex_fetch.h"
+ #include "../rsx_fp_decompiler.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
+ static u8 mem[1 << 20];
+ u8* vm_base = mem;
+-u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; return offset; }
++static int s_paged;     /* main memory as the title maps it: 1 MB pages, neighbours not side by side */
++#define PAGES 8u
++#define SIZE  ((PAGES << 20) + 0x10000u)      /* an element can begin in the last page and end behind it */
++u32 cellGcmResolveLocated(int local, u32 offset)
++{
++    if (!s_paged || local) return offset;
++    return ((offset >> 20) * 5u + 3u) % PAGES << 20 | (offset & 0xFFFFFu);
++}
+ 
+ static u32 seed = 1;
+ static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
+@@ -37,6 +52,106 @@ static int vertices(void)
+     return bad;
+ }
+ 
++/* `bytes` (times 64 KB) of memory with pages that cannot be read before and after them. */
++static u8* walled(size_t bytes)
++{
++#ifdef _WIN32
++    u8* p = (u8*)VirtualAlloc(NULL, bytes + 0x20000, MEM_RESERVE, PAGE_NOACCESS);
++    return p ? (u8*)VirtualAlloc(p + 0x10000, bytes, MEM_COMMIT, PAGE_READWRITE) : NULL;
++#else
++    u8* p = (u8*)mmap(NULL, bytes + 0x20000, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    return p == (u8*)MAP_FAILED || mprotect(p + 0x10000, bytes, PROT_READ | PROT_WRITE) ? NULL : p + 0x10000;
++#endif
++}
++
++/* The batch against the plain fetch, and that it writes nothing else. */
++#define MOST 700u
++static int batch_differs(const rsx_state* st, const u32* list, u32 n, u32 lead, const char* what)
++{
++    static _Alignas(64) float room[(MOST + 2) * 64 + 16];
++    static rsx_fetch16_plan plan;
++    float (*out)[16][4] = (float (*)[16][4])(room + 64 + lead);      /* lead 1 to 3: not on 16 bytes */
++    memset(room, 0xA5, sizeof room);
++    rsx_fetch16_begin(&plan, st);
++    /* In two calls: the second goes on with the plan of the first. */
++    const u32 cut = n > 3 ? list[0] % n : 0;
++    rsx_fetch16_many(&plan, list, cut, out);
++    rsx_fetch16_many(&plan, list + cut, n - cut, out + cut);
++    for (u32 v = 0; v < n; v++) {
++        float b[16][4];
++        for (int i = 0; i < 16; i++) rsx_fetch_attrib(st, i, list[v], b[i]);
++        if (memcmp(out[v], b, sizeof b)) {
++            for (int i = 0; i < 16; i++) if (memcmp(out[v][i], b[i], 16))
++                printf("%s: vertex %u (%u of %u) attribute %d type %u size %u stride %u frequency %u differs\n", what, list[v], v, n, i,
++                       st->vertex_attribs[i].type, st->vertex_attribs[i].size, st->vertex_attribs[i].stride, st->vertex_attribs[i].frequency);
++            return 1;
++        }
++    }
++    const u8* r = (const u8*)room;
++    for (size_t i = 0; i < sizeof room; i++)
++        if ((i < (size_t)((u8*)out - r) || i >= (size_t)((u8*)(out + n) - r)) && r[i] != 0xA5) { printf("%s: wrote outside\n", what); return 1; }
++    return 0;
++}
++
++static int batches(void)
++{
++    static rsx_state st; static u32 list[MOST];
++    int bad = 0; unsigned long long verts = 0;
++    /* Every type and size on every 16-bit value, from every start in a word. */
++    for (u32 type = 0; type < 10; type++) for (u32 size = 0; size <= 5; size++) for (u32 lead = 0; lead < 4 && bad < 5; lead++) {
++        memset(&st, 0, sizeof st);
++        for (int i = 0; i < 16; i++) for (int k = 0; k < 4; k++) st.vertex_data4f[i][k] = (float)(i * 4 + k);
++        rsx_vertex_attrib* a = &st.vertex_attribs[(type * 7 + size) % 16];
++        a->enabled = 1; a->type = type; a->size = size; a->stride = 2; a->offset = lead;
++        for (u32 at = 0; at < 66000; at += MOST) {
++            for (u32 i = 0; i < MOST; i++) list[i] = at + i;
++            bad += batch_differs(&st, list, MOST, 0, "values"); verts += MOST;
++        }
++    }
++    /* Random draws in paged memory: any arrays, strides, divisors and lengths, vertices in and out of order. */
++    u8* const was = vm_base;
++    u8* const big = walled(SIZE);
++    if (!big) { printf("no memory\n"); return 1; }
++    for (u32 i = 0; i < SIZE; i += 4) { const u32 w = rnd(); memcpy(big + i, &w, 4); }
++    vm_base = big; s_paged = 1;
++    for (int round = 0; round < 60000 && bad < 5; round++) {
++        memset(&st, 0, sizeof st);
++        const u32 reach = rnd() % 3 ? 2000 : 60000, one = rnd() % 4 ? 0 : 4 + rnd() % 60;
++        for (int i = 0; i < 16; i++) {
++            for (int k = 0; k < 4; k++) { const u32 w = rnd(); memcpy(&st.vertex_data4f[i][k], &w, 4); }
++            rsx_vertex_attrib* a = &st.vertex_attribs[i];
++            a->enabled = rnd() % 3 != 0; a->type = rnd() % 16 ? 1 + rnd() % 7 : rnd() % 16; a->size = rnd() % 16 ? 1 + rnd() % 4 : rnd() % 16;
++            a->stride = one ? one : rnd() % 12 ? 1 + rnd() % 90 : 0;
++            a->frequency = rnd() % 4 ? 0 : rnd() % 7;
++            const u32 span = reach * a->stride + 64, top = (PAGES << 20) - span;
++            a->offset = (rnd() % top) | (rnd() & 1 ? 0x80000000u : 0);
++        }
++        st.frequency_divider_op = rnd();
++        const u32 n = rnd() % 8 ? rnd() % 40 : rnd() % (MOST + 1), from = rnd() % (reach - (MOST < reach ? MOST : 0) + 1);
++        const int order = rnd() % 3;
++        for (u32 i = 0; i < n; i++) list[i] = order == 0 ? from + i : order == 1 ? rnd() % reach : (from + i / 3 + rnd() % 8) % reach;
++        bad += batch_differs(&st, list, n, rnd() % 4 ? 0 : rnd() % 4, "random"); verts += n;
++    }
++    /* Arrays whose last element ends at the very end of memory, or near it, and that start at its first byte. */
++    s_paged = 0;
++    for (u32 type = 1; type <= 7; type++) for (u32 size = 1; size <= 4; size++) for (u32 gap = 0; gap < 20; gap++) for (u32 stride = 1; stride < 40 && bad < 5; stride += 3) {
++        static const u32 each[8] = { 4, 2, 4, 2, 1, 2, 4, 1 };
++        const u32 bytes = type == 6 ? 4 : each[type] * size, n = 1 + rnd() % 50;
++        for (int end = 0; end < 2; end++) {
++            memset(&st, 0, sizeof st);
++            rsx_vertex_attrib* a = &st.vertex_attribs[rnd() % 16];
++            a->enabled = 1; a->type = type; a->size = size; a->stride = stride;
++            a->offset = end ? SIZE - gap - bytes - (n - 1) * stride : gap;
++            for (u32 i = 0; i < n; i++) list[i] = rnd() & 1 ? i : n - 1 - i;
++            list[n - 1] = n - 1;
++            bad += batch_differs(&st, list, n, 0, end ? "end of memory" : "start of memory"); verts += n;
++        }
++    }
++    vm_base = was;
++    printf("%llu vertices in batches\n", verts);
++    return bad;
++}
++
+ static int programs(void)
+ {
+     int bad = 0, same = 0, differ = 0;
+@@ -61,7 +176,7 @@ static int programs(void)
+ 
+ int main(void)
+ {
+-    const int v = vertices(), p = programs();
+-    printf("vertices %s, programs %s\n", v ? "FAIL" : "ok", p ? "FAIL" : "ok");
+-    return v || p;
++    const int v = vertices(), b = batches(), p = programs();
++    printf("vertices %s, batches %s, programs %s\n", v ? "FAIL" : "ok", b ? "FAIL" : "ok", p ? "FAIL" : "ok");
++    return v || b || p;
+ }
+-- 
+2.56.1.windows.1
+

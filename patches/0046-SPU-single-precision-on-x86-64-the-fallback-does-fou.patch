@@ -1,7 +1,7 @@
 From 9c887e404f441d9df5c1f53cc3001ebd86603202 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 12:49:56 +0100
-Subject: [PATCH 46/70] SPU single precision on x86-64: the fallback does four
+Subject: [PATCH 46/74] SPU single precision on x86-64: the fallback does four
  lanes at once; shufb without byte swaps
 
 In SPU_FLOAT_RZ's mode a vector with one lane out of the ordinary range went to

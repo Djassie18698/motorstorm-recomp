@@ -1,7 +1,7 @@
 From f4889bc788fd78b3983345d9b9c968c7b13d55f5 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 09:49:55 +0100
-Subject: [PATCH 67/70] D3D12: one helper for the mapped upload buffers,
+Subject: [PATCH 67/74] D3D12: one helper for the mapped upload buffers,
  RSX_UPLOAD_MEM picks their memory
 
 With Resizable BAR NVIDIA's driver puts UPLOAD heaps in the card's own memory; in its saving states the drawing thread fills them at half the speed.

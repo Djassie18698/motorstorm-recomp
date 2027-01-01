@@ -1,0 +1,1032 @@
+From 6780301d7b809494ac2fbbdd0f9ccdee71bf5176 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:45:23 +0100
+Subject: [PATCH 73/74] RSX commands: a table for the registers, blocks for
+ constants and microcode
+
+rsx_process_method found a register's handler by up to a hundred
+comparisons. A table with one entry for each register now says what its
+handler does; most only store the word and raise a flag. rsx_process_run
+takes the words of one command in one call and stops before a method the
+FIFO walker acts on itself. Vertex constants and microcode are swapped,
+compared and stored as a block instead of word by word.
+
+The chain of comparisons stays: it handles what the table leaves out, it is
+what RSX_METHOD_TABLE=0 goes back to, and test_rsx_method_table.c compares
+the two for every method, every place and length of a constant and microcode
+run, and random commands: state, return value, guest writes and backend calls.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/cellGcmSys.c                       |   7 +-
+ libs/video/rsx_commands.c                     | 481 ++++++++++++++----
+ libs/video/rsx_commands.h                     |   7 +
+ libs/video/tests/test_gcm_fifo_user_command.c |   3 +
+ libs/video/tests/test_gcm_flip_stream.c       |   3 +
+ libs/video/tests/test_gcm_flip_wrap.c         |   3 +
+ libs/video/tests/test_gcm_get_on_jump.c       |   3 +
+ libs/video/tests/test_gcm_get_on_release.c    |   3 +
+ .../tests/test_gcm_legacy_state_filter.c      |   3 +
+ libs/video/tests/test_gcm_nop_runs.c          |   3 +
+ libs/video/tests/test_gcm_park_reuse.c        |   3 +
+ libs/video/tests/test_gcm_resync_labels.c     |   3 +
+ libs/video/tests/test_gcm_spu_put_kick.c      |   3 +
+ libs/video/tests/test_gcm_stop_wait.c         |   3 +
+ libs/video/tests/test_gcm_walker_prof.c       |   3 +
+ libs/video/tests/test_nv3089_engine_read.c    |   3 +
+ libs/video/tests/test_rsx_method_table.c      | 215 ++++++++
+ 17 files changed, 656 insertions(+), 93 deletions(-)
+ create mode 100644 libs/video/tests/test_rsx_method_table.c
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 74e0b2fa..4e32524d 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2531,7 +2531,9 @@ static int gcm_word_diag(void)
+ 
+ /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
+  * plus the methods whose answer the walker writes itself. `end_off`: the IO
+- * offset just past the command the word belongs to. */
++ * offset just past the command the word belongs to.
++ * A method this function acts on beyond rsx_process_method also belongs in the
++ * `walker` list of rsx_commands.c, or rsx_process_run takes it instead. */
+ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
+ {
+     extern u32 g_rsx_last_reference;
+@@ -3117,7 +3119,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                         s_fifo_getoff += 4 + count * 4;
+                         continue;
+                     }
+-                    for (u32 i = 0; i < count; i++)
++                    for (u32 i = type == 0 && legacy_state_live ? rsx_process_run(&s_state, method, vm_base + dea, count) : 0;
++                         i < count; i++)
+                         gcm_3d_method(&s_state, type == 0 ? method + i * 4 : method,
+                                       vm_read32(dea + i * 4), legacy_state_live, s_fifo_getoff + 4 + count * 4);
+                     s_fifo_getoff += 4 + count * 4;
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index eaef7ca1..4404ebfd 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -18,7 +18,11 @@
+ #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
+ #include <stdio.h>
+ #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
++#include <stddef.h>   /* offsetof */
+ #include <string.h>
++#ifdef __SSSE3__
++#include <tmmintrin.h>
++#endif
+ #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+ #include "ps3emu/log_first.h"
+ 
+@@ -411,6 +415,74 @@ static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
+     }
+ }
+ 
++/* RSX_METHOD_TABLE=0: every method goes through the chain of comparisons in
++ * rsx_process_method_chain and every constant and microcode word is taken one
++ * by one, as before the table and the blocks below. */
++static int rsx_method_table_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("RSX_METHOD_TABLE"); on = !(e && !strcmp(e, "0")); }
++    return on;
++}
++
++static inline u32 rsx_be32(const u8* p)
++{
++    u32 v; memcpy(&v, p, 4);
++    return __builtin_bswap32(v);
++}
++
++/* `n` big-endian words at `src` to host order at `dst`. */
++static inline void rsx_swap_words(u8* dst, const u8* src, u32 n)
++{
++    u32 i = 0;
++#ifdef __SSSE3__
++    const __m128i m = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
++    for (; i + 4 <= n; i += 4)
++        _mm_storeu_si128((__m128i*)(dst + i * 4),
++                         _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + i * 4)), m));
++#endif
++    for (; i < n; i++) { const u32 v = rsx_be32(src + i * 4); memcpy(dst + i * 4, &v, 4); }
++}
++
++/* rsx_vp_const_word for the lanes reg_offset .. reg_offset + n - 1 (n > 0, all
++ * inside the 32-dword window). Returns 0, having done nothing, when a slot of
++ * the window is past the last constant: those lanes are dropped one by one. */
++static int rsx_vp_const_block(rsx_state* state, u32 reg_offset, const u8* src, u32 n)
++{
++    static int dbg = -1;
++    if (dbg < 0) dbg = (getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
++    const u32 load = state->transform_constant_load;
++    if (dbg || load > RSX_MAX_VERTEX_CONSTANTS - NV4097_SET_TRANSFORM_CONSTANT_DWORDS / 4) return 0;
++    rsx_swap_words((u8*)state->vertex_constants[load] + reg_offset * 4, src, n);
++    const u32 lo = load + (reg_offset >> 2), hi = load + ((reg_offset + n - 1) >> 2);
++    if (!state->vertex_constants_dirty) {
++        state->vertex_constants_lo = lo;
++        state->vertex_constants_hi = hi;
++        state->vertex_constants_dirty = 1;
++    } else {
++        if (lo < state->vertex_constants_lo) state->vertex_constants_lo = lo;
++        if (hi > state->vertex_constants_hi) state->vertex_constants_hi = hi;
++    }
++    return 1;
++}
++
++/* rsx_vp_ucode_word for n words (at most 32). Returns 0, having done nothing,
++ * when they do not all fit behind the write cursor. */
++static int rsx_vp_ucode_block(rsx_state* state, const u8* src, u32 n)
++{
++    const u32 w = state->vp_ucode_write, len = n * 4;
++    if (w > sizeof(state->vp_ucode) || len > sizeof(state->vp_ucode) - w) return 0;
++    u8 b[32 * 4];
++    rsx_swap_words(b, src, n);
++    if (memcmp(&state->vp_ucode[w], b, len) != 0) {
++        memcpy(&state->vp_ucode[w], b, len);
++        state->vp_dirty = 1;
++    }
++    state->vp_ucode_write = w + len;
++    if (w + len > state->vp_ucode_bytes) { state->vp_ucode_bytes = w + len; state->vp_dirty = 1; }
++    return 1;
++}
++
+ /* An incrementing run of `count` data words from guest memory (big-endian,
+  * `src` at the first) for methods `method`, `method` + 4, ... Vertex-program
+  * microcode and constants are most of a frame's words, and every one of them
+@@ -427,6 +499,7 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+     if (tr || !count) return 0;
+     const u32 end = method + count * 4;
+     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
++        if (rsx_method_table_on() && rsx_vp_ucode_block(state, src, count)) return 1;
+         for (u32 i = 0; i < count; i++) {
+             u32 v; memcpy(&v, src + i * 4, 4);
+             rsx_vp_ucode_word(state, __builtin_bswap32(v));
+@@ -443,6 +516,9 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+         } else if (method < NV4097_SET_TRANSFORM_CONSTANT) {
+             return 0;
+         }
++        if (i < count && rsx_method_table_on() &&
++            rsx_vp_const_block(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, src + i * 4, count - i))
++            return 1;
+         for (; i < count; i++) {
+             u32 v; memcpy(&v, src + i * 4, 4);
+             rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, __builtin_bswap32(v));
+@@ -452,7 +528,107 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+     return 0;
+ }
+ 
+-int rsx_process_method(rsx_state* state, u32 method, u32 data)
++static int rsx_begin_end(rsx_state* state, u32 data)
++{
++    if (data != 0) {
++        state->primitive_type = data;
++        state->in_begin_end = 1;
++        state->begin_epoch++;
++
++        /* Flush dirty state to backend before drawing */
++        if (s_backend) {
++            if (state->surface_dirty && s_backend->set_render_target)
++                s_backend->set_render_target(s_backend->userdata, state);
++            if (state->viewport_dirty && s_backend->set_viewport)
++                s_backend->set_viewport(s_backend->userdata, state);
++            if (state->blend_dirty && s_backend->set_blend)
++                s_backend->set_blend(s_backend->userdata, state);
++            if ((state->depth_dirty || state->stencil_dirty) && s_backend->set_depth_stencil)
++                s_backend->set_depth_stencil(s_backend->userdata, state);
++            if (state->color_mask_dirty && s_backend->set_color_mask)
++                s_backend->set_color_mask(s_backend->userdata, state);
++            if (state->alpha_dirty && s_backend->set_alpha_test)
++                s_backend->set_alpha_test(s_backend->userdata, state);
++            if (state->shader_dirty && s_backend->set_shader)
++                s_backend->set_shader(s_backend->userdata, state);
++            if (state->vertex_dirty && s_backend->set_vertex_attribs)
++                s_backend->set_vertex_attribs(s_backend->userdata, state);
++
++            /* Bind dirty textures */
++            if (state->texture_dirty && s_backend->bind_texture) {
++                for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) {
++                    if (state->textures[i].dirty) {
++                        s_backend->bind_texture(s_backend->userdata, i, &state->textures[i]);
++                        state->textures[i].dirty = 0;
++                    }
++                }
++            }
++
++            state->surface_dirty = 0;
++            state->viewport_dirty = 0;
++            state->blend_dirty = 0;
++            state->depth_dirty = 0;
++            state->stencil_dirty = 0;
++            state->color_mask_dirty = 0;
++            state->alpha_dirty = 0;
++            state->shader_dirty = 0;
++            state->vertex_dirty = 0;
++            state->texture_dirty = 0;
++        }
++    } else {
++        state->in_begin_end = 0;
++    }
++    return 0;
++}
++
++static int rsx_draw_arrays(rsx_state* state, u32 data)
++{
++    u32 first = data & 0xFFFFFF;
++    u32 count = ((data >> 24) & 0xFF) + 1;
++    { static int _d=0; if (PS3_LOG_FIRST(_d, 32)) fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
++    { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && PS3_LOG_FIRST(_sq, 500))
++        fprintf(stderr, "[SEQ] DRAW surf0=0x%X c256.x=%.4f c257.y=%.4f\n",
++                state->surface_color_offset[0], state->vertex_constants[256][0],
++                state->vertex_constants[257][1]); }
++    /* MVPDBG: dump every non-zero vertex-constant slot the FIRST time a
++     * G-buffer draw (surf0=0xCC0000) is dispatched -- the true MVP the GPU
++     * will use, read live (no snapshot/parity indirection). */
++    static int s_mvp = -1; if (s_mvp < 0) s_mvp = getenv("MVPDBG") ? 1 : 0;
++    if (s_mvp && state->surface_color_offset[0] == 0xCC0000) {
++        static int _once = 0;
++        if (!_once) { _once = 1;
++            for (int s = 0; s < RSX_MAX_VERTEX_CONSTANTS; s++) {
++                float* v = state->vertex_constants[s];
++                if (v[0]||v[1]||v[2]||v[3])
++                    fprintf(stderr, "[MVP] c[%3d] = %10.4f %10.4f %10.4f %10.4f\n",
++                            s, v[0], v[1], v[2], v[3]);
++            }
++        }
++    }
++    ps3_ms("rsx:draw_arrays");
++    if (s_backend && s_backend->draw_arrays)
++        s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
++    return 0;
++}
++
++static int rsx_draw_index_array(rsx_state* state, u32 data)
++{
++    /* [23:0] first index, [31:24] count-1 (same packing as DRAW_ARRAYS). */
++    u32 first = data & 0xFFFFFF;
++    u32 count = ((data >> 24) & 0xFF) + 1;
++    { static int _d=0; if (PS3_LOG_FIRST(_d, 8)) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
++    ps3_ms("rsx:draw_indexed");
++    if (s_backend && s_backend->draw_indexed)
++        s_backend->draw_indexed(s_backend->userdata, state->primitive_type,
++                                first, count);
++    return 0;
++}
++
++/* Every method, one comparison after another. rsx_process_method goes through
++ * the table below this function and comes here only for what the table leaves
++ * to it; the two must agree (tests/test_rsx_method_table.c compares them for
++ * every method), so a handler changed here is changed there too. */
++static int rsx_process_method_chain(rsx_state* state, u32 method, u32 data)
+ {
+     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
+      * The fixed 250 was spent entirely on boot-time setup, so the methods around
+@@ -866,86 +1042,9 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+ 
+ 
+     /* Draw */
+-    if (method == NV4097_SET_BEGIN_END) {
+-        if (data != 0) {
+-            state->primitive_type = data;
+-            state->in_begin_end = 1;
+-            state->begin_epoch++;
+-
+-            /* Flush dirty state to backend before drawing */
+-            if (s_backend) {
+-                if (state->surface_dirty && s_backend->set_render_target)
+-                    s_backend->set_render_target(s_backend->userdata, state);
+-                if (state->viewport_dirty && s_backend->set_viewport)
+-                    s_backend->set_viewport(s_backend->userdata, state);
+-                if (state->blend_dirty && s_backend->set_blend)
+-                    s_backend->set_blend(s_backend->userdata, state);
+-                if ((state->depth_dirty || state->stencil_dirty) && s_backend->set_depth_stencil)
+-                    s_backend->set_depth_stencil(s_backend->userdata, state);
+-                if (state->color_mask_dirty && s_backend->set_color_mask)
+-                    s_backend->set_color_mask(s_backend->userdata, state);
+-                if (state->alpha_dirty && s_backend->set_alpha_test)
+-                    s_backend->set_alpha_test(s_backend->userdata, state);
+-                if (state->shader_dirty && s_backend->set_shader)
+-                    s_backend->set_shader(s_backend->userdata, state);
+-                if (state->vertex_dirty && s_backend->set_vertex_attribs)
+-                    s_backend->set_vertex_attribs(s_backend->userdata, state);
+-
+-                /* Bind dirty textures */
+-                if (state->texture_dirty && s_backend->bind_texture) {
+-                    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) {
+-                        if (state->textures[i].dirty) {
+-                            s_backend->bind_texture(s_backend->userdata, i, &state->textures[i]);
+-                            state->textures[i].dirty = 0;
+-                        }
+-                    }
+-                }
++    if (method == NV4097_SET_BEGIN_END) return rsx_begin_end(state, data);
+ 
+-                state->surface_dirty = 0;
+-                state->viewport_dirty = 0;
+-                state->blend_dirty = 0;
+-                state->depth_dirty = 0;
+-                state->stencil_dirty = 0;
+-                state->color_mask_dirty = 0;
+-                state->alpha_dirty = 0;
+-                state->shader_dirty = 0;
+-                state->vertex_dirty = 0;
+-                state->texture_dirty = 0;
+-            }
+-        } else {
+-            state->in_begin_end = 0;
+-        }
+-        return 0;
+-    }
+-
+-    if (method == NV4097_DRAW_ARRAYS) {
+-        u32 first = data & 0xFFFFFF;
+-        u32 count = ((data >> 24) & 0xFF) + 1;
+-        { static int _d=0; if (PS3_LOG_FIRST(_d, 32)) fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
+-        { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && PS3_LOG_FIRST(_sq, 500))
+-            fprintf(stderr, "[SEQ] DRAW surf0=0x%X c256.x=%.4f c257.y=%.4f\n",
+-                    state->surface_color_offset[0], state->vertex_constants[256][0],
+-                    state->vertex_constants[257][1]); }
+-        /* MVPDBG: dump every non-zero vertex-constant slot the FIRST time a
+-         * G-buffer draw (surf0=0xCC0000) is dispatched -- the true MVP the GPU
+-         * will use, read live (no snapshot/parity indirection). */
+-        static int s_mvp = -1; if (s_mvp < 0) s_mvp = getenv("MVPDBG") ? 1 : 0;
+-        if (s_mvp && state->surface_color_offset[0] == 0xCC0000) {
+-            static int _once = 0;
+-            if (!_once) { _once = 1;
+-                for (int s = 0; s < RSX_MAX_VERTEX_CONSTANTS; s++) {
+-                    float* v = state->vertex_constants[s];
+-                    if (v[0]||v[1]||v[2]||v[3])
+-                        fprintf(stderr, "[MVP] c[%3d] = %10.4f %10.4f %10.4f %10.4f\n",
+-                                s, v[0], v[1], v[2], v[3]);
+-                }
+-            }
+-        }
+-        ps3_ms("rsx:draw_arrays");
+-        if (s_backend && s_backend->draw_arrays)
+-            s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
+-        return 0;
+-    }
++    if (method == NV4097_DRAW_ARRAYS) return rsx_draw_arrays(state, data);
+ 
+     if (method == NV4097_SET_POLY_OFFSET_FILL_ENABLE) { state->poly_offset_fill = data & 1u; return 0; }
+     if (method == NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR) { state->poly_offset_factor = data; return 0; }
+@@ -974,17 +1073,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+         state->index_array_dma = data;
+         return 0;
+     }
+-    if (method == NV4097_DRAW_INDEX_ARRAY) {
+-        /* [23:0] first index, [31:24] count-1 (same packing as DRAW_ARRAYS). */
+-        u32 first = data & 0xFFFFFF;
+-        u32 count = ((data >> 24) & 0xFF) + 1;
+-        { static int _d=0; if (PS3_LOG_FIRST(_d, 8)) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
+-        ps3_ms("rsx:draw_indexed");
+-        if (s_backend && s_backend->draw_indexed)
+-            s_backend->draw_indexed(s_backend->userdata, state->primitive_type,
+-                                    first, count);
+-        return 0;
+-    }
++    if (method == NV4097_DRAW_INDEX_ARRAY) return rsx_draw_index_array(state, data);
+ 
+     /* Scissor */
+     if (method == NV4097_SET_SCISSOR_HORIZONTAL) {
+@@ -1023,6 +1112,216 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+     return -1;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Method table
++ *
++ * One entry for each register of 0x0000..0x1FFC: what its handler in the chain
++ * does, so that the walker finds it with one look instead of up to a hundred
++ * comparisons. Most registers only store their word in rsx_state and raise a
++ * dirty flag; the entry holds both places. Anything not listed (the notify and
++ * semaphore methods, clears, unknown methods) is M_CHAIN.
++ * -----------------------------------------------------------------------*/
++
++enum {
++    M_CHAIN,    /* rsx_process_method_chain */
++    M_WALKER,   /* the same, and the FIFO walker itself acts on it too */
++    M_NONE,     /* accepted, does nothing */
++    M_WORD,     /* field = data */
++    M_BOOL,     /* field = data != 0 */
++    M_BIT0,     /* field = data & 1 */
++    M_SPLIT,    /* field = low half, field + 8 = high half (x and w, y and h) */
++    M_PROG_LOAD, M_PROG_START, M_UCODE, M_CONST, M_FRAG_PROG,
++    M_TEXTURE, M_TEXTURE_CONTROL3, M_VERTEX_TEXTURE, M_ATTRIB, M_SURFACE,
++    M_BEGIN_END, M_DRAW_ARRAYS, M_DRAW_INDEX
++};
++
++/* Entry: kind in bits 0..4, field offset / 4 in 5..17, flag offset / 4 in
++ * 18..30 (0 = no flag; offset 0 is surface_format, never a flag). */
++_Static_assert(sizeof(rsx_state) <= 0x2000 * 4, "rsx_state offsets fit the method table");
++_Static_assert(offsetof(rsx_state, viewport_w) == offsetof(rsx_state, viewport_x) + 8 &&
++               offsetof(rsx_state, viewport_h) == offsetof(rsx_state, viewport_y) + 8 &&
++               offsetof(rsx_state, scissor_w) == offsetof(rsx_state, scissor_x) + 8 &&
++               offsetof(rsx_state, scissor_h) == offsetof(rsx_state, scissor_y) + 8, "M_SPLIT");
++_Static_assert(offsetof(rsx_state, back_stencil_op_zpass) == offsetof(rsx_state, back_stencil_op_fail) + 8,
++               "back stencil operations in register order");
++
++static u32 s_method_tab[0x800];
++static int s_method_tab_ready;     /* 1 = built, 2 = built and runs allowed */
++
++static void mt_set(u32 method, u32 kind, size_t field, size_t flag)
++{
++    s_method_tab[method >> 2] = kind | (u32)(field / 4) << 5 | (u32)(flag / 4) << 18;
++}
++static void mt_range(u32 first, u32 words, u32 kind)
++{
++    for (u32 i = 0; i < words; i++) mt_set(first + i * 4, kind, 0, 0);
++}
++
++static void rsx_method_tab_build(void)
++{
++    /* RSX_TRACE prints in the chain, so with it on everything goes there. */
++    const int on = rsx_method_table_on() && !getenv("RSX_TRACE");
++    if (on) {
++#define F(f) offsetof(rsx_state, f)
++        mt_range(0x0200, 16, M_SURFACE);
++        mt_range(0x0280, 4, M_SURFACE);
++        mt_range(NV4097_SET_CONTEXT_DMA_COLOR_A, 1, M_SURFACE);
++        mt_range(NV4097_SET_TEXTURE_OFFSET, RSX_MAX_TEXTURES * 8, M_TEXTURE);
++        mt_range(NV4097_SET_TEXTURE_CONTROL3, RSX_MAX_TEXTURES, M_TEXTURE_CONTROL3);
++        mt_range(NV4097_SET_VERTEX_TEXTURE_OFFSET, RSX_MAX_VERTEX_TEXTURES * 8, M_VERTEX_TEXTURE);
++        mt_range(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT, RSX_MAX_VERTEX_ATTRIBS, M_ATTRIB);
++        mt_range(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET, RSX_MAX_VERTEX_ATTRIBS, M_ATTRIB);
++        mt_range(NV4097_SET_TRANSFORM_PROGRAM, 32, M_UCODE);
++        mt_range(NV4097_SET_TRANSFORM_CONSTANT, NV4097_SET_TRANSFORM_CONSTANT_DWORDS, M_CONST);
++        mt_range(NV4097_SET_TRANSFORM_PROGRAM_LOAD, 1, M_PROG_LOAD);
++        mt_range(NV4097_SET_TRANSFORM_PROGRAM_START, 1, M_PROG_START);
++        mt_range(NV4097_SET_SHADER_PROGRAM, 1, M_FRAG_PROG);
++        mt_range(NV4097_SET_BEGIN_END, 1, M_BEGIN_END);
++        mt_range(NV4097_DRAW_ARRAYS, 1, M_DRAW_ARRAYS);
++        mt_range(NV4097_DRAW_INDEX_ARRAY, 1, M_DRAW_INDEX);
++        mt_range(NV4097_INVALIDATE_L2, 1, M_NONE);
++
++        for (u32 i = 0; i < 4; i++) {
++            mt_set(0x0A20 + i * 4, M_WORD, F(viewport_offset) + i * 4, 0);
++            mt_set(0x0A30 + i * 4, M_WORD, F(viewport_scale) + i * 4, 0);
++        }
++        mt_set(NV4097_SET_VIEWPORT_HORIZONTAL, M_SPLIT, F(viewport_x), F(viewport_dirty));
++        mt_set(NV4097_SET_VIEWPORT_VERTICAL,   M_SPLIT, F(viewport_y), F(viewport_dirty));
++        mt_set(NV4097_SET_SCISSOR_HORIZONTAL,  M_SPLIT, F(scissor_x), 0);
++        mt_set(NV4097_SET_SCISSOR_VERTICAL,    M_SPLIT, F(scissor_y), 0);
++
++        mt_set(NV4097_SET_COLOR_MASK,         M_WORD, F(color_mask), F(color_mask_dirty));
++        mt_set(NV4097_SET_ALPHA_TEST_ENABLE,  M_BOOL, F(alpha_test_enable), F(alpha_dirty));
++        mt_set(NV4097_SET_ALPHA_FUNC,         M_WORD, F(alpha_func), F(alpha_dirty));
++        mt_set(NV4097_SET_ALPHA_REF,          M_WORD, F(alpha_ref), F(alpha_dirty));
++        mt_set(NV4097_SET_BLEND_ENABLE,       M_BOOL, F(blend_enable), F(blend_dirty));
++        mt_set(NV4097_SET_BLEND_FUNC_SFACTOR, M_WORD, F(blend_sfactor), F(blend_dirty));
++        mt_set(NV4097_SET_BLEND_FUNC_DFACTOR, M_WORD, F(blend_dfactor), F(blend_dirty));
++        mt_set(NV4097_SET_BLEND_EQUATION,     M_WORD, F(blend_equation), F(blend_dirty));
++        mt_set(NV4097_SET_BLEND_ENABLE_MRT,   M_WORD, F(blend_mrt), 0);
++        mt_set(NV4097_SET_DEPTH_TEST_ENABLE,  M_BOOL, F(depth_test_enable), F(depth_dirty));
++        mt_set(NV4097_SET_DEPTH_FUNC,         M_WORD, F(depth_func), F(depth_dirty));
++        mt_set(NV4097_SET_DEPTH_MASK,         M_BOOL, F(depth_mask), F(depth_dirty));
++
++        mt_set(NV4097_SET_STENCIL_TEST_ENABLE, M_BOOL, F(stencil_test_enable), F(stencil_dirty));
++        mt_set(NV4097_SET_STENCIL_FUNC,        M_WORD, F(stencil_func), F(stencil_dirty));
++        mt_set(NV4097_SET_STENCIL_FUNC_REF,    M_WORD, F(stencil_ref), F(stencil_dirty));
++        mt_set(NV4097_SET_STENCIL_FUNC_MASK,   M_WORD, F(stencil_mask), F(stencil_dirty));
++        mt_set(NV4097_SET_STENCIL_OP_FAIL,     M_WORD, F(stencil_op_fail), F(stencil_dirty));
++        mt_set(NV4097_SET_STENCIL_OP_ZFAIL,    M_WORD, F(stencil_op_zfail), F(stencil_dirty));
++        mt_set(NV4097_SET_STENCIL_OP_ZPASS,    M_WORD, F(stencil_op_zpass), F(stencil_dirty));
++        mt_set(NV4097_SET_STENCIL_MASK,        M_WORD, F(stencil_write_mask), F(stencil_dirty));
++        mt_set(NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE, M_BOOL, F(two_sided_stencil), F(stencil_dirty));
++        mt_set(NV4097_SET_BACK_STENCIL_MASK,      M_WORD, F(back_stencil_write_mask), F(stencil_dirty));
++        mt_set(NV4097_SET_BACK_STENCIL_FUNC,      M_WORD, F(back_stencil_func), F(stencil_dirty));
++        mt_set(NV4097_SET_BACK_STENCIL_FUNC_REF,  M_WORD, F(back_stencil_ref), F(stencil_dirty));
++        mt_set(NV4097_SET_BACK_STENCIL_FUNC_MASK, M_WORD, F(back_stencil_mask), F(stencil_dirty));
++        mt_set(NV4097_SET_BACK_STENCIL_OP_FAIL,   M_WORD, F(back_stencil_op_fail), F(stencil_dirty));
++        mt_set(NV4097_SET_BACK_STENCIL_OP_ZFAIL,  M_WORD, F(back_stencil_op_zfail), F(stencil_dirty));
++        mt_set(NV4097_SET_BACK_STENCIL_OP_ZPASS,  M_WORD, F(back_stencil_op_zpass), F(stencil_dirty));
++
++        mt_set(NV4097_SET_CULL_FACE_ENABLE, M_BOOL, F(cull_face_enable), 0);
++        mt_set(NV4097_SET_CULL_FACE,        M_WORD, F(cull_face), 0);
++        mt_set(NV4097_SET_FRONT_FACE,       M_WORD, F(front_face), 0);
++        mt_set(NV4097_SET_POLY_OFFSET_FILL_ENABLE,     M_BIT0, F(poly_offset_fill), 0);
++        mt_set(NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR, M_WORD, F(poly_offset_factor), 0);
++        mt_set(NV4097_SET_POLYGON_OFFSET_BIAS,         M_WORD, F(poly_offset_units), 0);
++
++        mt_set(NV4097_SET_RESTART_INDEX_ENABLE, M_BIT0, F(restart_index_enable), 0);
++        mt_set(NV4097_SET_RESTART_INDEX,        M_WORD, F(restart_index), 0);
++        mt_set(NV4097_SET_INDEX_ARRAY_ADDRESS,  M_WORD, F(index_array_offset), 0);
++        mt_set(NV4097_SET_INDEX_ARRAY_DMA,      M_WORD, F(index_array_dma), 0);
++        mt_set(NV4097_SET_COLOR_CLEAR_VALUE,    M_WORD, F(color_clear_value), 0);
++        mt_set(NV4097_SET_ZSTENCIL_CLEAR_VALUE, M_WORD, F(zstencil_clear_value), 0);
++
++        mt_set(NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK, M_WORD, F(vertex_attrib_output_mask), 0);
++        mt_set(NV4097_SET_VERTEX_ATTRIB_INPUT_MASK,  M_WORD, F(vertex_attrib_input_mask), 0);
++        mt_set(NV4097_SET_TRANSFORM_BRANCH_BITS,     M_WORD, F(transform_branch_bits), 0);
++        mt_set(0x1FC0 /* SET_FREQUENCY_DIVIDER_OPERATION */, M_WORD, F(frequency_divider_op), 0);
++        mt_set(NV4097_SET_SHADER_WINDOW,  M_WORD, F(shader_window), 0);
++        mt_set(NV4097_SET_SHADER_PACKER,  M_WORD, F(shader_packer), 0);
++        mt_set(NV4097_SET_FOG_MODE,       M_WORD, F(fog_mode), 0);
++        mt_set(NV4097_SET_FOG_PARAMS,     M_WORD, F(fog_params), 0);
++        mt_set(NV4097_SET_FOG_PARAMS + 4, M_WORD, F(fog_params) + 4, 0);
++
++        /* These print under a switch of their own, in the chain. */
++        if (!getenv("RTT_DUMP")) mt_set(NV4097_SET_SHADER_CONTROL, M_WORD, F(shader_control), F(shader_dirty));
++        if (!getenv("LOAD_DBG")) mt_set(NV4097_SET_TRANSFORM_CONSTANT_LOAD, M_WORD, F(transform_constant_load), 0);
++        if (!getenv("VDATA_DBG"))
++            for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS * 4; i++)
++                mt_set(0x1C00 + i * 4, M_WORD, F(vertex_data4f) + i * 4, 0);
++#undef F
++    }
++    /* The methods gcm_3d_method (cellGcmSys.c) acts on itself, around its call
++     * of rsx_process_method: reference, notify, report DMA, report, labels. */
++    static const u16 walker[] = { 0x0050, 0x0104, 0x01A8, 0x1800, 0x1D70, 0x1D74 };
++    for (u32 i = 0; i < sizeof walker / sizeof walker[0]; i++) mt_range(walker[i], 1, M_WALKER);
++    s_method_tab_ready = on ? 2 : 1;
++}
++
++static inline void rsx_put(rsx_state* state, u32 off, u32 v) { memcpy((u8*)state + off, &v, 4); }
++
++/* One method (a multiple of 4 below 0x2000) by its table entry. */
++static inline int rsx_method_step(rsx_state* state, u32 method, u32 data)
++{
++    const u32 e = s_method_tab[method >> 2];
++    const u32 field = (e >> 5 & 0x1FFF) * 4, flag = (e >> 18 & 0x1FFF) * 4;
++    switch (e & 31) {
++    case M_NONE:  return 0;
++    case M_WORD:  rsx_put(state, field, data); break;
++    case M_BOOL:  rsx_put(state, field, data ? 1 : 0); break;
++    case M_BIT0:  rsx_put(state, field, data & 1); break;
++    case M_SPLIT: rsx_put(state, field, data & 0xFFFF); rsx_put(state, field + 8, data >> 16); break;
++    case M_PROG_LOAD:
++        state->transform_program_load = data;
++        state->vp_ucode_write = data * 16;
++        state->shader_dirty = 1;
++        return 0;
++    case M_PROG_START:
++        if (state->transform_program_start != data) state->vp_dirty = 1;
++        state->transform_program_start = data;
++        state->shader_dirty = 1;
++        return 0;
++    case M_FRAG_PROG:
++        state->shader_program = data;
++        state->fragment_program_addr = data & ~0x3u;
++        state->shader_dirty = 1;
++        return 0;
++    case M_UCODE: rsx_vp_ucode_word(state, data); return 0;
++    case M_CONST: rsx_vp_const_word(state, (method - NV4097_SET_TRANSFORM_CONSTANT) / 4, data); return 0;
++    case M_TEXTURE:          return process_texture_method(state, method, data);
++    case M_TEXTURE_CONTROL3: return process_texture_control3(state, method, data);
++    case M_VERTEX_TEXTURE:   return process_vertex_texture_method(state, method, data);
++    case M_ATTRIB:           return process_vertex_attrib_method(state, method, data);
++    case M_SURFACE:          return process_surface_method(state, method, data);
++    case M_BEGIN_END:        return rsx_begin_end(state, data);
++    case M_DRAW_ARRAYS:      return rsx_draw_arrays(state, data);
++    case M_DRAW_INDEX:       return rsx_draw_index_array(state, data);
++    default:                 return rsx_process_method_chain(state, method, data);
++    }
++    if (flag) rsx_put(state, flag, 1);
++    return 0;
++}
++
++int rsx_process_method(rsx_state* state, u32 method, u32 data)
++{
++    if (!s_method_tab_ready) rsx_method_tab_build();
++    if (method >= 0x2000 || (method & 3)) return rsx_process_method_chain(state, method, data);
++    return rsx_method_step(state, method, data);
++}
++
++u32 rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{
++    if (!s_method_tab_ready) rsx_method_tab_build();
++    if (s_method_tab_ready != 2 || (method & 3)) return 0;
++    u32 i = 0;
++    for (; i < count; i++, method += 4) {
++        if (method >= 0x2000 || (s_method_tab[method >> 2] & 31) == M_WALKER) break;
++        rsx_method_step(state, method, rsx_be32(src + i * 4));
++    }
++    return i;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Command buffer parsing
+  * -----------------------------------------------------------------------*/
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index b05c349f..aa78e564 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -437,6 +437,13 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data);
+  * (the caller then hands the words to rsx_process_method one by one). */
+ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count);
+ 
++/* The same kind of run for every other method: hands its words to
++ * rsx_process_method's handlers in order, each read from `src` only when its
++ * turn comes, and returns how many it took. It stops before a method the FIFO
++ * walker acts on itself (reference, notify, reports, label writes); the walker
++ * takes the rest word by word. Takes none with RSX_TRACE or RSX_METHOD_TABLE=0. */
++u32 rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count);
++
+ /* Process a command buffer segment.
+  * buf:  pointer to command buffer data (host memory)
+  * size: size in bytes
+diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
+index a72a4c55..cf45d9f1 100644
+--- a/libs/video/tests/test_gcm_fifo_user_command.c
++++ b/libs/video/tests/test_gcm_fifo_user_command.c
+@@ -40,6 +40,9 @@ int  rsx_process_method(rsx_state* state, u32 method, u32 data) { (void)state; (
+  * rsx_process_method instead. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_flip_stream.c b/libs/video/tests/test_gcm_flip_stream.c
+index bb5f8b7d..212146ce 100644
+--- a/libs/video/tests/test_gcm_flip_stream.c
++++ b/libs/video/tests/test_gcm_flip_stream.c
+@@ -78,6 +78,9 @@ void rsx_draw_engine_method(u32 method, u32 arg)
+  * rsx_process_method instead (#554). */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ /* cellGcmSys asks whether a vtable backend is registered (#466). */
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+diff --git a/libs/video/tests/test_gcm_flip_wrap.c b/libs/video/tests/test_gcm_flip_wrap.c
+index 67d44a7f..68a2c99f 100644
+--- a/libs/video/tests/test_gcm_flip_wrap.c
++++ b/libs/video/tests/test_gcm_flip_wrap.c
+@@ -43,6 +43,9 @@ int  rsx_process_method(rsx_state* state, u32 method, u32 data) { (void)state; (
+  * rsx_process_method instead. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_get_on_jump.c b/libs/video/tests/test_gcm_get_on_jump.c
+index df2e6ec4..48c8f559 100644
+--- a/libs/video/tests/test_gcm_get_on_jump.c
++++ b/libs/video/tests/test_gcm_get_on_jump.c
+@@ -49,6 +49,9 @@ static u32 seen_get[8], seen_n;
+  * rsx_process_method instead. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ int  rsx_process_method(rsx_state* state, u32 method, u32 data)
+ {
+     (void)state;
+diff --git a/libs/video/tests/test_gcm_get_on_release.c b/libs/video/tests/test_gcm_get_on_release.c
+index 89295a95..178546fe 100644
+--- a/libs/video/tests/test_gcm_get_on_release.c
++++ b/libs/video/tests/test_gcm_get_on_release.c
+@@ -62,6 +62,9 @@ int  rsx_process_method(rsx_state* state, u32 method, u32 data)
+  * rsx_process_method instead. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_legacy_state_filter.c b/libs/video/tests/test_gcm_legacy_state_filter.c
+index 2dde41e7..31fea0dc 100644
+--- a/libs/video/tests/test_gcm_legacy_state_filter.c
++++ b/libs/video/tests/test_gcm_legacy_state_filter.c
+@@ -48,6 +48,9 @@ rsx_backend* rsx_get_backend(void) { return vtable; }
+ /* The walker hands vertex-program runs here (#554). */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+diff --git a/libs/video/tests/test_gcm_nop_runs.c b/libs/video/tests/test_gcm_nop_runs.c
+index 902aeeb7..481de69a 100644
+--- a/libs/video/tests/test_gcm_nop_runs.c
++++ b/libs/video/tests/test_gcm_nop_runs.c
+@@ -42,6 +42,9 @@ void rsx_state_init(rsx_state* state) { (void)state; }
+ static u32 seen_m[16], seen_d[16], seen_n;
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ /* cellGcmSys asks whether a vtable backend is registered (#466). */
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ int  rsx_process_method(rsx_state* state, u32 method, u32 data)
+diff --git a/libs/video/tests/test_gcm_park_reuse.c b/libs/video/tests/test_gcm_park_reuse.c
+index 71f54ca1..b4c874b9 100644
+--- a/libs/video/tests/test_gcm_park_reuse.c
++++ b/libs/video/tests/test_gcm_park_reuse.c
+@@ -60,6 +60,9 @@ int  rsx_draw_engine_enabled(void) { return 0; }
+  * backend (#466); this fixture has neither. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+diff --git a/libs/video/tests/test_gcm_resync_labels.c b/libs/video/tests/test_gcm_resync_labels.c
+index e17cc723..6c5e4e88 100644
+--- a/libs/video/tests/test_gcm_resync_labels.c
++++ b/libs/video/tests/test_gcm_resync_labels.c
+@@ -57,6 +57,9 @@ int  rsx_draw_engine_enabled(void) { return 0; }
+  * backend (#466); this fixture has neither. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+diff --git a/libs/video/tests/test_gcm_spu_put_kick.c b/libs/video/tests/test_gcm_spu_put_kick.c
+index 9fbf695f..c433db2c 100644
+--- a/libs/video/tests/test_gcm_spu_put_kick.c
++++ b/libs/video/tests/test_gcm_spu_put_kick.c
+@@ -33,6 +33,9 @@ void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why;
+ void rsx_state_init(rsx_state* state) { (void)state; }
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ int  rsx_process_method(rsx_state* state, u32 method, u32 data) { (void)state; (void)method; (void)data; return 0; }
+ int  rsx_draw_engine_enabled(void) { return 0; }
+diff --git a/libs/video/tests/test_gcm_stop_wait.c b/libs/video/tests/test_gcm_stop_wait.c
+index b3f7ded4..847db035 100644
+--- a/libs/video/tests/test_gcm_stop_wait.c
++++ b/libs/video/tests/test_gcm_stop_wait.c
+@@ -46,6 +46,9 @@ int  rsx_draw_engine_enabled(void) { return 0; }
+  * backend (#466); this fixture has neither. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+diff --git a/libs/video/tests/test_gcm_walker_prof.c b/libs/video/tests/test_gcm_walker_prof.c
+index 8ca37d67..5d509d7c 100644
+--- a/libs/video/tests/test_gcm_walker_prof.c
++++ b/libs/video/tests/test_gcm_walker_prof.c
+@@ -62,6 +62,9 @@ int  rsx_draw_engine_enabled(void) { return 0; }
+  * backend (#466); this fixture has neither. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+diff --git a/libs/video/tests/test_nv3089_engine_read.c b/libs/video/tests/test_nv3089_engine_read.c
+index f44f6cdd..4bd9f0e4 100644
+--- a/libs/video/tests/test_nv3089_engine_read.c
++++ b/libs/video/tests/test_nv3089_engine_read.c
+@@ -50,6 +50,9 @@ int  rsx_process_method(rsx_state* state, u32 method, u32 data) { (void)state; (
+  * rsx_process_method instead. */
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
++/* Nor does the walker get a run of other methods taken: word by word too. */
++u32  rsx_process_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
+ int  rsx_draw_engine_enabled(void) { return 1; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_rsx_method_table.c b/libs/video/tests/test_rsx_method_table.c
+new file mode 100644
+index 00000000..d12e1c19
+--- /dev/null
++++ b/libs/video/tests/test_rsx_method_table.c
+@@ -0,0 +1,215 @@
++/*
++ * ps3recomp - the method table, the runs and the constant / microcode blocks
++ *
++ * rsx_process_method looks a register up in a table; rsx_process_run takes a
++ * whole command of them and rsx_process_vp_run takes constants and microcode
++ * as blocks. All three must leave what the chain of comparisons
++ * (rsx_process_method_chain) leaves: the same rsx_state byte for byte, the
++ * same return value, the same guest writes and reference, and the same backend
++ * calls, each with the state it had at that moment. Checked for
++ *   - every method 0x0000..0x2100, aligned or not, and some beyond, each with
++ *     twelve data words, from random states,
++ *   - every start, length and source alignment of a constant and a microcode
++ *     run, at load slots and cursors in and around the end of their arrays,
++ *   - random commands, whole runs against word by word.
++ *
++ * Build (standalone):
++ *   cc -std=gnu17 -I include -I libs/video libs/video/tests/test_rsx_method_table.c \
++ *      -o /tmp/test_rsx_method_table
++ * (with and without -msse4.1). To compare with another version of
++ * rsx_commands.c, compile that one with -Drsx_process_method=ref_method
++ * -Drsx_process_vp_run=ref_vp_run -Drsx_set_backend=ref_set_backend and its
++ * other globals renamed, and this file with -DREF_OTHER.
++ */
++#include "../rsx_commands.c"
++
++uint32_t ppu_hle_inject_base;
++
++/* Everything that leaves rsx_state, in order, as one running hash per side. */
++static unsigned long long s_log, s_events;
++static void note(unsigned long long v) { s_log = (s_log ^ v) * 0x100000001B3ull; s_log ^= s_log >> 29; s_events++; }
++static void note_mem(const void* p, size_t n)
++{
++    const u8* b = (const u8*)p; unsigned long long v;
++    for (; n >= 8; n -= 8, b += 8) { memcpy(&v, b, 8); s_log = (s_log ^ v) * 0x100000001B3ull; s_log ^= s_log >> 29; }
++    for (; n; n--) s_log = (s_log ^ *b++) * 0x100000001B3ull;
++}
++void vm_write32(uint32_t a, uint32_t v) { note(1); note(a); note(v); }
++void ps3_ms(const char* key) { note(2); note_mem(key, strlen(key)); }
++uint32_t gcm_io_offset_to_ea(uint32_t io) { return 0x10000000u + io; }
++unsigned long long ps3_ms_now(void) { return 1234; }
++static void release_hook(uint32_t line) { note(3); note(line); }
++
++static void b_state(void* u, const rsx_state* st) { (void)u; note(4); note_mem(st, sizeof *st); }
++static void b_clear(void* u, u32 f, u32 c, float d, u8 s) { (void)u; note(5); note(f); note(c); note_mem(&d, 4); note(s); }
++static const rsx_state* s_cur;
++static void b_draw(void* u, u32 p, u32 f, u32 c) { (void)u; note(6); note(p); note(f); note(c); note_mem(s_cur, sizeof *s_cur); }
++static void b_drawi(void* u, u32 p, u32 f, u32 c) { (void)u; note(7); note(p); note(f); note(c); note_mem(s_cur, sizeof *s_cur); }
++static void b_tex(void* u, u32 unit, const rsx_texture_state* t) { (void)u; note(8); note(unit); note_mem(t, sizeof *t); }
++static rsx_backend s_be = {
++    .set_render_target = b_state, .set_viewport = b_state, .set_blend = b_state, .set_depth_stencil = b_state,
++    .set_color_mask = b_state, .set_alpha_test = b_state, .set_shader = b_state, .set_vertex_attribs = b_state,
++    .clear = b_clear, .draw_arrays = b_draw, .draw_indexed = b_drawi, .bind_texture = b_tex };
++
++#ifdef REF_OTHER
++int ref_method(rsx_state* state, u32 method, u32 data);
++void ref_set_backend(rsx_backend* backend);
++extern u32 ref_last_reference;
++#define REF_REFERENCE ref_last_reference
++#else
++#define ref_method rsx_process_method_chain
++#define ref_set_backend(b) ((void)(b))
++#define REF_REFERENCE g_rsx_last_reference
++#endif
++
++static unsigned long long s_rng = 0x9E3779B97F4A7C15ull;
++static u32 rnd(void) { s_rng ^= s_rng << 13; s_rng ^= s_rng >> 7; s_rng ^= s_rng << 17; return (u32)(s_rng >> 16); }
++
++static rsx_state A, B;       /* A: the reference, B: what is tested */
++static unsigned long long s_cases, s_fail;
++
++static void random_state(void)
++{
++    u32* w = (u32*)&A;
++    for (size_t i = 0; i < sizeof A / 4; i++) w[i] = rnd();
++    /* The flags and indices that code reads back keep to what can occur. */
++    int* flags[] = { &A.surface_dirty, &A.viewport_dirty, &A.blend_dirty, &A.depth_dirty, &A.stencil_dirty, &A.texture_dirty,
++                     &A.vertex_dirty, &A.color_mask_dirty, &A.alpha_dirty, &A.shader_dirty, &A.vp_dirty, &A.vertex_constants_dirty };
++    for (u32 i = 0; i < sizeof flags / sizeof flags[0]; i++) *flags[i] = rnd() & 1;
++    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) A.textures[i].dirty = rnd() & 1;
++    static const u32 loads[] = { 0, 1, 256, 503, 504, 505, 508, 511, 512, 513, 0xFFFFFFF8u, 0xFFFFFFFFu };
++    A.transform_constant_load = rnd() % 3 ? rnd() % 520 : loads[rnd() % 12];
++    A.vp_ucode_write = rnd() % 3 ? (rnd() % 4100) * 4 : (4060 + rnd() % 40) * 4;
++    if (rnd() % 16 == 0) A.vp_ucode_write = 0u - 16u * (1 + rnd() % 8);
++    A.vp_ucode_bytes = (rnd() % 4097) * 4;
++    A.vertex_constants_lo = rnd() % 512; A.vertex_constants_hi = rnd() % 512;
++    B = A;
++}
++
++/* The notify and semaphore contexts live in rsx_commands.c, not in rsx_state:
++ * set them the same before each side. */
++static u32 c_notify, c_sem, c_off;
++static void prime(int ref)
++{
++    static rsx_state scratch;
++    const u32 m[3] = { 0x0180, 0x01A4, 0x1D6C }, v[3] = { c_notify, c_sem, c_off };
++    for (int i = 0; i < 3; i++) { if (ref) ref_method(&scratch, m[i], v[i]); else rsx_process_method(&scratch, m[i], v[i]); }
++}
++static void new_contexts(void)
++{
++    c_notify = rnd() & 1 ? 0x6660420Fu - rnd() % 9 : rnd();
++    c_sem = rnd() & 1 ? 0xFEED0001u : 0x66606660u;
++    c_off = (rnd() & 0xFFF) * 16;
++}
++
++typedef struct { unsigned long long log, events; u32 ref; int ret; } outcome;
++static outcome oa, ob;
++static void begin(int ref) { prime(ref); s_log = 0; s_events = 0; s_cur = ref ? &A : &B; if (ref) REF_REFERENCE = 7; else g_rsx_last_reference = 7; }
++static outcome end(int ref, int ret) { outcome o = { s_log, s_events, ref ? REF_REFERENCE : g_rsx_last_reference, ret }; return o; }
++static void compare(const char* what, u32 m, u32 d, u32 n)
++{
++    s_cases++;
++    if (!memcmp(&A, &B, sizeof A) && oa.log == ob.log && oa.events == ob.events && oa.ref == ob.ref && oa.ret == ob.ret) return;
++    if (s_fail++ < 12) {
++        size_t k = 0; while (k < sizeof A && ((u8*)&A)[k] == ((u8*)&B)[k]) k++;
++        printf("[FAIL] %s method 0x%X data 0x%X n %u: state at %zu of %zu, return %d / %d, events %llu / %llu\n",
++               what, m, d, n, k, sizeof A, oa.ret, ob.ret, oa.events, ob.events);
++    }
++}
++
++static void be_words(u8* p, const u32* v, u32 n)
++{
++    for (u32 i = 0; i < n; i++) { const u32 x = __builtin_bswap32(v[i]); memcpy(p + i * 4, &x, 4); }
++}
++
++static void every_method(void)
++{
++    for (u32 k = 0; k < 0x2100 + 600; k++) {
++        const u32 m = k < 0x2100 ? k : k < 0x2100 + 8 ? 0xE91C + (k & 7) * 4 : rnd() >> (rnd() % 17);
++        for (u32 j = 0; j < 12; j++) {
++            const u32 d = j == 0 ? 0 : j == 1 ? 1 : j == 2 ? 0xFFFFFFFFu : j == 3 ? 5 : j < 8 ? rnd() & 0xFFFF : rnd();
++            random_state(); new_contexts();
++            begin(1); int r = ref_method(&A, m, d); oa = end(1, r);
++            begin(0); r = rsx_process_method(&B, m, d); ob = end(0, r);
++            compare("method", m, d, 1);
++        }
++    }
++}
++
++/* One command of n words: the reference word by word, B the way the walker does it. */
++static u32 run_command(u32 m, const u32* v, u32 n, u32 align)
++{
++    static u8 raw[2100 * 4 + 32];
++    u8* src = raw + align * 4;
++    u32 blocks = 0;
++    be_words(src, v, n);
++    begin(1); for (u32 i = 0; i < n; i++) ref_method(&A, m + i * 4, v[i]); oa = end(1, 0);
++    begin(0);
++    if (rsx_process_vp_run(&B, m, src, n)) blocks = 1;
++    else {
++        u32 i = rsx_process_run(&B, m, src, n);
++        for (u32 k = 0; k < i; k++) { const u32 q = m + k * 4;
++            if (q == 0x50 || q == 0x104 || q == 0x1A8 || q == 0x1800 || q == 0x1D70 || q == 0x1D74) { s_fail++; printf("[FAIL] the run took 0x%X\n", q); } }
++        for (; i < n; i++) rsx_process_method(&B, m + i * 4, v[i]);
++    }
++    ob = end(0, 0);
++    compare("command", m, v[0], n);
++    return blocks;
++}
++
++static void blocks(void)
++{
++    static const u32 loads[] = { 0, 3, 256, 500, 503, 504, 505, 507, 510, 511, 512, 600, 0xFFFFFFFCu, 0xFFFFFFFFu };
++    u32 v[33], taken = 0, all = 0;
++    for (u32 first = 0; first < 32; first++) for (u32 n = 1; first + n <= 32; n++) for (u32 l = 0; l < 14; l++) {
++        for (u32 i = 0; i < 33; i++) v[i] = rnd();
++        random_state(); A.transform_constant_load = B.transform_constant_load = loads[l];
++        taken += run_command(NV4097_SET_TRANSFORM_CONSTANT + first * 4, v, n, (first + n + l) & 3); all++;
++        if (!first) {       /* opened by the load slot */
++            random_state(); v[0] = loads[l];
++            taken += run_command(NV4097_SET_TRANSFORM_CONSTANT_LOAD, v, n + 1, n & 3); all++;
++        }
++        random_state();
++        if (l & 1) for (u32 i = 0; i < n; i++)      /* the program already there, in some cases but one word */
++            if (A.vp_ucode_write < sizeof A.vp_ucode - i * 4) memcpy(&v[i], &A.vp_ucode[A.vp_ucode_write + i * 4], 4);
++        if ((l & 3) == 3) v[rnd() % n] ^= 1u << (rnd() & 31);
++        taken += run_command(NV4097_SET_TRANSFORM_PROGRAM + first * 4, v, n, (first + l) & 3); all++;
++    }
++    v[0] = 9; random_state(); taken += run_command(NV4097_SET_TRANSFORM_CONSTANT_LOAD, v, 1, 0); all++;
++    if (taken != all && !getenv("RSX_TRACE")) { s_fail++; printf("[FAIL] vp_run took %u of %u runs\n", taken, all); }
++}
++
++static void commands(u32 count)
++{
++    static u32 v[2048];
++    static const u32 starts[] = { 0x0180, 0x0200, 0x0304, 0x0310, 0x0324, 0x0328, 0x034C, 0x08C0, 0x08CC, 0x08E4, 0x0900, 0x0A00,
++        0x0A20, 0x0A68, 0x0B80, 0x1680, 0x1740, 0x17FC, 0x1804, 0x1808, 0x1814, 0x181C, 0x1828, 0x1840, 0x1A00, 0x1C00, 0x1D60,
++        0x1D6C, 0x1D88, 0x1DAC, 0x1E9C, 0x1EFC, 0x1F00, 0x1F70, 0x1FC0, 0x1FD8, 0x1FEC, 0x0050, 0x0100, 0x01A0 };
++    for (u32 c = 0; c < count; c++) {
++        if (c % 64 == 0) { random_state(); rsx_set_backend(c & 64 ? &s_be : NULL); ref_set_backend(c & 64 ? &s_be : NULL); }
++        new_contexts();
++        const u32 m = rnd() % 3 ? starts[rnd() % (sizeof starts / 4)] : (rnd() & 0x7FF) * 4;
++        u32 n = rnd() % 100 ? 1 + rnd() % 40 : 1 + rnd() % 2047;
++        if (m + n * 4 > 0x2000 && rnd() % 8) n = (0x2000 - m) / 4;      /* mostly as real commands, some past the end */
++        for (u32 i = 0; i < n; i++) v[i] = rnd() % 3 == 0 ? rnd() % 520 : rnd();
++        run_command(m, v, n, rnd() & 3);
++    }
++}
++
++int main(int argc, char** argv)
++{
++    const u32 count = argc > 1 ? (u32)atoi(argv[1]) : 300000;
++    g_rsx_main_release_hook = release_hook;
++    setvbuf(stdout, NULL, _IONBF, 0);
++    for (int be = 0; be < 2; be++) {
++        rsx_set_backend(be ? &s_be : NULL); ref_set_backend(be ? &s_be : NULL);
++        every_method(); blocks();
++    }
++    commands(count);
++    u32 listed = 0; for (u32 i = 0; i < 0x800; i++) listed += (s_method_tab[i] & 31) > M_WALKER;
++    /* Left to the chain while they print: one register each, and the 64 of VDATA_DBG. */
++    const u32 want = s_method_tab_ready != 2 ? 0 : 427 - (getenv("RTT_DUMP") ? 1 : 0) - (getenv("LOAD_DBG") ? 1 : 0) - (getenv("VDATA_DBG") ? 64 : 0);
++    if (listed != want) { s_fail++; printf("[FAIL] %u methods in the table, not %u\n", listed, want); }
++    printf("%u methods in the table, %llu cases, %llu wrong\ntest_rsx_method_table: %s\n", listed, s_cases, s_fail, s_fail ? "FAIL" : "PASS");
++    return s_fail ? 1 : 0;
++}
+-- 
+2.56.1.windows.1
+

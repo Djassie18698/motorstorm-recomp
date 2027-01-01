@@ -1,7 +1,7 @@
 From 7cff95756a37d7961c1559f785066dc67e6b5f60 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 11:22:22 +0100
-Subject: [PATCH 69/70] 4 changes together, from: D3D12: a draw that samples
+Subject: [PATCH 69/74] 4 changes together, from: D3D12: a draw that samples
  its own target reads a copy of it
 
 - D3D12: a draw that samples its own target reads a copy of it

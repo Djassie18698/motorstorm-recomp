@@ -1,7 +1,7 @@
 From ecbce024e8b4e0e6dddd62589d18b334639ce58c Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 00:06:09 +0100
-Subject: [PATCH 28/70] rsx d3d12: indexed draws convert their vertices on
+Subject: [PATCH 28/74] rsx d3d12: indexed draws convert their vertices on
  helper threads
 
 The FIFO walker lists the distinct vertices of a draw, two helpers run

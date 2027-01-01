@@ -1,0 +1,698 @@
+From 0ff5a164200b5c63730138771bd33fe5a8654ffe Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 22:43:53 +0100
+Subject: [PATCH 74/74] D3D12: a picture's vertices go into pieces of 32 MB
+ that are made when they are needed
+
+In CPU-cached memory (RSX_UPLOAD_MEM=2, 3) both halves had room for 1M vertices from the start, 512 MB in the PC's memory; most
+MotorStorm races take 400k to 650k. Now each half starts with one piece and gets another when a picture goes past it. A draw
+lies in one piece: what does not fit goes to the next, and the next batch of a stream takes the stream with it. A draw bigger
+than a piece changes to one piece of the full size. An UPLOAD heap is one piece, as before. RSX_VERTEX_ROOM=<n>: pieces of n
+thousand vertices, 0 = one piece.
+
+test_d3d12_draw_room compares a first picture by itself too, also with pieces of 4096 vertices: without the move of a stream,
+without its new base, or with the wrong piece bound it fails.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c          | 249 ++++++++++++++++--------
+ libs/video/tests/test_d3d12_draw_room.c |  54 ++++-
+ tools/test_d3d12_draw_room.py           |  11 +-
+ 3 files changed, 227 insertions(+), 87 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 0308eedf..3d1158ec 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -71,13 +71,18 @@
+  * -----------------------------------------------------------------------*/
+ 
+ #define FRAME_COUNT         2   /* double buffering */
+-#define MAX_VERTICES (1u << 20)  /* per-frame vertex buffer. A draw that does not fit is
++#define MAX_VERTICES (1u << 20)  /* the most vertices of a picture. A draw that does not fit is
+                                   * dropped: a MotorStorm race fills 393216 with its
+                                   * shadow pass alone and then lost the whole scene. */
+ /* Per-frame index buffer of indexed VP draws, x2 parity (64 MB). MotorStorm's 15
+  * vehicle start line writes 2.4M; when it was 2M the rest of the frame went to the
+  * list path, which cannot carry a strip across batches, and drew spikes. */
+ #define VP_MAX_INDICES  (1u << 23)
++/* The vertices of a picture go into pieces of this many, 32 MB, made when a picture first needs them and kept: a
++ * MotorStorm race takes 3 to 5 of the 8 there can be in each half. (One buffer that is replaced by a bigger one
++ * took more memory instead of less: the driver holds on to what it gets back for seconds.) */
++#define VP_VB_PIECE     (1u << 17)
++#define VP_VB_PIECES    256u            /* the most, with the smallest piece RSX_VERTEX_ROOM can ask for */
+ typedef struct { float v[4]; } VPSlot;
+ #define VP_VERT_STRIDE (16 * sizeof(VPSlot))   /* 256 */
+ /* Draw records of a picture. MotorStorm's start on The Mudpool goes past 4096, which
+@@ -214,6 +219,7 @@ typedef struct {
+ } D3D12DrawRecord;
+ /* An indexed run (upload_vp_ix) may take the next batch; cleared with the records. */
+ static int s_ix_run_valid;
++static u32 s_ix_vbase;           /* where its vertices start, counted in the half */
+ 
+ #define SELF_BOXES 8
+ /* Offscreen render target (render-to-texture). Persistent across frames --
+@@ -441,8 +447,10 @@ typedef struct {
+     ID3D12RootSignature*  vp_root_sig;          /* CBV(b0) + SRV table + sampler */
+     ID3D12PipelineState*  pipeline_state_vp;    /* decompiled VS + atlas PS      */
+     ID3D12PipelineState*  pipeline_state_vp_color; /* decompiled VS + colour PS (untextured 3D) */
+-    ID3D12Resource*       vp_vb;                /* raw float4 attrib0, per-frame */
+-    void*                 vp_vb_mapped;
++    ID3D12Resource*       vp_vb[2][VP_VB_PIECES];       /* raw float4 attrib0, per half */
++    u8*                   vp_vb_mapped[2][VP_VB_PIECES];
++    u32                   vp_vb_n[2];           /* pieces there are */
++    u32                   vp_vb_piece;          /* bytes of one; a place in a half is piece x this + the place in it */
+     u32                   vp_vb_offset;
+     ID3D12Resource*       vp_ib;                /* u32 indices of indexed VP draws, per-frame */
+     void*                 vp_ib_mapped;
+@@ -1033,7 +1041,7 @@ static int d3d12_vsync_off(void)
+  * memory: in the card's saving states (P5, P8: a light game) filling MotorStorm's vertices took twice the time.
+  * CPU-cached L0 stays in the PC's memory. RSX_UPLOAD_MEM: 0 = UPLOAD, 1 = write-combined L0, 2 = CPU-cached L0,
+  * 3 = CPU-cached for what every draw fills (vertices, indices, constants), UPLOAD for textures and targets. */
+-static HRESULT upload_buffer(const D3D12_RESOURCE_DESC* bd, ID3D12Resource** out, int every_draw)
++static int upload_kind(void)
+ {
+     static int kind = -1;
+     if (kind < 0) {
+@@ -1041,6 +1049,11 @@ static HRESULT upload_buffer(const D3D12_RESOURCE_DESC* bd, ID3D12Resource** out
+         kind = e && *e >= '0' && *e <= '3' ? *e - '0' : 0;
+         fprintf(stderr, "[D3D12] upload buffers: %s%c", kind == 3 ? "CPU-cached for vertices, indices and constants" : kind == 2 ? "CPU-cached, in the PC's memory" : kind ? "write-combined L0" : "UPLOAD heap", 10);
+     }
++    return kind;
++}
++static HRESULT upload_buffer(const D3D12_RESOURCE_DESC* bd, ID3D12Resource** out, int every_draw)
++{
++    const int kind = upload_kind();
+     D3D12_HEAP_PROPERTIES hp = {0};
+     *out = NULL;
+     if (kind && (kind != 3 || every_draw)) {
+@@ -1096,6 +1109,60 @@ static D3D12_GPU_VIRTUAL_ADDRESS vp_cb_gpu(u32 half, u32 slot)
+     return r->lpVtbl->GetGPUVirtualAddress(r) + (u64)(slot % VP_CB_CHUNK) * VP_CB_STRIDE;
+ }
+ 
++/* One more piece for the vertices of a half. 0 = a picture has all it can get, or no memory. */
++static int vb_grow(u32 half)
++{
++    static int failed;
++    const u32 k = s_d3d.vp_vb_n[half];
++    if (failed || k >= VP_VB_PIECES || (u64)(k + 1) * s_d3d.vp_vb_piece > (u64)MAX_VERTICES * VP_VERT_STRIDE) return 0;
++    LARGE_INTEGER f, t0, t1;
++    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
++    D3D12_RESOURCE_DESC bd = {0};
++    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    bd.Width = s_d3d.vp_vb_piece; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
++    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    ID3D12Resource* r = NULL; void* m = NULL;
++    D3D12_RANGE none = {0, 0};
++    if (FAILED(upload_buffer(&bd, &r, 1)) || FAILED(r->lpVtbl->Map(r, 0, &none, &m))) {
++        if (r) r->lpVtbl->Release(r);
++        failed = 1;
++        /* Without the first one every VP draw declines to upload: the scene just does not render. */
++        fprintf(stderr, "[VPVB] no memory for %u MB of vertices%s%c", s_d3d.vp_vb_piece >> 20, k ? "" : " -- NO VP GEOMETRY WILL RENDER", 10);
++        return 0;
++    }
++    s_d3d.vp_vb[half][k] = r; s_d3d.vp_vb_mapped[half][k] = (u8*)m; s_d3d.vp_vb_n[half] = k + 1;
++    QueryPerformanceCounter(&t1);
++    { static int told; if (PS3_LOG_FIRST(told, 20))
++        fprintf(stderr, "[VPVB] vertices: %u MB, room for %uk of them in half %u, made in %.1f ms%c", (unsigned)((u64)(s_d3d.vp_vb_n[0] + s_d3d.vp_vb_n[1]) * s_d3d.vp_vb_piece >> 20),
++                (unsigned)((u64)(k + 1) * s_d3d.vp_vb_piece / VP_VERT_STRIDE >> 10), half, (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart, 10); }
++    return 1;
++}
++/* What is at a place in the half that is filled now; NULL where there is no piece. */
++static u8* vb_at(u64 place)
++{
++    const u32 half = (u32)s_d3d.vp_parity, k = s_d3d.vp_vb_piece ? (u32)(place / s_d3d.vp_vb_piece) : 0;
++    return k < s_d3d.vp_vb_n[half] ? s_d3d.vp_vb_mapped[half][k] + place % s_d3d.vp_vb_piece : NULL;
++}
++static int vb_ok(void) { return s_d3d.vp_vb_n[s_d3d.vp_parity] != 0; }
++/* Vertices that go in the piece from a place on. A draw lies in one piece. */
++static u32 vb_left_from(u64 place) { return vb_at(place) ? (s_d3d.vp_vb_piece - (u32)(place % s_d3d.vp_vb_piece)) / (u32)VP_VERT_STRIDE : 0; }
++static u32 vb_left(void) { return vb_left_from(s_d3d.vp_vb_offset); }
++static VPSlot* vb_next(void) { return (VPSlot*)vb_at(s_d3d.vp_vb_offset); }
++static void wait_for_gpu(void);
++/* A draw has more vertices than a piece holds: from now on one piece of the full size for each half. Nothing is recorded. */
++static void vb_one_piece(void)
++{
++    wait_for_gpu();
++    rsx_vertex_jobs_finish();
++    for (u32 half = 0; half < 2; half++) {
++        for (u32 k = 0; k < s_d3d.vp_vb_n[half]; k++) s_d3d.vp_vb[half][k]->lpVtbl->Release(s_d3d.vp_vb[half][k]);
++        s_d3d.vp_vb_n[half] = 0;
++    }
++    s_d3d.vp_vb_piece = MAX_VERTICES * (u32)VP_VERT_STRIDE;
++    s_d3d.vp_vb_offset = 0; s_ix_run_valid = 0;
++    vb_grow(0); vb_grow(1);
++}
++
+ static int init_d3d12(u32 width, u32 height)
+ {
+     HRESULT hr;
+@@ -1730,22 +1797,17 @@ static int init_d3d12(u32 width, u32 height)
+         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+         D3D12_RANGE nr = {0,0};
+ 
+-        bd.Width = (u64)MAX_VERTICES * 256 * 2;  /* generic VP vertex: 16 float4 slots,
+-                                          * DOUBLE-buffered by frame parity so a
+-                                          * new frame's upload never overwrites
+-                                          * vertices the in-flight GPU frame is
+-                                          * still reading (was: torn/missing
+-                                          * triangles mixing stale+new verts) */
+-        /* Failure here leaves vp_vb_mapped NULL and every VP draw silently
+-         * declines to upload -- the scene just does not render, with no error
+-         * anywhere. Report the size too: this buffer is
+-         * MAX_VERTICES * 256 * 2 bytes and grows fast. */
+-        fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
+-                (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
+-        if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_vb, 1)))
+-            s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
+-        else
+-            fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
++        /* Each half has pieces of its own: a new frame's upload never overwrites vertices the in-flight GPU frame
++         * is still reading (was: torn/missing triangles mixing stale+new verts). In an UPLOAD heap it is one piece
++         * of the full size, as it always was. RSX_VERTEX_ROOM=<n>: pieces of n thousand (1024), 0 = one piece. */
++        {
++            const char* e = getenv("RSX_VERTEX_ROOM");
++            u32 n = e && *e ? (u32)atoi(e) * 1024u : upload_kind() >= 2 ? VP_VB_PIECE : 0;
++            if (!n || n > MAX_VERTICES) n = MAX_VERTICES;
++            if (n < MAX_VERTICES / VP_VB_PIECES) n = MAX_VERTICES / VP_VB_PIECES;
++            s_d3d.vp_vb_piece = n * (u32)VP_VERT_STRIDE;
++            vb_grow(0); vb_grow(1);
++        }
+ 
+         bd.Width = (u64)VP_MAX_INDICES * 4 * 2;   /* u32 indices, x2 parity */
+         if (SUCCEEDED(upload_buffer(&bd, &s_d3d.vp_ib, 1)))
+@@ -1766,7 +1828,7 @@ static int init_d3d12(u32 width, u32 height)
+             s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+ 
+         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
+-               (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb[0][0]);
++               (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb[0][0], (void*)s_d3d.vp_cb[0][0]);
+     }
+ 
+     printf("[D3D12] Initialization complete (%ux%u, %u buffers, pipeline=%s)\n",
+@@ -5535,7 +5597,7 @@ static int test_stamp(const D3D12DrawRecord* dr, u32 d)
+             if (dr->rt_off != rt_was) { rt_was = dr->rt_off; since = 0; }
+             if (dr->is_clear || dr->self_win < 0) since++;
+             else {
+-                const float* v = (const float*)((const u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * 256u + dr->vb_byte_offset);
++                const float* v = (const float*)vb_at(dr->vb_byte_offset);
+                 int u = 0; while (u < 15 && !(s_self_win[dr->self_win].units & (1u << u))) u++;
+                 fprintf(stderr, "[TEST-L] picture %llu (%u such): draw %u/%u target 0x%08X %ux%u unit %d of %X sampled, %u other draws into it since, fp 0x%08X vs %d blend %d %X mask %X zs %llX, view %u,%u %ux%u, %u vertices %u indices:",
+                         (unsigned long long)pic, s_self_pic, d, s_d3d.draw_count, dr->rt_off, dr->rt_w, dr->rt_h, u, dr->fp_prog >= 0 ? s_fp_prog[dr->fp_prog].units : 0xFFFFu, since,
+@@ -6834,11 +6896,9 @@ static void render_frame(void)
+             for (int _s = 0; _s < 16; _s++) samp_bound[_s] = -1;
+             const TexSet* set_bound = NULL;        /* its SRV table and samplers are bound */
+             D3D12_VERTEX_BUFFER_VIEW vbv;
+-            vbv.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
+-                               + (u64)s_d3d.vp_parity * MAX_VERTICES * 256;
+-            vbv.SizeInBytes    = MAX_VERTICES * 256;
++            vbv.SizeInBytes    = s_d3d.vp_vb_piece;
+             vbv.StrideInBytes  = 256;   /* 16 float4 attrib slots */
+-            s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &vbv);
++            u32 vb_bound = ~0u;                    /* the piece that is bound */
+             D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
+             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh_base);
+             int cur_rt = -1;                       /* target A: -1 = backbuffer */
+@@ -6984,10 +7044,10 @@ static void render_frame(void)
+                      * this backend draws reaches a render target at all. */
+                     { static int tt = -1;
+                       if (tt < 0) { const char* e = getenv("VP_TESTTRI"); tt = e ? atoi(e) : 0; }
+-                      if (tt && want >= 0 && s_d3d.vp_vb_mapped) {
+-                          float* vtx = (float*)((char*)s_d3d.vp_vb_mapped
+-                              + (u64)s_d3d.vp_parity * MAX_VERTICES * 256u
+-                              + (u64)1000 * 256u);
++                      if (tt && want >= 0 && vb_ok()) {
++                          float* vtx = (float*)vb_at(1000u * 256u);
++                          vbv.BufferLocation = s_d3d.vp_vb[s_d3d.vp_parity][0]->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb[s_d3d.vp_parity][0]);
++                          s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &vbv); vb_bound = 0;
+                           static const float tri[3][4] = {
+                               {-2.0f, -2.0f, 0.0f, 1.0f},
+                               { 2.0f, -2.0f, 0.0f, 1.0f},
+@@ -7167,6 +7227,13 @@ static void render_frame(void)
+                         if (rt >= 0) self_drawn(rt, dr, &at);
+                     }
+                 }
++                if (dr->vb_byte_offset / s_d3d.vp_vb_piece != vb_bound) {
++                    vb_bound = dr->vb_byte_offset / s_d3d.vp_vb_piece;
++                    ID3D12Resource* const vb = s_d3d.vp_vb[s_d3d.vp_parity][vb_bound];
++                    vbv.BufferLocation = vb->lpVtbl->GetGPUVirtualAddress(vb);
++                    s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &vbv);
++                }
++                const u32 vb_first = dr->vb_byte_offset % s_d3d.vp_vb_piece / 256;
+                 if (dr->indexed) {
+                     if (!ib_bound) {
+                         D3D12_INDEX_BUFFER_VIEW ibv;
+@@ -7178,10 +7245,10 @@ static void render_frame(void)
+                         ib_bound = 1;
+                     }
+                     s_d3d.cmd_list->lpVtbl->DrawIndexedInstanced(s_d3d.cmd_list,
+-                        dr->index_count, 1, dr->ib_first, (INT)(dr->vb_byte_offset / 256), 0);
++                        dr->index_count, 1, dr->ib_first, (INT)vb_first, 0);
+                 } else
+                 s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
+-                    dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
++                    dr->vertex_count, 1, vb_first, 0);
+                 /* VP_SUBMIT=<N>: prove the VP pass actually reaches the GPU.
+                  * "records exist" and "draws were submitted" are different
+                  * claims, and every blank-output investigation conflates them. */
+@@ -7308,7 +7375,7 @@ static void render_frame(void)
+               fprintf(stderr, "[PERF-D] the most a picture took: %u draws of %u, %u texture sets of %u, %u vertex constants of %u, %u KB of fragment constants of %u, %uk vertices of %uk, %uk indices of %uk"
+                               " | in 20 pictures: parts drawn early %llu, draws lost %llu%c",
+                       s_part.most_draws, MAX_DRAWS, s_part.most_sets, TEX_SETS, s_part.most_cb, VP_CB_CHUNKS * VP_CB_CHUNK, s_part.most_fp >> 10, VP_FPCB_BYTES >> 10,
+-                      (unsigned)(s_part.most_vb / VP_VERT_STRIDE / 1000), MAX_VERTICES / 1000, s_part.most_ib / 1000, VP_MAX_INDICES / 1000,
++                      (unsigned)(s_part.most_vb / VP_VERT_STRIDE / 1000), (unsigned)((u64)s_d3d.vp_vb_n[s_d3d.vp_parity] * s_d3d.vp_vb_piece / VP_VERT_STRIDE / 1000), s_part.most_ib / 1000, VP_MAX_INDICES / 1000,
+                       (unsigned long long)(s_part.count - parts), (unsigned long long)(full - lost), 10);
+               parts = s_part.count; lost = full;
+               s_part.most_draws = s_part.most_sets = s_part.most_cb = s_part.most_fp = s_part.most_vb = s_part.most_ib = 0; }
+@@ -7693,25 +7760,57 @@ skip_dump_consider: ;
+  * is lost. Only what the GPU still draws is waited for, so a picture in parts costs time.
+  * Between the batches of one stream, which become one draw, only when the next has no
+  * place at all. RSX_MAX_DRAWS=<n>: a part is at most n draws (a test). */
++/* Room for the vertices of the next draw in one piece. The next batch of a stream takes what there is of the stream
++ * with it. 0 = the picture has no piece left; -1 = they do not go in any piece. */
++static int vb_room(u64 verts, int stream)
++{
++    const u64 piece = s_d3d.vp_vb_piece, need = verts * VP_VERT_STRIDE;
++    u64 off = s_d3d.vp_vb_offset, run = 0;
++    if (!vb_ok()) return 1;                     /* nothing is uploaded at all */
++    D3D12DrawRecord* const pv = stream ? &s_d3d.draws[s_d3d.draw_count - 1] : NULL;
++    if (pv && !pv->is_clear && pv->is_vp && pv->vb_byte_offset < off) run = off - pv->vb_byte_offset;
++    if (run + need > piece) return -1;
++    u64 k = (run ? off - 1 : off) / piece;      /* the piece it would go on in */
++    if (off + need > (k + 1) * piece) {
++        k++;
++        if (k >= s_d3d.vp_vb_n[s_d3d.vp_parity] && !vb_grow((u32)s_d3d.vp_parity)) return 0;
++        if (run) {
++            const u32 was = pv->vb_byte_offset;
++            rsx_vertex_jobs_finish();           /* the helper jobs write there, by pointers of their own (out) */
++            memcpy(vb_at(k * piece), vb_at(was), (size_t)run);
++            pv->vb_byte_offset = (u32)(k * piece);
++            if (s_ix_run_valid && s_ix_vbase == was / VP_VERT_STRIDE) s_ix_vbase = (u32)(k * piece / VP_VERT_STRIDE);
++        }
++        s_d3d.vp_vb_offset = (u32)(k * piece + run);
++    } else if (k >= s_d3d.vp_vb_n[s_d3d.vp_parity] && !vb_grow((u32)s_d3d.vp_parity)) return 0;
++    return 1;
++}
+ static int s_part_never;    /* test_d3d12_draw_room: what has no place is lost, as it was before */
+ static void make_room(u32 primitive, u32 first, u32 count)
+ {
+     static u32 most;
+     if (!most) { const char* e = getenv("RSX_MAX_DRAWS"); most = e ? (u32)atoi(e) : 0; if (most < 1 || most > MAX_DRAWS - ROOM_LEFT) most = MAX_DRAWS - ROOM_LEFT; }
+     const u32 n = s_d3d.draw_count;
+-    if (!n || !s_d3d.initialized || s_part_never) return;
++    if (!s_d3d.initialized) return;
++    /* As a list a strip or fan takes three vertices for each of its own, a quad six for four. */
++    const u64 verts = (u64)count * (primitive == RSX_PRIMITIVE_TRIANGLES ? 1u : primitive == RSX_PRIMITIVE_QUADS ? 2u : 3u) + 64u;
++    const int whole = s_d3d.vp_vb_piece >= MAX_VERTICES * (u32)VP_VERT_STRIDE;
++    if (!n) {
++        if (vb_room(verts, 0) < 0 && !whole) vb_one_piece();
++        return;
++    }
+     const rsx_state* st = s_d3d.current_rsx_state;
+     const int stream = s_d3d.merge_prev_draw && s_d3d.merge_first_end == first && count &&
+                        s_d3d.draws[n - 1].begin_epoch == (st ? st->begin_epoch : 0);
+     const u32 left = stream ? 1u : ROOM_LEFT;
++    const int vb = vb_room(verts, stream);
++    if (s_part_never) return;
+     while (s_d3d.vp_cb_used + left > s_d3d.vp_cb_n[s_d3d.vp_parity] * VP_CB_CHUNK && vp_cb_grow(s_d3d.vp_parity)) {}
+-    /* As a list a strip or fan takes three vertices for each of its own, a quad six for four. */
+-    const u64 verts = (u64)count * (primitive == RSX_PRIMITIVE_TRIANGLES ? 1u : primitive == RSX_PRIMITIVE_QUADS ? 2u : 3u) + 64u;
+     const char* full = n >= (stream ? MAX_DRAWS : most) ? "draws"
+         : s_tex_set_n + left > TEX_SETS ? "texture sets"
+         : s_d3d.vp_cb_used + left > s_d3d.vp_cb_n[s_d3d.vp_parity] * VP_CB_CHUNK ? "vertex constants"
+         : s_d3d.vp_fpcb_used + left * VP_FPCB_STRIDE > VP_FPCB_BYTES ? "fragment constants"
+-        : s_d3d.vp_vb_offset + verts * VP_VERT_STRIDE > (u64)MAX_VERTICES * VP_VERT_STRIDE ? "vertices"
++        : vb <= 0 ? "vertices"
+         : s_d3d.vp_ib_offset + (u64)count * 3u + RSX_INDEX_ASSEMBLY_MAX > VP_MAX_INDICES ? "indices" : NULL;
+     if (!full) return;
+     { static int told; if (PS3_LOG_FIRST(told, 5))
+@@ -7729,6 +7828,8 @@ static void make_room(u32 primitive, u32 first, u32 count)
+     s_part.on = 1; s_part.draws = draws; s_part.display = display;
+     s_part.rt_off = rt_off; s_part.zeta_off = zeta_off;
+     s_part.count++;
++    if (vb < 0 && !whole) vb_one_piece();
++    else vb_room(verts, 0);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -8438,14 +8539,13 @@ static void vp_attrs_dbg(const rsx_state* state)
+ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
+ {
+     extern uint8_t* vm_base;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+     u32 quads = count / 4;
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (quads * 6 > maxv) quads = maxv / 6;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     u32 o = 0;
+     static VPSlot some[16 * 4][16];     /* 16 quads at a time */
+     rsx_fetch16_begin(&s_vplan, state);
+@@ -8475,17 +8575,16 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+ {
+     extern uint8_t* vm_base;
+     s_req_verts += count; s_req_draws++;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (count > maxv) { s_drop_draws++; ps3_status_draw_lost();
+         { static int _n = 0, _on = -1; if (env_on("VBFULL", &_on) && PS3_LOG_FIRST(_n, 12))
+             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
+                     state->shader_program, count, maxv, 10); }
+         count = maxv - (maxv % 3); }
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     { double _tv = perf_on() ? perf_now() : 0.0;
+       rsx_fetch16_begin(&s_vplan, state);
+       read_vp_run(state, first, count, out);
+@@ -8541,14 +8640,13 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan)
+ {
+     extern uint8_t* vm_base;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     if (count < 3) return 0;
+     u32 tris = count - 2;
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (tris * 3 > maxv) tris = maxv / 3;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     u32 o = 0;
+     /* 32 triangles at a time: vertices t..t+33 of the draw in v[1..], and a fan's first one in v[0]. */
+     static VPSlot v[35][16];
+@@ -8572,14 +8670,13 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
+ static u32 upload_quad_strip_vp(const rsx_state* state, u32 first, u32 count)
+ {
+     extern uint8_t* vm_base;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     if (count < 4) return 0;
+     u32 quads = (count - 2) / 2;
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (quads * 6 > maxv) quads = maxv / 6;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     u32 o = 0;
+     for (u32 q = 0; q < quads; q++) {
+         u32 b = first + q * 2;
+@@ -8622,13 +8719,12 @@ static u32 read_guest_index(const rsx_state* st, u32 k)
+ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
+ {
+     extern uint8_t* vm_base;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     u32 quads = count / 4;
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (quads * 6 > maxv) quads = maxv / 6;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     u32 o = 0;
+     vc_begin_draw(state);
+     for (u32 q = 0; q < quads; q++) {
+@@ -8669,7 +8765,7 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
+  * append indices, and s_ix_asm carries a strip or a cut triangle over. It also
+  * ends a strip at the restart index.
+  * VTX_LIST=1 goes back to the expansion. */
+-static u32  s_ix_vbase, s_ix_nverts;
++static u32  s_ix_nverts;
+ 
+ static int ix_on(void)
+ {
+@@ -8699,7 +8795,7 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+ {
+     extern uint8_t* vm_base;
+     extern u32 cellGcmResolveLocated(int local, u32 offset);
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped) return 0;
++    if (!state || !vm_base || !vb_ok() || !s_d3d.vp_ib_mapped) return 0;
+     if (!state->vertex_attribs[0].enabled || !count) return 0;
+     if ((u64)s_d3d.vp_ib_offset + (u64)count * 3 + RSX_INDEX_ASSEMBLY_MAX > VP_MAX_INDICES) {
+         static int told = 0;
+@@ -8710,7 +8806,6 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+         s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
+         s_ix_nverts = 0;
+     }
+-    VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE);
+     u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
+     const int local = ((state->index_array_dma & 0xF) == 0);
+     const u8* ip = vm_base + cellGcmResolveLocated(local, state->index_array_offset);
+@@ -8720,7 +8815,8 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+     const rsx_index_batch batch = { ip + (u64)first * (sixteen ? 2u : 4u), count, primitive, sixteen,
+                                     (int)state->restart_index_enable, state->restart_index };
+     rsx_index_result got;
+-    if (at > MAX_VERTICES || !rsx_index_cache_batch(&batch, cont, MAX_VERTICES - at, ib, &got)) {
++    VPSlot* const vb = (VPSlot*)vb_at((u64)at * VP_VERT_STRIDE);       /* where vertex at goes; the rest follows in this piece */
++    if (!vb || !rsx_index_cache_batch(&batch, cont, vb_left_from((u64)at * VP_VERT_STRIDE), ib, &got)) {
+         /* Out of range for the tables, or the buffer is full: abandon the
+          * run; nothing of it is published, the list path takes the draw. */
+         s_ix_run_valid = 0;
+@@ -8731,10 +8827,10 @@ static int upload_vp_ix(const rsx_state* state, u32 primitive, u32 first, u32 co
+         for (u32 k = 0; k < got.nverts; k += RSX_VERTEX_JOB_MAX) {
+             const u32 jn = got.nverts - k < RSX_VERTEX_JOB_MAX ? got.nverts - k : RSX_VERTEX_JOB_MAX;
+             memcpy(rsx_vertex_jobs_list(), got.verts + k, jn * sizeof(u32));
+-            rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)(at + k) * 16]);
++            rsx_vertex_jobs_add(&s_vplan, jn, (float (*)[16][4])&vb[(u64)k * 16]);
+         }
+     } else
+-        read_vp_vertices(state, got.verts, got.nverts, &vb[(u64)at * 16]);
++        read_vp_vertices(state, got.verts, got.nverts, vb);
+     const u32 e = got.nindices;
+     s_ix_last.verts = got.verts; s_ix_last.n = got.nverts;
+     s_ix_last.lone = primitive == RSX_PRIMITIVE_TRIANGLES && e == got.nverts && e % 3 == 0;      /* as many indices as vertices, each used: in order */
+@@ -8750,17 +8846,16 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
+ {
+     extern uint8_t* vm_base;
+     s_req_verts += count; s_req_draws++;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (count > maxv) { s_drop_draws++; ps3_status_draw_lost();
+         { static int _n = 0, _on = -1; if (env_on("VBFULL", &_on) && PS3_LOG_FIRST(_n, 12))
+             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
+                     state->shader_program, count, maxv, 10); }
+         count = maxv - (maxv % 3); }
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     { double _tv = perf_on() ? perf_now() : 0.0;
+       vc_begin_draw(state);
+       for (u32 k = 0; k < count; k++)
+@@ -8969,14 +9064,13 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
+ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count, int fan)
+ {
+     extern uint8_t* vm_base;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     if (count < 3) return 0;
+     u32 tris = count - 2;
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (tris * 3 > maxv) tris = maxv / 3;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     u32 o = 0;
+     vc_begin_draw(state);
+     for (u32 t = 0; t < tris; t++) {
+@@ -8994,14 +9088,13 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
+ static u32 upload_quad_strip_vp_indexed(const rsx_state* state, u32 first, u32 count)
+ {
+     extern uint8_t* vm_base;
+-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state || !vm_base || !vb_ok()) return 0;
+     if (!state->vertex_attribs[0].enabled) return 0;
+     if (count < 4) return 0;
+     u32 quads = (count - 2) / 2;
+-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    u32 maxv = vb_left();
+     if (quads * 6 > maxv) quads = maxv / 6;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = vb_next();
+     u32 o = 0;
+     for (u32 q = 0; q < quads; q++) {
+         u32 b = first + q * 2;
+@@ -9058,7 +9151,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+          * UNtextured cube to the fixed-function fallback, which never applies the
+          * VP's MVP transform, so the cube was drawn in object space and clipped
+          * off-screen. Untextured VP draws now render via the colour PSO. */
+-        if (s_d3d.vp_vb_mapped && s_d3d.vp_root_sig) {
++        if (vb_ok() && s_d3d.vp_root_sig) {
+             u32 rec = s_d3d.vp_vb_offset;
+             u32 emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
+             d3d12_count_record(emitted);
+@@ -9144,7 +9237,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+     if ((primitive == RSX_PRIMITIVE_TRIANGLES || primitive == RSX_PRIMITIVE_TRIANGLE_STRIP
+          || primitive == RSX_PRIMITIVE_TRIANGLE_FAN || primitive == RSX_PRIMITIVE_POLYGON
+          || primitive == RSX_PRIMITIVE_QUAD_STRIP) &&
+-        s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
++        vb_ok() && s_d3d.vp_root_sig &&
+         s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16) {
+         u32 rec = s_d3d.vp_vb_offset;
+         u32 emitted = 0;
+@@ -9278,7 +9371,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+     s_d3d12_stats.calls++;
+     if (!s_d3d.pipeline_ready) D3D12_DROP(D3D12_DROP_NOT_READY);
+     if (count == 0 || count > MAX_VERTICES) D3D12_DROP(D3D12_DROP_BAD_COUNT);
+-    if (!s_d3d.vp_vb_mapped || !s_d3d.vp_root_sig) D3D12_DROP(D3D12_DROP_NO_VP_RESOURCES);
++    if (!vb_ok() || !s_d3d.vp_root_sig) D3D12_DROP(D3D12_DROP_NO_VP_RESOURCES);
+ 
+     /* Expand through the VP path (indices resolved CPU-side): QUADS -> two
+      * triangles per quad, TRIANGLES straight through, STRIP/FAN -> triangle
+diff --git a/libs/video/tests/test_d3d12_draw_room.c b/libs/video/tests/test_d3d12_draw_room.c
+index bd455607..ea84fca2 100644
+--- a/libs/video/tests/test_d3d12_draw_room.c
++++ b/libs/video/tests/test_d3d12_draw_room.c
+@@ -153,7 +153,7 @@ static void colour(u32 r, u32 g_, float a)
+     mf(NV4097_SET_TRANSFORM_CONSTANT + 8, 0); mf(NV4097_SET_TRANSFORM_CONSTANT + 12, a);
+ }
+ 
+-enum { ARRAYS = 0, INDEXED = 1, BATCHES = 2, SETS = 4, SCREENWARD = 8, SAME = 16 };
++enum { ARRAYS = 0, INDEXED = 1, BATCHES = 2, SETS = 4, SCREENWARD = 8, SAME = 16, STREAM = 32, ONE = 64 };
+ static u8 want[W * H * 4];
+ static void expect(u32 x0, u32 y0, u32 w, u32 h, u32 r, u32 g_, u32 b)
+ {
+@@ -172,6 +172,19 @@ static void picture(u32 n, int how)
+     draw_state(QUAD + 192, TINT, 1);
+     m(NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES); m(NV4097_DRAW_ARRAYS, 5u << 24); m(NV4097_SET_BEGIN_END, 0);
+     expect(0, 0, 40, H, 9, 8, 7);
++    if (how & STREAM) {         /* the first n cells in draws of 500, or in one, each in batches of 256 that cut across triangles */
++        const u32 cmd = how & INDEXED ? NV4097_DRAW_INDEX_ARRAY : NV4097_DRAW_ARRAYS;
++        for (u32 c0 = 0; c0 < n; ) {
++            const u32 c1 = (how & ONE) || n - c0 < 500 ? n : c0 + 500, end = c1 * 6, g_ = 60 + c0 / 500 * 9;
++            colour(50, g_, 1); fp_const(70 / 255.0f); draw_state(CELLS, TINT, 1);
++            m(NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
++            if (how & INDEXED) { m(NV4097_SET_INDEX_ARRAY_ADDRESS, INDEX); m(NV4097_SET_INDEX_ARRAY_DMA, 0); }
++            for (u32 at = c0 * 6; at < end; at += 256) m(cmd, at | ((end - at < 256 ? end - at : 256) - 1) << 24);
++            m(NV4097_SET_BEGIN_END, 0);
++            for (u32 c = c0; c < c1; c++) if (c % COLS >= 10) expect(c % COLS * 4, c / COLS * 2, 4, 2, 50, g_, 70);
++            c0 = c1;
++        }
++    } else
+     for (u32 i = 0; i < n; i++) {
+         const u32 c = (i * 7u) % NCELL, v = i + s_salt * 977u;      /* 7 has no factor in common with the cells but 1 */
+         u32 r = v & 255, g_ = (v >> 8) & 255, b = (v * 31u) & 255;
+@@ -210,12 +223,13 @@ static u64 parts(void)
+     return s_part.count;
+ #endif
+ }
+-/* Three pictures: each has to reach the screen, and the last one is compared there, pixel by pixel. */
++static u32 s_pictures = 3;
++/* So many pictures: each has to reach the screen, and the last one is compared there, pixel by pixel. */
+ static void check(const char* name, u32 n, int how)
+ {
+     const u32 p0 = presents(); const u64 c0 = parts();
+     memset(&s_told, 0, sizeof s_told);
+-    for (int i = 0; i < 2; i++) picture(n, how);
++    for (u32 i = 1; i < s_pictures; i++) picture(n, how);
+     s_d3d.dump_frames_left = 1;
+     picture(n, how);
+     u32 wrong = 0;
+@@ -233,14 +247,28 @@ static void check(const char* name, u32 n, int how)
+     }
+     s_d3d.dump_frames_left = 0;
+     const u32 shown = presents() - p0;
+-    /* However many parts it took: three pictures made and shown, and no draw lost. */
+-    const int told = s_told.made == 3 && s_told.shown == 3 && !s_told.kept && !s_told.refused && !s_told.lost;
+-    const int ok = !wrong && shown == 3 && told;
++    /* However many parts it took: all pictures made and shown, and no draw lost. */
++    const int told = s_told.made == s_pictures && s_told.shown == s_pictures && !s_told.kept && !s_told.refused && !s_told.lost;
++    const int ok = !wrong && shown == s_pictures && told;
+     if (!ok && !s_old) s_bad++;
+-    printf("%s %s, %u draws: %u of %u pixels wrong, %u of 3 pictures shown, %.1f parts a picture\n", ok ? "ok  " : s_old ? "old " : "FAIL", name, n, wrong, W * H, shown, 1.0 + (double)(parts() - c0) / 3);
++    printf("%s %s, %u draws: %u of %u pixels wrong, %u of %u pictures shown, %.1f parts a picture\n", ok ? "ok  " : s_old ? "old " : "FAIL", name, n, wrong, W * H, shown, s_pictures, 1.0 + (double)(parts() - c0) / s_pictures);
+     if (!told) printf("     the status line was told: %u made, %u shown, %u kept back, %u refused, %u draws lost\n", s_told.made, s_told.shown, s_told.kept, s_told.refused, s_told.lost);
+ }
+ #ifndef OLD_BACKEND
++/* One picture that starts with one piece for the vertices and is compared itself. A draw that does not fit in what is
++ * left of a piece goes to the next one, with the part of it that was there; one bigger than a piece changes the pieces. */
++static void check_pieces(const char* name, u32 n, int how)
++{
++    static u32 piece;
++    wait_for_gpu(); rsx_vertex_jobs_finish();
++    if (!piece) piece = s_d3d.vp_vb_piece;
++    for (u32 h = 0; h < 2; h++) {
++        for (u32 k = 0; k < s_d3d.vp_vb_n[h]; k++) s_d3d.vp_vb[h][k]->lpVtbl->Release(s_d3d.vp_vb[h][k]);
++        s_d3d.vp_vb_n[h] = 0;
++    }
++    s_d3d.vp_vb_piece = piece; vb_grow(0); vb_grow(1);
++    s_pictures = 1; check(name, n, how); s_pictures = 3;
++}
+ /* As it was before, where the end of a picture had no place: the status line has to say so. */
+ static void check_loss(void)
+ {
+@@ -268,6 +296,18 @@ int main(int argc, char** argv)
+     rsx_state_init(&g);
+     if (!vm_base || rsx_d3d12_backend_init(1280, 720, "draw room test")) { printf("SKIP: no D3D12 device\n"); return 77; }
+     scene();
++    picture(500, ARRAYS);       /* the first one of a run has no vertex program yet: draws are missing in it */
++#ifndef OLD_BACKEND
++    check_pieces("one picture, arrays", 3000, ARRAYS);
++    check_pieces("one picture, indexed", 3000, INDEXED);
++    check_pieces("one picture, arrays in batches", 3000, BATCHES);
++    check_pieces("one picture, indexed in batches", 3000, INDEXED | BATCHES);
++    check_pieces("one picture, draws of 3000 vertices, arrays", NCELL, STREAM);
++    check_pieces("one picture, draws of 3000 vertices, indexed", NCELL, STREAM | INDEXED);
++    check_pieces("one picture, one draw, arrays", NCELL, STREAM | ONE);
++    check_pieces("one picture, one draw, indexed", NCELL, STREAM | ONE | INDEXED);
++    check("and after it, draws of 3000 vertices, indexed", NCELL, STREAM | INDEXED);
++#endif
+     check("arrays", 500, ARRAYS);
+     check("arrays", 4000, ARRAYS);
+     check("arrays", 6000, ARRAYS);
+diff --git a/tools/test_d3d12_draw_room.py b/tools/test_d3d12_draw_room.py
+index d709ebc2..165e03c1 100644
+--- a/tools/test_d3d12_draw_room.py
++++ b/tools/test_d3d12_draw_room.py
+@@ -2,7 +2,8 @@
+ """A picture of more draws than the record list holds, on the vtable D3D12 path (Windows).
+ 
+ Builds libs/video/tests/test_d3d12_draw_room.c (which includes rsx_d3d12_backend.c) with clang-cl, or with the
+-compiler in CC, and runs it on the first graphics card, there again in parts of 700 draws, and on WARP: every
++compiler in CC, and runs it on the first graphics card, there again in parts of 700 draws
++and with the vertices in small pieces, and on WARP: every
+ picture must be shown and every pixel right. Arguments go to
+ the program ("old", "time"). Skips off Windows and without a D3D12 device.
+ """
+@@ -47,10 +48,16 @@ def main():
+             print((r.stdout + r.stderr)[-6000:])
+             return 1
+         bad = 0
+-        for name, extra in (("first card", {}), ("first card, parts of 700 draws", {"RSX_MAX_DRAWS": "700"}), ("WARP", {"RSX_D3D12_WARP": "1"})):
++        for name, extra in (("first card", {}), ("first card, parts of 700 draws", {"RSX_MAX_DRAWS": "700"}), 
++                            ("first card, vertices in pieces of 4096", {"RSX_VERTEX_ROOM": "4", "RSX_UPLOAD_MEM": "2"}),
++                            ("WARP", {"RSX_D3D12_WARP": "1"})):
+             run = subprocess.run([str(exe), *sys.argv[1:]], cwd=tmp, capture_output=True, text=True, timeout=600, env={**os.environ, **extra})
+             lines = [l for l in run.stdout.splitlines() if l.startswith(("ok", "old", "FAIL", "SKIP", "PASS", "time", "[D3D12] device"))]
+             print(f"== {name}\n" + "\n".join(lines))
++            grown = sum("room for" in l for l in run.stderr.splitlines())
++            if "RSX_VERTEX_ROOM" in extra and run.returncode == 0 and grown < 10:
++                print(f"FAIL: pieces were added {grown} times")
++                bad = 1
+             if run.returncode not in (0, 77):
+                 print(f"exit code {run.returncode}\n{run.stderr[-2000:]}")
+                 bad = 1
+-- 
+2.56.1.windows.1
+
