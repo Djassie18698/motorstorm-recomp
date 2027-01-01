@@ -176,6 +176,7 @@ static DWORD play(void)
         { L"SPU_MFC_LOOKUP_CACHE", L"1" },
         { L"GCM_SEMA_ACQUIRE", L"1" },           /* the graphics queue waits for its commands, as on the console */
         { L"GCM_SEMA_ACQUIRE_MS", L"10000" },
+        { L"PS3_USLEEP_WAIT_US", L"150" },       /* the sound threads sleep their waits of 150 us and up instead of counting; 0: as before */
     };
     for (size_t i = 0; i < sizeof set / sizeof *set; i++) def(set[i][0], set[i][1]);
 
