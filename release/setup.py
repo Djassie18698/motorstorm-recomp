@@ -260,7 +260,8 @@ def build():
     sdk, port = TOOLS / "ps3recomp", TOOLS / "port"
     inc = [f"-I{gen / 'ppu'}", f"-I{sdk / 'include'}", *(f"-I{sdk / 'runtime' / d}" for d in ("ppu", "spu", "memory", "syscalls", "platform")),
            f"-I{sdk / 'libs/video'}", f"-I{port}"]
-    base = ["-D_WIN32_WINNT=0x0A00", "-DNDEBUG", "-O2", "-w", "-fno-strict-aliasing", "-fwrapv", "-msse4.1", *inc]
+    # An attribute the compiler does not know stops the build: an ignored __declspec(thread) gives all threads one variable. "-w" would hide that.
+    base = ["-D_WIN32_WINNT=0x0A00", "-DNDEBUG", "-O2", "-Wno-everything", "-Werror=unknown-attributes", "-fno-strict-aliasing", "-fwrapv", "-msse4.1", *inc]
     fast = v3()
     print("Building for this processor's fast instructions (AVX2, FMA)." if fast else
           "This processor has no AVX2 or FMA: building for any processor, the game will be slower.", flush=True)
