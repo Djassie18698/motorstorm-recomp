@@ -63,17 +63,13 @@ pictures, then `gh release create`.
 
 ## Where things stand (2 January 2027)
 
-v0.5.4 is online and in `play/` (toolkit worktree `ps3recomp-30-054`, 9ed8216e). These branches are only on this PC:
+v0.5.5 is online and in `play/` (toolkit worktree `ps3recomp-30-055`, 8ec7229c; project branch `motorstorm-30-055`). Only on this PC:
+`motorstorm-30-vbroom`, 78202c32, buffers that grow: do not merge, it used more memory, not less. Uncommitted in `ps3recomp-30-walk`:
+vertex constants kept apart, no clear gain; left out on purpose.
 
-| Branch | What | State |
-|---|---|---|
-| `motorstorm-30-settings`, 70fd5679, and the same name in this repository, 51e0db4 | picture settings for the player | for the next version; 6 picture runs missing, not merged |
-| `motorstorm-30-vbroom`, 78202c32 | buffers that grow | do not merge: it used more memory, not less |
-
-Uncommitted in `ps3recomp-30-walk`: vertex constants kept apart, no clear gain; left out on purpose.
-Asked for by the owner: faster tests. A start of a race spends about two minutes in films, menus and loading before half a minute is measured. Ideas in build/s30/MERGE.md.
-Asked for by the owner for the next version (2 January): anti-aliasing and cheats (at least endless boost and no damage), as options that are off by default.
-Not started. With both off the game must stay the same as 0.5.4. Details at the end of build/s30/MERGE.md.
+Faster tests (asked for by the owner): `build/s30/s55/gomenu.py` goes through the menus by what the game shows, so a race is ready after about 50 s instead
+of 105 to 125; race.py uses it. `s55/mg.py NAME TOOLKIT GEN --reuse OLD` links a changed runtime library to the game's objects of an earlier `--keep` build, 7 s
+instead of 80 (only when nothing under `generated/` or `port/` changed).
 
 vbchunk in 16 races, mean peak memory with pieces / before: The Mudpool 1,474 / 1,614 MB, with 6 threads 1,382 / 1,585, Rockhopper 1,452 / 1,593,
 Dust Devil 1,390 / 1,600. Same speed (29.4 to 30 fps) in 14 of them. The second Rockhopper pair dropped to 20 (pieces) and 24 fps (before) while

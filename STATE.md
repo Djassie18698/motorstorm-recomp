@@ -137,6 +137,39 @@ seconds of a race, clearly less than this PC on 6 threads, so 30 there is not a 
 The index buffer of a frame was full (2,097,152; Dust Devil needs up to 2.4 million). Draws then took a path that cannot carry
 strips across batches. VP_MAX_INDICES is now 1 << 23, and the log says "index buffer full" if it ever happens again.
 
+## Version 0.5.5, 2 January
+
+Picture settings and two cheats, all off at first (see "Settings for players"). With all of them off it draws as 0.5.4 did.
+
+- **Cheats** are run-time switches in the translated code (`tools/lift.py`, `--insn-patches` with `"when": "r31+0x12C"`: only the player's vehicle).
+  Driven on The Grizzly: endless boost kept the heat at 0.00 (without it 2.00 and an explosion); no damage kept the condition at 100 through 53 hits, and
+  nothing wrecked us in 91 hits with boost overheating. Opponents still wrecked.
+- **Antialiasing** was wrong in a race at first though the test passed. Three causes, all in the test now: a pass that writes only depth names the depth surface as its colour
+  target; a pass names its colour address as depth without using it, and from then on the motion surface at 0x01F90000 was taken for depth; the picture a title
+  writes into its display buffer itself was copied in the wrong size (graphics device lost below 100 %).
+- **Render scale** 200: the scene is drawn on its side, 1440x2560, and the shared depth buffer was only 2048 high: the right fifth stayed black.
+
+- **No damage does not hold a motorbike up**: it can still tip over, and the game still puts a stuck or lying vehicle back on the track (2 to 4 times in 100 s with our
+  driver, with the cheat on or off). That is another rule of the game than the wreck.
+
+The released package beside the one of 0.5.4, in turns, two starts each; first half minute of the race:
+
+| Package | Track | Threads | fps | Longest picture | Memory at most |
+|---|---|---|---|---|---|
+| 0.5.4 | Rockhopper | 6 | 29.8 to 30.0 | 35, 36 ms | 1413, 1414 MB |
+| 0.5.5 | Rockhopper | 6 | 29.8 to 30.0 | 35, 36 ms | 1434, 1417 MB |
+| 0.5.4 | Mudpool | 6 | 29.8 to 30.0 | 36, 36 ms | 1454, 1453 MB |
+| 0.5.5 | Mudpool | 6 | 30.0 | 38, 37 ms | 1480, 1462 MB |
+| 0.5.5 | 8 tracks | 16 | 29.8 to 30.0 | 34 to 38 ms | 1500 MB |
+| 0.5.5, antialiasing 2 | Mudpool | 6 | 30.0 | 36 ms | 1480 MB |
+| 0.5.5, 50 %, no shadows, no blur | Mudpool | 6 | 29.8 to 30.0 | 39 ms | 1316 MB |
+| 0.5.5, antialiasing 2, 200 %, 16x | Rockhopper | 16 | 30.0 | 36 ms | 1484 MB |
+
+No equal, lost or unshown picture in any of them; 21 million vertices read both ways without a difference. Two races in a row (Grizzly, then the
+next one, 6 threads, 450 s): 29.4 to 30.0 fps in both, longest picture 106 ms in the first and 145 ms at the start of the second, 1496 MB at most.
+Both cheats set in data/settings.ini of the released package: motorbike and truck, 113 hits, condition 100 and never wrecked; boosting a quarter of the time, heat 0.00.
+Not tested: a real older PC, AMD or Intel graphics, the menus looked at with every setting.
+
 ## Version 0.5.4, 1 January
 
 Two changes in the toolkit (motorstorm-30-walk ed75f7c9 and motorstorm-30-vbchunk 08199f7c, merged as 9ed8216e); nothing in the game's own code.
