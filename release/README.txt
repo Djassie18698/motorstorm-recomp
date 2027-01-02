@@ -31,7 +31,10 @@ CONTROLS AND SETTINGS
   An Xbox controller works as it is. Keyboard: arrows steer, 2 gas, 1 brake, Z cross, X circle, A square, S triangle, Q and W L1
   and R1, Enter Start, Tab Select.
   F11 or Alt+Enter: full screen. Esc leaves full screen; in a window it closes the game. F1: about.
-  data\settings.ini has full screen and the keys. It appears after the first start. In RecompLauncher they are on the game's page.
+  data\settings.ini has the settings, each with its choices: full screen, window size, shadows, motion blur, antialiasing,
+  anisotropic filtering, render scale, the keys. Open it with Notepad, save, and start the game again. It appears after the first
+  start, and a newer version adds its new settings at the end.
+  In RecompLauncher they are on the game's page.
 
 Saves and logs are in the folder "data". When you report a fault, add data\logs\motorstorm.log.
 It says how fast the game ran, whether pictures were lost, and what is in the PC (processor, memory, graphics card, Windows), not your

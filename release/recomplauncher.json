@@ -65,6 +65,12 @@
       "file": [{ "path": "{data}/settings.ini" }],
       "new": {
         "fullscreen": "0",
+        "shadows": "1",
+        "anisotropy": "0",
+        "antialiasing": "0",
+        "render_scale": "100",
+        "window": "1280x720",
+        "motion_blur": "1",
         "key.up": "Up",
         "key.down": "Down",
         "key.left": "Left",
@@ -103,6 +109,196 @@
       ],
       "defaults": {
         "fullscreen": "0"
+      }
+    },
+    {
+      "id": "shadows",
+      "label": "Shadows",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "shadows": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "shadows": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "shadows": "1"
+      }
+    },
+    {
+      "id": "anisotropy",
+      "label": "Anisotropic Filtering",
+      "help": "Sharper ground in the distance.",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "anisotropy": "0"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "anisotropy": "2"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "anisotropy": "4"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "anisotropy": "8"
+          }
+        },
+        {
+          "label": "16x",
+          "set": {
+            "anisotropy": "16"
+          }
+        }
+      ],
+      "defaults": {
+        "anisotropy": "0"
+      }
+    },
+    {
+      "id": "antialiasing",
+      "label": "Antialiasing",
+      "help": "Smoother edges. Works the graphics card, not the processor.",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "antialiasing": "0"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "antialiasing": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "antialiasing": "0"
+      }
+    },
+    {
+      "id": "render_scale",
+      "label": "Render Scale",
+      "help": "More pixels make a sharper picture: 150% is 1080p, 200% is 1440p. Less helps a slow graphics card, not a slow processor.",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "50%",
+          "set": {
+            "render_scale": "50"
+          }
+        },
+        {
+          "label": "75%",
+          "set": {
+            "render_scale": "75"
+          }
+        },
+        {
+          "label": "100%",
+          "set": {
+            "render_scale": "100"
+          }
+        },
+        {
+          "label": "150%",
+          "set": {
+            "render_scale": "150"
+          }
+        },
+        {
+          "label": "200%",
+          "set": {
+            "render_scale": "200"
+          }
+        }
+      ],
+      "defaults": {
+        "render_scale": "100"
+      }
+    },
+    {
+      "id": "window",
+      "label": "Window Size",
+      "help": "When not in full screen.",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "1280x720",
+          "set": {
+            "window": "1280x720"
+          }
+        },
+        {
+          "label": "1600x900",
+          "set": {
+            "window": "1600x900"
+          }
+        },
+        {
+          "label": "1920x1080",
+          "set": {
+            "window": "1920x1080"
+          }
+        },
+        {
+          "label": "2560x1440",
+          "set": {
+            "window": "2560x1440"
+          }
+        },
+        {
+          "label": "3840x2160",
+          "set": {
+            "window": "3840x2160"
+          }
+        }
+      ],
+      "defaults": {
+        "window": "1280x720"
+      }
+    },
+    {
+      "id": "motion_blur",
+      "label": "Motion Blur",
+      "group": "Graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "motion_blur": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "motion_blur": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "motion_blur": "1"
       }
     },
     {

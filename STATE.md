@@ -232,6 +232,16 @@ Two causes together. The toolkit skips the graphics queue's semaphore waits unle
 commands that SPU jobs had not written yet. And the game gives the graphics chip 4 s for a frame, then resets it: the first race
 frame compiles its shaders and takes longer. tools/lift.py changes that limit (PATCHES) before it translates.
 
+## Settings for players
+
+`data\settings.ini`, read by the launcher (`release/settings.h`), which sets one environment variable for each; the same names and
+values are in `recomplauncher.json`. `tools/dev/settingstest.py` checks both against each other. Left out on purpose:
+
+- **60 fps** (MS_FPS60). The game then works out twice as many pictures, and the processor is what holds slow PCs up: even 16
+  threads of the PC it was made on reach only about 58 on The Mudpool. Its clock moves 1/60 s a picture, so below 60 the race runs
+  in slow motion unless MS_COMPENSATE=1. Physics, opponents, cameras and effects were never checked with the shorter step.
+- **Vsync off** (D3D12_VSYNC). With the lock at 30 it wins nothing and the picture can tear.
+
 ## The download
 
 `python release/make_release.py VERSION` packs it: MotorStorm.exe (release/launcher.c), release/setup.py, the translator, the
