@@ -24,7 +24,8 @@ PATCHES = {
     # compiles its shaders and can take longer on a PC: wait 1024 s. sldi r28,r3,2 -> sldi r28,r3,10
     0xBFBC60: (0xBEBC60, 0x787C1764, 0x787C5564),
 }
-# Words that are swapped while the game runs, by a switch in port/main.cpp: address: (old, new, switch). The game's clock steps
+# Words that are swapped while the game runs, by a switch in port/main.cpp: address: (old, new, switch), and for some a byte
+# of the object at hand that has to be set too. The game's clock steps
 # n/60 s per picture. The race sets n = 2 and the menus n = 1; ms_fps60 gives the race n = 1 as well. A clock can also follow
 # the real time a picture took instead of counting on n (the game's own FrameRateMode "Compensation"): ms_compensate.
 SWITCHES = {
@@ -41,6 +42,14 @@ SWITCHES = {
     0x3DCF38: (0xFC200818, 0xEC210828, "ms_no_blur"),     # frsp f1,f1 -> fsubs f1,f1,f1
     0x3DCE60: (0xFC200818, 0xEC210828, "ms_no_blur"),
     0x3DCDC0: (0x54000FFE, 0x38000000, "ms_no_blur"),
+    # Cheats, for the player's vehicle only: byte 0x12C of a vehicle says whether it is the player's.
+    # Boosting adds to the vehicle's heat (+0x42C) up to 1 at one speed and from 1 to 2 at another; at 2 it explodes.
+    0x2D871C: (0xEC2D083A, 0x60000000, "ms_endless_boost", "r31+0x12C"),    # fmadds f1,f13,f0,f1 -> nop
+    0x2D8A6C: (0xEC21002A, 0x60000000, "ms_endless_boost", "r31+0x12C"),    # fadds f1,f1,f0 -> nop
+    # The one function for hits and explosions does nothing below a strength of 1 (the strongest is 100): ask for 10000.
+    # And a hit no longer lowers the vehicle's condition (+0x214, from 100 down).
+    0x2D6128: (0xC002D794, 0xC002D950, "ms_no_damage", "r3+0x12C"),         # lfs f0,-10348(r2) -> lfs f0,-9904(r2)
+    0x2D96D4: (0xD01D0214, 0x60000000, "ms_no_damage", "r29+0x12C"),        # stfs f0,532(r29) -> nop
 }
 IMAGES = (("spu_multistream_E4C180", 0xE4C180, 57200), ("spu_havok_E75380", 0xE75380, 124150))
 
@@ -69,7 +78,8 @@ def ppu():
     run("loader", T / "ppu_loader.py", elf, "-o", G / "meta")
     run("find", T / "find_functions.py", elf, "--seed-json", G / "meta/EBOOT.functions.json", "--output", G / "meta/found.json")
     (G / "meta/switches.json").write_text(json.dumps({"patches": [
-        {"addr": hex(a), "orig": hex(o), "new": hex(n), "guard": g} for a, (o, n, g) in SWITCHES.items()]}))
+        {"addr": hex(a), "orig": hex(o), "new": hex(n), "guard": g, **({"when": w[0]} if w else {})}
+        for a, (o, n, g, *w) in SWITCHES.items()]}))
     run("ppu", T / "ppu_lifter.py", elf, "--functions", G / "meta/found.json", "--hle-stubs", G / "meta/EBOOT.imports.json",
         "--code-end", CODE_END, "--source-name", "ppu_recomp.cpp", "--chunks", 64, "--jobs", os.environ.get("MS_JOBS", 12),
         "--setjmp", SETJMP, "--longjmp", LONGJMP, "--insn-patches", G / "meta/switches.json", "--reg-locals", "-o", G / "ppu")

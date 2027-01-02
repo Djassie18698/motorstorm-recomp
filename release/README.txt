@@ -32,8 +32,10 @@ CONTROLS AND SETTINGS
   and R1, Enter Start, Tab Select.
   F11 or Alt+Enter: full screen. Esc leaves full screen; in a window it closes the game. F1: about.
   data\settings.ini has the settings, each with its choices: full screen, window size, shadows, motion blur, antialiasing,
-  anisotropic filtering, render scale, the keys. Open it with Notepad, save, and start the game again. It appears after the first
-  start, and a newer version adds its new settings at the end.
+  anisotropic filtering, render scale, two cheats, the keys. Open it with Notepad, save, and start the game again. It appears after
+  the first start, and a newer version adds its new settings at the end.
+  Cheats (off at first): endless_boost=1, your boost never overheats; no_damage=1, hits and explosions do not wreck you. Your
+  opponents stay as they are.
   In RecompLauncher they are on the game's page.
 
 Saves and logs are in the folder "data". When you report a fault, add data\logs\motorstorm.log.

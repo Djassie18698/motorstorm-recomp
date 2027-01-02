@@ -62,7 +62,11 @@
     {
       "id": "main",
       "format": "ini",
-      "file": [{ "path": "{data}/settings.ini" }],
+      "file": [
+        {
+          "path": "{data}/settings.ini"
+        }
+      ],
       "new": {
         "fullscreen": "0",
         "shadows": "1",
@@ -71,6 +75,8 @@
         "render_scale": "100",
         "window": "1280x720",
         "motion_blur": "1",
+        "endless_boost": "0",
+        "no_damage": "0",
         "key.up": "Up",
         "key.down": "Down",
         "key.left": "Left",
@@ -299,6 +305,52 @@
       ],
       "defaults": {
         "motion_blur": "1"
+      }
+    },
+    {
+      "id": "endless_boost",
+      "label": "Endless Boost",
+      "help": "Your boost never overheats. Your opponents stay as they are.",
+      "group": "Cheats",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "endless_boost": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "endless_boost": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "endless_boost": "0"
+      }
+    },
+    {
+      "id": "no_damage",
+      "label": "No Damage",
+      "help": "Hits and explosions do not wreck you. Your opponents stay as they are.",
+      "group": "Cheats",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "no_damage": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "no_damage": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "no_damage": "0"
       }
     },
     {

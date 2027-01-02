@@ -25,6 +25,8 @@ static const struct setting {
     { "render_scale", "100", L"RSX_SCALE", { "50", "75", "100", "150", "200" }, "Render scale in percent of 1280x720: 50, 75, 100, 150 (1080p) or 200 (1440p)." },
     { "window", "1280x720", L"RSX_WINDOW", { "1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160" }, "Size of the window: 1280x720, 1600x900, 1920x1080, 2560x1440 or 3840x2160." },
     { "motion_blur", "1", L"MS_MOTION_BLUR", { "1", "0" }, "Motion blur: 1 = on, 0 = off." },
+    { "endless_boost", "0", L"MS_ENDLESS_BOOST", { "0", "1" }, "Cheat, endless boost: 1 = your boost never overheats, 0 = off. Your opponents stay as they are." },
+    { "no_damage", "0", L"MS_NO_DAMAGE", { "0", "1" }, "Cheat, no damage: 1 = hits and explosions do not wreck you, 0 = off. Your opponents stay as they are." },
     { "key.up", "Up", NULL, { NULL }, "Keys: letters, digits, F2 to F12, Space, Return, Tab, Backspace, Shift, Ctrl, Alt, Up, Down, Left, Right,\n"
       "; Mouse Left, Mouse Right, Mouse Middle, Mouse 4, Mouse 5. Two keys for one button: key.cross=Z|Space" },
     { "key.down", "Down" }, { "key.left", "Left" }, { "key.right", "Right" },
