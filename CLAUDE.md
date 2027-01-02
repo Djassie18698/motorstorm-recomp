@@ -72,6 +72,8 @@ v0.5.4 is online and in `play/` (toolkit worktree `ps3recomp-30-054`, 9ed8216e).
 
 Uncommitted in `ps3recomp-30-walk`: vertex constants kept apart, no clear gain; left out on purpose.
 Asked for by the owner: faster tests. A start of a race spends about two minutes in films, menus and loading before half a minute is measured. Ideas in build/s30/MERGE.md.
+Asked for by the owner for the next version (2 January): anti-aliasing and cheats (at least endless boost and no damage), as options that are off by default.
+Not started. With both off the game must stay the same as 0.5.4. Details at the end of build/s30/MERGE.md.
 
 vbchunk in 16 races, mean peak memory with pieces / before: The Mudpool 1,474 / 1,614 MB, with 6 threads 1,382 / 1,585, Rockhopper 1,452 / 1,593,
 Dust Devil 1,390 / 1,600. Same speed (29.4 to 30 fps) in 14 of them. The second Rockhopper pair dropped to 20 (pieces) and 24 fps (before) while
