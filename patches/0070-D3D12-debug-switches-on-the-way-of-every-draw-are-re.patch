@@ -1,7 +1,7 @@
 From 038913ef4009ba6987fc02c1464ae1b7108d02c8 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 11:35:20 +0100
-Subject: [PATCH 70/74] D3D12: debug switches on the way of every draw are read
+Subject: [PATCH 70/78] D3D12: debug switches on the way of every draw are read
  once
 
 BLENDDBG was looked up in the environment for every non-indexed draw of quads:

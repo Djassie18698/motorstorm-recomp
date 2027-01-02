@@ -1,0 +1,360 @@
+From e449144f239a04dbca44d5300b29ff8e30619ea5 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 09:46:40 +0100
+Subject: [PATCH 78/78] D3D12: RSX_AA and RSX_SCALE right in a real race
+
+- A pass that only writes depth and names the depth surface as its colour
+  target gets no colour target with two samples or another size.
+- A pass with two samples that names its colour address as depth, without
+  using it, gets a depth surface elsewhere: readers of that address were
+  given the depth, and the target lost its samples.
+- The picture a title writes into its display buffer itself is copied in the
+  window's size (device lost below 100 %).
+- The shared depth buffer is as high as it is wide: scenes drawn on their
+  side lost a fifth at 200 %.
+
+The quality test has all but the last; it fails without them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libs/video/rsx_d3d12_backend.c        | 60 ++++++++++++-----
+ libs/video/tests/test_d3d12_quality.c | 97 ++++++++++++++++++++++-----
+ 2 files changed, 122 insertions(+), 35 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 69344a04..c176bd79 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1374,9 +1374,12 @@ static int init_d3d12(u32 width, u32 height)
+          * D3D12 clips rasterization to the smallest bound attachment, and
+          * this DSV is shared by every pass -- with a window-sized depth
+          * buffer, draws into larger offscreen RTs (wave's 1920x1080 input
+-         * image) were silently cropped to the window rect. */
+-        depth_desc.Width              = s_d3d.pw > 2048 ? s_d3d.pw : 2048;
+-        depth_desc.Height             = s_d3d.ph > 2048 ? s_d3d.ph : 2048;
++         * image) were silently cropped to the window rect. As high as it is
++         * wide: MotorStorm draws its scene on its side, 1440x2560 with
++         * RSX_SCALE=200, and lost the last fifth of it. */
++        const u32 side = s_d3d.pw > s_d3d.ph ? s_d3d.pw : s_d3d.ph;
++        depth_desc.Width              = side > 2048 ? side : 2048;
++        depth_desc.Height             = depth_desc.Width;
+         depth_desc.DepthOrArraySize   = 1;
+         depth_desc.MipLevels          = 1;
+         depth_desc.Format             = DXGI_FORMAT_D24_UNORM_S8_UINT;
+@@ -3061,6 +3064,15 @@ static int  aa_rt_make(int slot, const D3D12_RESOURCE_DESC* single, const D3D12_
+ static void aa_rt_to(int slot, D3D12_RESOURCE_STATES to);
+ static int  aa_rt(u32 off);
+ 
++/* A pass for depth alone that names its depth surface as the colour target too and writes no colour (MotorStorm, before
++ * the scene). That address has one target slot, and the copy of the depth that later passes read needs it: with two
++ * samples (RSX_AA) or other pixels (RSX_SCALE) the two are not the same size. The pass is drawn without a colour target. */
++static int depth_only_pass(const D3D12DrawRecord* dr)
++{
++    return dr->is_vp && dr->rt_off && dr->rt_off == dr->zeta_off && !dr->rt_mrt[0] &&
++           (aa_ask(dr->rt_fmt) || scale_fits(dr->rt_w, dr->rt_h)) && (dr->is_clear ? (dr->clear_mask & 3u) != 0 : !dr->cmask);
++}
++
+ /* A guest pipeline's state from its key. Runs on any thread (rsx_d3d12_pipes.c). */
+ static void vp_pipe_desc(const rsx_pipe_state* st, D3D12_GRAPHICS_PIPELINE_STATE_DESC* out, D3D12_INPUT_ELEMENT_DESC il[16])
+ {
+@@ -3265,6 +3277,8 @@ static void hint_make(const rsx_hint_draw* d, const u8* vp, const u8* fp)
+      * and one with a single target that tests depth may. */
+     const int aa = aa_start();
+     if (ps && !(aa && st.nrt > 1)) rsx_pipe_early(&st, vs, ps);
++    if (st.nrt == 1 && !st.cmask && (aa || s_scale != 100)) st.nrt = 0;     /* depth_only_pass */
++    if (ps && !aa && !st.nrt && d->nrt) rsx_pipe_early(&st, vs, ps);
+     if (ps && aa && (st.nrt > 1 || st.zs)) { st.rtfmt |= AA_RTFMT; rsx_pipe_early(&st, vs, ps); }
+     SetThreadPriority(me, THREAD_PRIORITY_LOWEST);
+ }
+@@ -6089,20 +6103,24 @@ static void scanout_auto_present(u32 fi)
+         return;
+     extern u8* vm_base;
+     if (!vm_base) return;
+-    const u32 up_pitch = (gw * 4u + 255u) & ~255u;   /* 256-byte rows */
++    /* In the pixels of the window's picture (RSX_SCALE), and never more than it has: a copy past its edge loses the device. */
++    u32 ow = s_scale != 100 ? scaled(gw) : gw, oh = s_scale != 100 ? scaled(gh) : gh;
++    if (ow > s_d3d.pw) ow = s_d3d.pw;
++    if (oh > s_d3d.ph) oh = s_d3d.ph;
++    const u32 up_pitch = (ow * 4u + 255u) & ~255u;   /* 256-byte rows */
+     static ID3D12Resource* up = NULL;
+     static u32 up_w = 0, up_h = 0;
+-    if (!up || up_w != gw || up_h != gh) {
++    if (!up || up_w != ow || up_h != oh) {
+         if (up) { up->lpVtbl->Release(up); up = NULL; }
+         D3D12_RESOURCE_DESC bd = {0};
+         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+-        bd.Width  = (u64)up_pitch * gh; bd.Height = 1;
++        bd.Width  = (u64)up_pitch * oh; bd.Height = 1;
+         bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+         bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+         if (FAILED(upload_buffer(&bd, &up, 0)))
+             return;
+-        up_w = gw; up_h = gh;
++        up_w = ow; up_h = oh;
+     }
+     /* RSX local memory is mapped at guest 0xC0000000. The guest is a
+      * big-endian PPC title: its 32-bit pixels land as A,R,G,B bytes, so
+@@ -6112,17 +6130,18 @@ static void scanout_auto_present(u32 fi)
+     { const u8* srow = vm_base + 0xC0000000u + off;
+       void* m = NULL; D3D12_RANGE nr = {0, 0};
+       if (FAILED(up->lpVtbl->Map(up, 0, &nr, &m)) || !m) return;
+-      for (u32 y = 0; y < gh; y++) {
+-          const u8* s = srow + (size_t)y * gpitch;
++      for (u32 y = 0; y < oh; y++) {
++          const u8* row = srow + (size_t)(y * 100u / s_scale) * gpitch;
+           u8* dp = (u8*)m + (size_t)y * up_pitch;
+-          for (u32 x = 0; x < gw; x++) {
+-              dp[x*4+0] = s[x*4+1];
+-              dp[x*4+1] = s[x*4+2];
+-              dp[x*4+2] = s[x*4+3];
++          for (u32 x = 0; x < ow; x++) {
++              const u8* s = row + (size_t)(x * 100u / s_scale) * 4u;
++              dp[x*4+0] = s[1];
++              dp[x*4+1] = s[2];
++              dp[x*4+2] = s[3];
+               dp[x*4+3] = 0xFF;
+           }
+       }
+-      D3D12_RANGE wr = {0, (SIZE_T)up_pitch * gh};
++      D3D12_RANGE wr = {0, (SIZE_T)up_pitch * oh};
+       up->lpVtbl->Unmap(up, 0, &wr); }
+ 
+     D3D12_RESOURCE_BARRIER gb = {0};
+@@ -6139,8 +6158,8 @@ static void scanout_auto_present(u32 fi)
+     sl.pResource = up; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+     sl.PlacedFootprint.Offset = 0;
+     sl.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
+-    sl.PlacedFootprint.Footprint.Width    = gw;
+-    sl.PlacedFootprint.Footprint.Height   = gh;
++    sl.PlacedFootprint.Footprint.Width    = ow;
++    sl.PlacedFootprint.Footprint.Height   = oh;
+     sl.PlacedFootprint.Footprint.Depth    = 1;
+     sl.PlacedFootprint.Footprint.RowPitch = up_pitch;
+     s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dl, 0, 0, 0, &sl, NULL);
+@@ -6494,7 +6513,9 @@ static void render_frame(void)
+ targets:
+     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+         D3D12DrawRecord* dr = &s_d3d.draws[_d];
+-        if (dr->is_vp && dr->rt_off)
++        const int depth_only = depth_only_pass(dr);
++        if (depth_only) dr->no_color = 1;
++        if (dr->is_vp && dr->rt_off && !depth_only)
+             off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_dma);
+         for (int _m = 0; _m < 3; _m++)
+             if (dr->is_vp && dr->rt_mrt[_m])
+@@ -6503,7 +6524,10 @@ targets:
+          * habit (MotorStorm: its colour address, for 90 reflection faces a frame);
+          * given one each they push the scene's own out of the pool. */
+         const int aa = dr->is_vp && s_aa_on > 0 && (aa_ask(dr->rt_fmt) || (!dr->no_color && aa_rt(dr->rt_off)));
+-        if (aa && dr->rt_off && !dr->zeta_off) dr->zeta_off = dr->rt_off | 3u;  /* the shared depth buffer has one sample */
++        /* With two samples each needs one, as the shared depth buffer has one sample. Not at the colour address:
++         * whoever reads that later would be given the depth (MotorStorm's motion surface, from a race's start on). */
++        if (aa && dr->rt_off && !dr->no_color && (!dr->zeta_off || (dr->zeta_off == dr->rt_off && !(dr->is_clear ? dr->clear_mask & 3u : dr->zs_key))))
++            dr->zeta_off = dr->rt_off | 3u;
+         if (dr->is_vp && dr->zeta_off && (dr->rt_off || dr->no_color) &&
+             (aa || (dr->is_clear ? (dr->clear_mask & 3u) != 0 : dr->zs_key != 0)))
+             off_ds_get(dr->zeta_off, dr->rt_w, dr->rt_h, aa);
+diff --git a/libs/video/tests/test_d3d12_quality.c b/libs/video/tests/test_d3d12_quality.c
+index 0f30e4b0..704368bd 100644
+--- a/libs/video/tests/test_d3d12_quality.c
++++ b/libs/video/tests/test_d3d12_quality.c
+@@ -27,7 +27,8 @@ static unsigned s_flips;
+ CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; return NULL; }
+ u32 cellGcmGetCurrentDisplayBufferId(void) { return 0; }
+ unsigned cellGcm_flip_request_count(void) { return s_flips; }
+-int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; return 0; }
++static int s_scanout;                   /* the title has put a picture into its display buffer itself */
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { *off = SCREEN; *pitch = W * 4; *w = W; *h = H; return s_scanout; }
+ u32 cellGcmResolveOffset(u32 offset) { return offset & 0x7FFFFFFFu; }
+ u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset & 0x7FFFFFFFu; }
+ u32 cellGcmResolveIO(u32 offset) { return offset & 0x7FFFFFFFu; }
+@@ -94,6 +95,7 @@ static void wf(u32 at, float f) { u32 w; memcpy(&w, &f, 4); for (int i = 0; i <
+ 
+ 
+ static int s_bad, s_aa;
++static u32 s_mask = 0x01010101u;        /* SET_COLOR_MASK of the draws */
+ static u32 s_pc = 100;                  /* RSX_SCALE */
+ #define TW ((s_aa ? 2u : 1u) * W * s_pc / 100u)
+ #define TH (H * s_pc / 100u)
+@@ -160,7 +162,7 @@ static void draw(u32 at, const float (*v)[5], u32 n, u32 w, u32 h, u32 fp, int z
+         m(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + attr[a] * 4, VERTS + at + a * 16u);
+         m(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + attr[a] * 4, 2u | (4u << 4) | (48u << 8));
+     }
+-    m(NV4097_SET_COLOR_MASK, 0x01010101u);
++    m(NV4097_SET_COLOR_MASK, s_mask);
+     m(NV4097_SET_DEPTH_TEST_ENABLE, ztest); m(NV4097_SET_DEPTH_FUNC, 0x201); m(NV4097_SET_DEPTH_MASK, ztest);
+     m(NV4097_SET_SHADER_CONTROL, 0x40u); m(NV4097_SET_SHADER_PROGRAM, fp | 1u);
+     m(NV4097_SET_BEGIN_END, prim);
+@@ -180,10 +182,8 @@ static void frame_end(u32 shown, u32 w)
+     rsx_d3d12_backend_present();
+ }
+ static u8 got[TEXELS * 4];
+-static int pixels(u32 off, u32 w)       /* r, g, b, a of a w x TH target */
++static int readback(ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES st, u32 w)      /* r, g, b, a of a w x TH texture */
+ {
+-    const int i = off_rt_find(off);
+-    if (i < 0 || s_d3d.off_rt[i].tw != w || s_d3d.off_rt[i].th != TH) { printf("FAIL target %X is %ux%u, not %ux%u\n", off, i < 0 ? 0 : s_d3d.off_rt[i].tw, i < 0 ? 0 : s_d3d.off_rt[i].th, w, TH); return 0; }
+     const u32 pitch = (w * 4 + 255) & ~255u, fi = s_d3d.frame_index;
+     static ID3D12Resource* rb;
+     if (!rb) {
+@@ -197,14 +197,25 @@ static int pixels(u32 off, u32 w)       /* r, g, b, a of a w x TH target */
+     wait_for_gpu();
+     s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
+     s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
+-    off_rt_transition(i, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    const int i = res ? -1 : (int)st;           /* a target: by its slot */
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    if (!res) { off_rt_transition(i, D3D12_RESOURCE_STATE_COPY_SOURCE); res = s_d3d.off_rt[i].res; }
++    else {
++        b.Transition.pResource = res; b.Transition.StateBefore = st; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++    }
+     D3D12_TEXTURE_COPY_LOCATION d = {0}, s = {0};
+     d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+-    d.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)s_d3d.off_rt[i].dxgi; d.PlacedFootprint.Footprint.Width = w;
++    d.PlacedFootprint.Footprint.Format = fmt; d.PlacedFootprint.Footprint.Width = w;
+     d.PlacedFootprint.Footprint.Height = TH; d.PlacedFootprint.Footprint.Depth = 1; d.PlacedFootprint.Footprint.RowPitch = pitch;
+-    s.pResource = s_d3d.off_rt[i].res; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    s.pResource = res; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &d, 0, 0, 0, &s, NULL);
+-    off_rt_transition(i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    if (i >= 0) off_rt_transition(i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    else {
++        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; b.Transition.StateAfter = st;
++        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++    }
+     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+     ID3D12CommandList* cl[] = { (ID3D12CommandList*)s_d3d.cmd_list };
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cl);
+@@ -215,13 +226,41 @@ static int pixels(u32 off, u32 w)       /* r, g, b, a of a w x TH target */
+     rb->lpVtbl->Unmap(rb, 0, &none);
+     return 1;
+ }
++static int pixels(u32 off, u32 w)       /* of a target */
++{
++    const int i = off_rt_find(off);
++    if (i < 0 || s_d3d.off_rt[i].tw != w || s_d3d.off_rt[i].th != TH) { printf("FAIL target %X is %ux%u, not %ux%u\n", off, i < 0 ? 0 : s_d3d.off_rt[i].tw, i < 0 ? 0 : s_d3d.off_rt[i].th, w, TH); return 0; }
++    return readback(NULL, (DXGI_FORMAT)s_d3d.off_rt[i].dxgi, (D3D12_RESOURCE_STATES)i, w);
++}
++
++/* A picture that the title puts into its display buffer without the graphics chip, before it has drawn anything. */
++static void scanout(void)
++{
++    const u32 w = W * s_pc / 100u;
++    u8* const fb = vm_base + 0xC0000000u + SCREEN;
++    for (u32 i = 0; i < W * H * 4; i++) fb[i] = (u8)(rnd() >> 8);
++    s_scanout = 1; s_flips++;
++    const u32 shown = s_d3d.frame_index;
++    rsx_d3d12_backend_pump_messages();
++    rsx_d3d12_backend_present();
++    s_scanout = 0;
++    const HRESULT hr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
++    if (hr != S_OK) { printf("FAIL the device is lost: %08lX\n", hr); exit(1); }
++    u32 wrong = 0;
++    if (!readback(s_d3d.render_targets[shown], DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_PRESENT, w)) wrong = w * TH;
++    else for (u32 i = 0; i < w * TH; i++) {
++        const u8* a = fb + (size_t)(((i / w) * 100u / s_pc) * W + (i % w) * 100u / s_pc) * 4u;
++        wrong += got[i * 4] != a[1] || got[i * 4 + 1] != a[2] || got[i * 4 + 2] != a[3];
++    }
++    say(!wrong, "a picture without drawing", wrong, w * TH);
++}
+ 
+ /* Triangles of random places, depths and colours, and what each sample of each pixel has to hold. */
+ #define TRIS 60
+ static u8 want[TEXELS * 4], sure[TEXELS], zwant[TEXELS * 4];
+ static float tri[TRIS][3][5];
+ #define PAINT(i) (0x600000u + (u32)(i) * 0x100u)
+-static void triangles(void)
++static void triangles(int hidden)       /* the first `hidden` of them write depth alone */
+ {
+     static float z[TEXELS];
+     const float k_ = 100.0f / (float)s_pc;
+@@ -247,7 +286,7 @@ static void triangles(void)
+             }
+             const u32 at = y * TW + x;
+             if (near_) { if (pos == 3 || neg == 3 || (pos && neg)) sure[at] = 0; }
+-            else if ((pos == 3 || neg == 3) && depth < z[at]) { z[at] = depth; want[at * 4] = c[1]; want[at * 4 + 1] = c[2]; want[at * 4 + 2] = c[3]; want[at * 4 + 3] = c[0]; }
++            else if ((pos == 3 || neg == 3) && depth < z[at]) { z[at] = depth; if (i < hidden) continue; want[at * 4] = c[1]; want[at * 4 + 1] = c[2]; want[at * 4 + 2] = c[3]; want[at * 4 + 3] = c[0]; }
+         }
+     }
+     for (u32 i = 0; i < TW * TH; i++) {           /* the depth word as its bytes read: A R G = depth, B = stencil */
+@@ -281,7 +320,7 @@ static void antialiasing(void)
+     const u32 w = TW;
+     m(NV4097_SET_TEXTURE_OFFSET, SCENE);
+     for (int f = 0; f < 6; f++) {       /* a picture: the scene, a pass that samples it, one that samples its depth */
+-        triangles();
++        triangles(0);
+         scene(f & 1 ? MRT : 0);
+         target(COPY, 0, w, TH, 0, ZETA); texture(SCENE, 2 * W, H); whole(0xD000, w, TH, SHOW);
+         frame_end(COPY, w);
+@@ -289,14 +328,35 @@ static void antialiasing(void)
+     compare("the scene, sample by sample", SCENE, want, 0);
+     compare("a pass that samples it", COPY, want, 0);
+     /* A pass between: the copy of a depth surface is not renewed while the last draw still had it bound (depth_fresh). */
+-    triangles(); scene(0);
++    triangles(0); scene(0);
+     target(MRT, 0, W, H, 0, 0); texture(PAINT(0), 8, 8); whole(0xD000, W, H, SHOW);
+     target(COPY, 0, w, TH, 0, ZETA); texture(ZETA, 2 * W, H); whole(0xD000, w, TH, SHOW);
+     frame_end(COPY, w);
+     compare("a pass that samples its depth", COPY, zwant, 0);
+ 
++    /* A pass that names its colour address as its depth surface too and does not use it: that is no depth surface. */
++    target(MRT, 0, W, H, 3, MRT); texture(PAINT(0), 8, 8); whole(0xD000, W, H, SHOW);
++    frame_end(MRT, 2 * W);
++
++    /* Depth first, by a pass that names the depth surface as its colour target too; its copy for reading has that address. */
++    for (int f = 0; f < 3; f++) {
++        triangles(TRIS / 2);
++        for (int i = 0; i < TRIS; i++) {
++            if (!i) { target(ZETA, 0, W, H, 3, ZETA); m(NV4097_SET_ZSTENCIL_CLEAR_VALUE, 0xFFFFFF00u); m(NV4097_CLEAR_SURFACE, 0xF3); s_mask = 0; }
++            if (i == TRIS / 2) { s_mask = 0x01010101u; target(SCENE, MRT, W, H, 3, ZETA); m(NV4097_SET_COLOR_CLEAR_VALUE, 0); m(NV4097_CLEAR_SURFACE, 0xF0); }
++            texture(PAINT(i), 8, 8); draw((u32)i * 192, (const float (*)[5])tri[i], 3, W, H, SHOW, 1, RSX_PRIMITIVE_TRIANGLES);
++        }
++        target(COPY, 0, w, TH, 0, ZETA); texture(MRT, 2 * W, H); whole(0xD000 + 384, w, TH, SHOW);
++        target(MRT, 0, W, H, 0, 0); texture(PAINT(0), 8, 8); whole(0xD000, W, H, SHOW);
++        target(COPY, 0, w, TH, 0, ZETA); texture(ZETA, 2 * W, H); whole(0xD000 + 192, w, TH, SHOW);
++        frame_end(COPY, w);
++    }
++    compare("depth first, then the scene", SCENE, want, 0);
++    compare("the depth of both", COPY, zwant, 0);
++    if (s_aa_on != s_aa) { printf("FAIL antialiasing is %d, not %d, after depth first\n", s_aa_on, s_aa); s_bad++; }
++
+     /* Read in the middle, then drawn on. */
+-    triangles();
++    triangles(0);
+     target(SCENE, 0, W, H, 3, ZETA);
+     m(NV4097_CLEAR_SURFACE, 0xF3);
+     for (int i = 0; i < TRIS; i++) {
+@@ -331,11 +391,11 @@ static void antialiasing(void)
+     compare("into a part of it", SCENE, want, 0);
+ 
+     /* One depth surface, tested by a pass with two samples and by one with a single: it goes off and all is drawn. */
+-    triangles(); scene(0);
++    triangles(0); scene(0);
+     target(COPY, 0, W, H, 0, ZETA); m(NV4097_CLEAR_SURFACE, 0xF3); texture(PAINT(0), 8, 8); draw(0xD000, (const float (*)[5])tri[0], 3, W, H, SHOW, 1, RSX_PRIMITIVE_TRIANGLES);
+     frame_end(SCENE, W);
+     s_aa = 0;
+-    { static float keep[TRIS][3][5]; memcpy(keep, tri, sizeof keep); triangles(); }
++    { static float keep[TRIS][3][5]; memcpy(keep, tri, sizeof keep); triangles(0); }
+     scene(0); frame_end(SCENE, W);
+     compare("after a pass that mixes them", SCENE, want, 0);
+     if (s_aa_on) { printf("FAIL antialiasing is still on\n"); s_bad++; }
+@@ -349,9 +409,12 @@ int main(int argc, char** argv)
+     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "aa")) s_aa = 1; else s_pc = (u32)atoi(argv[i]);
+     { static char e[32]; snprintf(e, sizeof e, "RSX_SCALE=%u", s_pc); _putenv(e); }
+     _putenv("PS3_WINDOW_QUIET=1"); _putenv("D3D12_VSYNC=0"); _putenv(s_aa ? "RSX_AA=2" : "RSX_AA=0");
+-    vm_base = (u8*)calloc(1, MEM);
++    /* The graphics chip's memory is at 0xC0000000: room for one display buffer there. */
++    vm_base = (u8*)VirtualAlloc(NULL, 0xC0000000u + (SIZE_T)MEM, MEM_RESERVE, PAGE_READWRITE);
++    if (vm_base && (!VirtualAlloc(vm_base, MEM, MEM_COMMIT, PAGE_READWRITE) || !VirtualAlloc(vm_base + 0xC0000000u + SCREEN, W * H * 4, MEM_COMMIT, PAGE_READWRITE))) vm_base = NULL;
+     rsx_state_init(&g);
+     if (!vm_base || rsx_d3d12_backend_init(W, H, "picture quality test")) { printf("SKIP: no D3D12 device\n"); return 77; }
++    scanout();
+     programs();
+     antialiasing();
+     if (s_bad) { printf("FAILED: %d\n", s_bad); return 1; }
+-- 
+2.56.1.windows.1
+

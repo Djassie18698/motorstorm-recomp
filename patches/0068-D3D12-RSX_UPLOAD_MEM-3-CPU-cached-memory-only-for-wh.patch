@@ -1,7 +1,7 @@
 From 5ab8d6505e97551e00f03703cce595e95d43c8de Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 10:30:53 +0100
-Subject: [PATCH 68/74] D3D12: RSX_UPLOAD_MEM=3, CPU-cached memory only for
+Subject: [PATCH 68/78] D3D12: RSX_UPLOAD_MEM=3, CPU-cached memory only for
  what every draw fills
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

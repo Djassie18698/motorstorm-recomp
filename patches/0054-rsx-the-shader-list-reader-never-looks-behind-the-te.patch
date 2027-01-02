@@ -1,7 +1,7 @@
 From 6667e8140097a8b28a3792261c34154c9171e0d7 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 15:50:05 +0100
-Subject: [PATCH 54/74] rsx: the shader list reader never looks behind the text
+Subject: [PATCH 54/78] rsx: the shader list reader never looks behind the text
 
 With no line end in the last line and a file as large as the buffer it read
 one byte too far.

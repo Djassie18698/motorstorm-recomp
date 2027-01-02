@@ -1,7 +1,7 @@
 From 6780301d7b809494ac2fbbdd0f9ccdee71bf5176 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 15:45:23 +0100
-Subject: [PATCH 73/74] RSX commands: a table for the registers, blocks for
+Subject: [PATCH 73/78] RSX commands: a table for the registers, blocks for
  constants and microcode
 
 rsx_process_method found a register's handler by up to a hundred

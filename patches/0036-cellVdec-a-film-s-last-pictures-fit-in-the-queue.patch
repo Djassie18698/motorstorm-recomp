@@ -1,7 +1,7 @@
 From 53bd6e787ed7084b41a0d4da4c495e20e81a13c4 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 09:09:36 +0100
-Subject: [PATCH 36/74] cellVdec: a film's last pictures fit in the queue
+Subject: [PATCH 36/78] cellVdec: a film's last pictures fit in the queue
 
 At the end of a film the Media Foundation decoder gives back 14 and more
 pictures at once, on top of the 16 to 20 that wait already: with room for 32

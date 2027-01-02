@@ -1,0 +1,36 @@
+From b07ca30ab361b3061302ffc3d44506574aabe65e Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 08:38:17 +0100
+Subject: [PATCH 77/78] test_status_line: lower limits with room for two late
+ pictures
+
+They had 10 ms to spare, and one picture is 30.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/test_status_line.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/tests/test_status_line.c b/tests/test_status_line.c
+index a5515b42..f8ebaf87 100644
+--- a/tests/test_status_line.c
++++ b/tests/test_status_line.c
+@@ -56,12 +56,12 @@ static int shown(int always)
+     const char* p = strstr(l[0], ", not shown");             /* a normal title's line stays as it was */
+     if (always ? !p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n != 6 || t < 55 || t > 250 : p != NULL) return 12;
+     p = strstr(l[1], ", not shown");
+-    if (!p || sscanf(p, ", not shown %u, longest %lf ms %39s", &n, &t, code) != 3 || n != 20 || t < 620 || t > 850 || strcmp(code, "(0x887A0005)")) return 13;
++    if (!p || sscanf(p, ", not shown %u, longest %lf ms %39s", &n, &t, code) != 3 || n != 20 || t < 560 || t > 850 || strcmp(code, "(0x887A0005)")) return 13;
+     p = strstr(l[2], ", not shown");                        /* still going on when the line comes */
+-    if (!p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n < 18 || n > 21 || t < 580 || t > 800 || strchr(p, '(')) return 14;
++    if (!p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n < 18 || n > 21 || t < 530 || t > 800 || strchr(p, '(')) return 14;
+     for (k = 0; k < 4; k++) if ((strstr(l[k], ", draws lost 70, not shown") != NULL) != (k == 2) || (strstr(l[k], "draws lost") != NULL) != (k == 2)) return 16;
+     p = strstr(l[3], ", not shown");                        /* and its whole length in the next */
+-    if (!p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n < 9 || n > 12 || t < 920 || t > 1150) return 15;
++    if (!p || sscanf(p, ", not shown %u, longest %lf ms", &n, &t) != 2 || n < 9 || n > 12 || t < 860 || t > 1150) return 15;
+     return 0;
+ }
+ 
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,155 @@
+From b5b7e8b7cef3680a28579c4f74bb2162bc723c00 Mon Sep 17 00:00:00 2001
+From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 08:37:49 +0100
+Subject: [PATCH 76/78] ppu_lifter: --insn-patches with a condition on a guest
+ byte ("when")
+
+A switch can hold for one object, such as the player's vehicle, and not for
+every other the same code serves.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/TOOLS.md                         |  3 +++
+ tools/ppu_lifter.py                   | 31 +++++++++++++++++++--------
+ tools/test_ppu_lifter_insn_patches.py | 11 ++++++++++
+ 3 files changed, 36 insertions(+), 9 deletions(-)
+
+diff --git a/docs/TOOLS.md b/docs/TOOLS.md
+index 353dddd9..36ff7cae 100644
+--- a/docs/TOOLS.md
++++ b/docs/TOOLS.md
+@@ -394,6 +394,9 @@ if (g_port_skip_wait) { /* nop */; } else { if (...) goto loc_00123464; }  /* in
+ - `new` may not be a branch, `sc` or CR operation (it would need labels and
+   call targets the function was not lifted with); a nop, an immediate or a
+   compare is the usual shape.
++- `when` is optional: `"when": "r31+0x12C"` takes the new form only if the
++  guest byte at that address is nonzero as well, for a switch that should hold
++  for one object (the player's) and not for every other the same code serves.
+ - `note` is free text and ignored.
+ 
+ ---
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index bd304306..02b9d005 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -873,17 +873,20 @@ _CRBR_RE = re.compile(
+ _INSN_PATCH_RE = re.compile(r"^if \(([A-Za-z_]\w*)\) \{ .* /\* insn patch 0x[0-9A-F]{8}: ")
+ 
+ 
+-def load_insn_patches(path: str) -> dict[int, tuple[int, int, str]]:
++def load_insn_patches(path: str) -> dict[int, tuple]:
+     """Read an --insn-patches file:
+ 
+         {"patches": [{"addr": "0x001E6F68", "orig": "0x419DFFDC",
+                       "new": "0x60000000", "guard": "g_port_unlock_fps",
+                       "note": "..."}, ...]}
+ 
+-    -> {addr: (orig, new, guard)}."""
++    An entry may also have "when": "r31+0x12C", a guest byte that has to be
++    nonzero as well (a flag of the object the code works on).
++
++    -> {addr: (orig, new, guard, when)}; when is None or (register, offset)."""
+     with open(path) as f:
+         spec = json.load(f)
+-    out: dict[int, tuple[int, int, str]] = {}
++    out: dict[int, tuple] = {}
+     for e in spec.get("patches", []):
+         addr = int(str(e["addr"]), 0)
+         guard = str(e["guard"])
+@@ -891,8 +894,14 @@ def load_insn_patches(path: str) -> dict[int, tuple[int, int, str]]:
+             sys.exit(f"[ppu_lifter] {path}: guard {guard!r} is not a C identifier")
+         if addr & 3 or addr in out:
+             sys.exit(f"[ppu_lifter] {path}: bad or duplicate address 0x{addr:08X}")
++        when = None
++        if "when" in e:
++            m = re.fullmatch(r"r([1-9]|[12]\d|3[01])\+(0x[0-9A-Fa-f]+|\d+)", str(e["when"]))
++            if not m:
++                sys.exit(f"[ppu_lifter] {path}: when {e['when']!r} is not like r31+0x12C")
++            when = (int(m.group(1)), int(m.group(2), 0))
+         out[addr] = (int(str(e["orig"]), 0) & 0xFFFFFFFF,
+-                     int(str(e["new"]), 0) & 0xFFFFFFFF, guard)
++                     int(str(e["new"]), 0) & 0xFFFFFFFF, guard, when)
+     return out
+ 
+ 
+@@ -1113,9 +1122,9 @@ class PPULifter:
+         # one TOC candidate; enables the `ld r2, N(r1)` restore lowering below.
+         self.toc_base: int = 0
+         # Runtime-switchable instruction patches (--insn-patches):
+-        # {addr -> (original word, replacement word, guard symbol)}. See
++        # {addr -> (original word, replacement word, guard symbol, when)}. See
+         # _patched_translate.
+-        self.insn_patches: dict[int, tuple[int, int, str]] = {}
++        self.insn_patches: dict[int, tuple] = {}
+         # --resv-open-count: lwarx/ldarx report themselves to the runtime's
+         # opt-in open-reservation counts (PS3RECOMP_PPU_RESV_OPEN_COUNT) before
+         # reading. Off by default; the output is then unchanged.
+@@ -1586,7 +1595,7 @@ class PPULifter:
+         return code if code2.startswith("/* TODO") else code2
+ 
+     def _patched_translate(self, insn: Instruction, func: LiftedFunction,
+-                           patch: tuple[int, int, str]) -> str:
++                           patch: tuple) -> str:
+         """Both forms of a patched instruction, chosen at run time.
+ 
+         A static recompilation never executes the guest's code words, so a
+@@ -1597,14 +1606,15 @@ class PPULifter:
+             if (<guard>) { <replacement> } else { <original> }
+ 
+         so one build serves both, switched by an int the port defines and sets
+-        before the guest starts. The original word must match what the spec
++        before the guest starts. With a `when` the replacement also needs that
++        guest byte to be nonzero; it is read only while the guard is set. The original word must match what the spec
+         expects: a patch for one build of a title must never land on another.
+         The replacement may not branch -- it would need labels and call targets
+         this function was not lifted with; a nop, an immediate or a compare is
+         the shape these patches have."""
+         # Raised, not sys.exit: this runs in pool workers, where a SystemExit
+         # kills the worker and leaves the parent waiting for its result.
+-        orig, new, guard = patch
++        orig, new, guard, when = patch
+         if insn.raw != orig:
+             raise ValueError(f"insn patch at 0x{insn.addr:08X}: the input has "
+                              f"0x{(insn.raw or 0):08X}, the patch expects 0x{orig:08X} "
+@@ -1615,6 +1625,9 @@ class PPULifter:
+         alt = disassemble_bytes(new.to_bytes(4, "big"), insn.addr, True)[0]
+         alt_c = self._translate(alt, func) or "/* nop */;"
+         orig_c = self._translate(insn, func) or ";"
++        if when:
++            alt_c = (f"if (vm_read8((uint32_t)(ctx->gpr[{when[0]}] + 0x{when[1]:X}))) "
++                     f"{{ {alt_c} }} else {{ {orig_c} }}")
+         return (f"if ({guard}) {{ {alt_c} }} else {{ {orig_c} }}"
+                 f"  /* insn patch 0x{insn.addr:08X}: {orig:08X} -> {new:08X} */")
+ 
+diff --git a/tools/test_ppu_lifter_insn_patches.py b/tools/test_ppu_lifter_insn_patches.py
+index f466a820..41cdbfb3 100644
+--- a/tools/test_ppu_lifter_insn_patches.py
++++ b/tools/test_ppu_lifter_insn_patches.py
+@@ -6,6 +6,7 @@
+ 2. A patch whose `orig` is not the word in the input stops the lift (serial
+    and parallel: a worker must not hang the pool).
+ 3. A patch at an address no lifted function covers stops the lift.
++4. With `when`, the new form also needs that guest byte to be nonzero.
+ 
+ Run: python tools/test_ppu_lifter_insn_patches.py
+ """
+@@ -55,6 +56,16 @@ def main():
+                 "{ ctx->gpr[3] = (int64_t)(int32_t)(2); }") in text, text
+         assert "loc_0001000C:" in text, text
+ 
++        r, text = lift(root, [dict(good[1], when="r31+0x12C")])
++        assert r.returncode == 0, r.stderr
++        assert ("if (g_b) { if (vm_read8((uint32_t)(ctx->gpr[31] + 0x12C))) { ctx->gpr[3] = (int64_t)(int32_t)(1); } else "
++                "{ ctx->gpr[3] = (int64_t)(int32_t)(2); } } else { ctx->gpr[3] = (int64_t)(int32_t)(2); }"
++                "  /* insn patch 0x00010008: ") in text, text
++        assert 'extern "C" int g_b;' in text, text
++        for when in ("r31", "r0+4", "r32+4", "0x12C(r31)"):
++            r, _ = lift(root, [dict(good[1], when=when)])
++            assert r.returncode != 0 and "is not like r31+0x12C" in r.stderr, (when, r.stderr[-400:])
++
+         bad = [dict(good[0], orig="0x419D0010")]
+         for jobs in ("1", "2"):
+             r, _ = lift(root, bad, jobs)
+-- 
+2.56.1.windows.1
+

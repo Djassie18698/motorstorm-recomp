@@ -1,7 +1,7 @@
 From 33b67f494df5432f46fed8775d00c32ebfd39e43 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 06:00:46 +0100
-Subject: [PATCH 66/74] D3D12: a picture drawn in parts is one picture for the
+Subject: [PATCH 66/78] D3D12: a picture drawn in parts is one picture for the
  status line
 
 A part drawn early does not go to the screen, so each would have counted as a

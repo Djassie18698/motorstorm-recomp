@@ -1,7 +1,7 @@
 From cac3561a9599fb213055d9cb88d98334c38e1cd5 Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 16:04:08 +0100
-Subject: [PATCH 55/74] rsx: count the processors this process may use, for the
+Subject: [PATCH 55/78] rsx: count the processors this process may use, for the
  vertex helpers too
 
 They were counted for the whole PC: a game kept to 6 of 16 threads started 2 helpers, a PC with 6 starts none.

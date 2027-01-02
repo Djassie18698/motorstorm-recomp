@@ -1,7 +1,7 @@
 From 0ff5a164200b5c63730138771bd33fe5a8654ffe Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 22:43:53 +0100
-Subject: [PATCH 74/74] D3D12: a picture's vertices go into pieces of 32 MB
+Subject: [PATCH 74/78] D3D12: a picture's vertices go into pieces of 32 MB
  that are made when they are needed
 
 In CPU-cached memory (RSX_UPLOAD_MEM=2, 3) both halves had room for 1M vertices from the start, 512 MB in the PC's memory; most

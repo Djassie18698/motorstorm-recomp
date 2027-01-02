@@ -1,7 +1,7 @@
 From 56590be80721c6b63d06a848c8f204ef7aeca12f Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 09:10:49 +0100
-Subject: [PATCH 37/74] ppu_lifter: --reg-locals keeps guest registers in C
+Subject: [PATCH 37/78] ppu_lifter: --reg-locals keeps guest registers in C
  locals inside a function
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

@@ -1,7 +1,7 @@
 From 039c3b8669f79984760774fb07865351a0dd37fa Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 13:52:09 +0100
-Subject: [PATCH 48/74] D3D12: texture heaps of 16 MB, and a line with our own
+Subject: [PATCH 48/78] D3D12: texture heaps of 16 MB, and a line with our own
  graphics memory
 
 Windows moves a heap out of graphics memory as a whole when a card runs full,

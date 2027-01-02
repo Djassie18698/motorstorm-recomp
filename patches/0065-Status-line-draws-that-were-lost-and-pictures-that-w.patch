@@ -1,7 +1,7 @@
 From 66b00610fe132445028aa5fa6dcb94fa29d824ad Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 06:00:28 +0100
-Subject: [PATCH 65/74] Status line: draws that were lost and pictures that
+Subject: [PATCH 65/78] Status line: draws that were lost and pictures that
  were not shown
 
 The [status] line counted every picture that was made, also one that never

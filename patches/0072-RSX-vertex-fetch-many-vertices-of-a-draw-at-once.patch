@@ -1,7 +1,7 @@
 From 7dd9afef8d25fb1924f0c091ac404bb6ea29e0cf Mon Sep 17 00:00:00 2001
 From: Djassie18698 <51295582+Djassie18698@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 13:40:32 +0100
-Subject: [PATCH 72/74] RSX vertex fetch: many vertices of a draw at once
+Subject: [PATCH 72/78] RSX vertex fetch: many vertices of a draw at once
 
 rsx_fetch16_many converts 16 vertices at a time, one attribute after the other,
 and writes them out in one sweep, front to back, never reading the destination.
